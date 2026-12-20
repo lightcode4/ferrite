@@ -21,6 +21,9 @@ pub enum Error {
     Unsupported(&'static str),
     /// Policy refusal: the volume is readable but we will not mount it this way (F-403).
     Refused(&'static str),
+    /// Fail-stop (INV-5): the handle hit an inconsistency and is now read-only. Carries the
+    /// diagnostic code that tripped it, so the bridge and `ferrite verify` can report the same id.
+    Fault { code: &'static str, detail: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -36,6 +39,7 @@ impl fmt::Display for Error {
             Error::ReadOnly => write!(f, "volume is read-only"),
             Error::Unsupported(w) => write!(f, "unsupported: {w}"),
             Error::Refused(w) => write!(f, "refused: {w}"),
+            Error::Fault { code, detail } => write!(f, "fail-stop [{code}]: {detail}"),
         }
     }
 }
@@ -60,6 +64,7 @@ impl Error {
             Error::ReadOnly => 30,       // EROFS
             Error::Unsupported(_) => 45, // EOPNOTSUPP
             Error::Refused(_) => 16,     // EBUSY
+            Error::Fault { .. } => 5,    // EIO
         }
     }
 }

@@ -140,8 +140,27 @@ impl<'a> Writer<'a> {
         Self { vol }
     }
 
+    /// Turn any structural corruption a write path discovers into a sticky fail-stop (F-408).
+    fn guarded<T>(&self, r: Result<T>) -> Result<T> {
+        match r {
+            // The handle stops here, and this call still reports the failure it actually saw.
+            Err(Error::Corrupt(code)) => {
+                let detail = format!("write path hit {code}; handle is now read-only");
+                self.vol.fail_stop(code, detail.clone());
+                Err(Error::Fault { code, detail })
+            }
+            other => other,
+        }
+    }
+
     /// Create a file in `dir_path`. Returns its record number.
     pub fn create_file(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
+        self.vol.check_writable()?;
+        let r = self.create_file_inner(dir_path, file_name, data);
+        self.guarded(r)
+    }
+
+    fn create_file_inner(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
         let parent = self.vol.lookup(dir_path)?;
         if !parent.is_dir {
             return Err(Error::NotDir);
@@ -203,6 +222,12 @@ impl<'a> Writer<'a> {
 
     /// Remove a file (or empty directory) and free what it owned.
     pub fn unlink(&self, path: &str) -> Result<()> {
+        self.vol.check_writable()?;
+        let r = self.unlink_inner(path);
+        self.guarded(r)
+    }
+
+    fn unlink_inner(&self, path: &str) -> Result<()> {
         let entry = self.vol.lookup(path)?;
         let rec = self.vol.record(entry.record)?;
         if rec.is_dir() && !self.vol.list(path)?.is_empty() {
@@ -246,6 +271,12 @@ impl<'a> Writer<'a> {
 
     /// Append bytes to a file, extending its run list in place (F-302).
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.vol.check_writable()?;
+        let r = self.append_inner(path, data);
+        self.guarded(r)
+    }
+
+    fn append_inner(&self, path: &str, data: &[u8]) -> Result<()> {
         let size = self.vol.lookup(path)?.size;
         self.overwrite_at(path, size, data)
     }
@@ -254,6 +285,12 @@ impl<'a> Writer<'a> {
     /// and no cluster is allocated — reads past the valid data return zeros. Shrinking trims the
     /// run list and gives the tail's clusters back to `$Bitmap`.
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
+        self.vol.check_writable()?;
+        let r = self.truncate_inner(path, size);
+        self.guarded(r)
+    }
+
+    fn truncate_inner(&self, path: &str, size: u64) -> Result<()> {
         let entry = self.vol.lookup(path)?;
         let rec = self.vol.record(entry.record)?;
         if rec.is_dir() {
@@ -771,6 +808,12 @@ impl<'a> Writer<'a> {
     /// Write `bytes` at `offset`, zero-filling any gap. Small files stay resident; larger ones
     /// extend their run list in place rather than being rebuilt (F-302).
     pub fn overwrite_at(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.vol.check_writable()?;
+        let r = self.overwrite_inner(path, offset, bytes);
+        self.guarded(r)
+    }
+
+    fn overwrite_inner(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
         let entry = self.vol.lookup(path)?;
         let rec = self.vol.record(entry.record)?;
         if rec.is_dir() {

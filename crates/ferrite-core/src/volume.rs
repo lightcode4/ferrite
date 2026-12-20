@@ -53,6 +53,8 @@ pub struct Volume {
     index_block_size: u32,
     wal: Option<Arc<crate::txn::Wal>>,
     policy: WritePolicy,
+    /// Sticky fail-stop state (INV-5). Once set, every write returns EIO with this code.
+    fault: std::sync::Mutex<Option<(&'static str, String)>>,
 }
 
 impl Volume {
@@ -158,13 +160,44 @@ impl Volume {
             index_block_size,
             wal,
             policy,
+            fault: std::sync::Mutex::new(None),
         })
     }
 
     /// Begin a transaction against this volume (the only write entry point, INV-2).
     pub fn txn(&self) -> Result<crate::txn::Txn<'_>> {
+        self.check_writable()?;
         let wal = self.wal.as_ref().ok_or(Error::ReadOnly)?;
         Ok(wal.begin(self.dev.as_ref()))
+    }
+
+    /// Drop this handle to read-only after an inconsistency (INV-5, F-408).
+    ///
+    /// We never repair while serving and never keep writing "best effort": the first fault wins,
+    /// is recorded once, and every later write fails with `EIO` naming it.
+    pub fn fail_stop(&self, code: &'static str, detail: impl Into<String>) {
+        let mut f = self.fault.lock().unwrap_or_else(|e| e.into_inner());
+        if f.is_none() {
+            *f = Some((code, detail.into()));
+        }
+    }
+
+    /// The first fault this handle hit, if any.
+    pub fn fault(&self) -> Option<(&'static str, String)> {
+        self.fault.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether this handle has been fail-stopped.
+    pub fn is_fail_stopped(&self) -> bool {
+        self.fault.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Guard every write path: a fail-stopped handle refuses with the original code.
+    pub fn check_writable(&self) -> Result<()> {
+        match self.fault() {
+            Some((code, detail)) => Err(Error::Fault { code, detail }),
+            None => Ok(()),
+        }
     }
 
     pub fn mft_record_offset(&self, number: u64) -> Result<u64> {

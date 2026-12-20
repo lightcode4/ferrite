@@ -416,3 +416,48 @@ fn t_404_crash_replay_three_state() {
         );
     }
 }
+
+/// T-408 (INV-5): when a write path discovers a structural inconsistency, the handle drops to
+/// read-only, every later write fails with EIO naming that inconsistency, and nothing further is
+/// written. Reads keep working — we stop writing, we do not stop serving what we can still trust.
+#[test]
+fn t_408_fail_stop_readonly() {
+    use ferrite_core::write::Writer;
+
+    let mut bytes = image();
+    let dev = Arc::new(MemDevice::new(bytes.clone()));
+    let wal = Arc::new(Wal::open(wal_dir("failstop")).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let w = Writer::new(&vol);
+    w.create_file("", "target.bin", b"hello fail-stop").expect("create");
+    w.append("target.bin", b"!").expect("append before the fault");
+    assert!(!vol.is_fail_stopped());
+
+    // Corrupt the file's own record behind the handle's back: its signature is gone, so the next
+    // mutation that loads it hits structural corruption mid-session.
+    let entry = vol.lookup("target.bin").expect("lookup");
+    let rec_off = vol.mft_record_offset(entry.record).expect("offset");
+    bytes = dev.snapshot();
+    bytes[rec_off as usize..rec_off as usize + 4].copy_from_slice(b"BAAD");
+    dev.write_at(0, &bytes).expect("inject");
+
+    let err = w.append("target.bin", b"more").expect_err("must refuse");
+    assert_eq!(err.errno(), 5, "fail-stop is EIO: {err}");
+    assert!(matches!(err, Error::Fault { .. }), "{err}");
+    assert!(vol.is_fail_stopped(), "a corruption seen by a write must stop the handle");
+    let (code, detail) = vol.fault().expect("fault recorded");
+    assert_eq!(code, "record magic is not FILE", "the surfaced code names the defect: {detail}");
+
+    // Every later write is refused up front, and writes nothing.
+    let after_fault = dev.snapshot();
+    for attempt in [w.create_file("", "other.bin", b"x").map(|_| ()), w.unlink("target.bin"), w.truncate("target.bin", 0)] {
+        let e = attempt.expect_err("fail-stopped handle must refuse writes");
+        assert!(matches!(e, Error::Fault { .. }), "sticky fault, not a fresh error: {e}");
+        assert_eq!(e.errno(), 5);
+    }
+    assert_eq!(dev.snapshot(), after_fault, "a fail-stopped handle must not touch the disk");
+
+    // Reads still serve what is still trustworthy: the directory index and volume metadata.
+    assert!(vol.lookup("target.bin").is_ok(), "lookup is a read and keeps working");
+    assert_eq!(vol.info().expect("info").label.as_deref(), Some("FerriteTest"));
+}

@@ -30,7 +30,7 @@ not a code-review comment.
 | **INV-2** | **No write reaches a volume that has not passed the pre-write gate** (`$LogFile` empty or replayed, dirty flag understood, geometry validated, checkpoint written). | `ferrite-core::write::gate`, checked in `T-401`, `T-403`, `T-407` |
 | **INV-3** | **Every metadata mutation is a WAL transaction.** No ad-hoc metadata write path, no "quick fix" that bypasses `Txn`. | `T-401`; `#![deny(clippy::disallowed_methods)]` on raw `BlockDevice::write` outside `ferrite-core::txn` |
 | **INV-4** | **No `panic!`/`unwrap`/`expect`/indexing that can panic in the I/O path.** Panics must never cross the C ABI boundary into FSKit. | `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]` in `ferrite-core`; `catch_unwind` at the FFI trampoline |
-| **INV-5** | **The volume is fail-stop, not best-effort.** On any detected structural inconsistency, drop to read-only and return `EIO` — never "repair while serving". | `T-408` |
+| **INV-5** | **The volume is fail-stop, not best-effort.** On any detected structural inconsistency, drop to read-only and return `EIO` (`Error::Fault { code }`, sticky for the handle) — never "repair while serving". | `T-408`, `volume::fail_stop` |
 | **INV-6** | **Names are stored and returned as exact UTF-16 code units.** No Unicode normalization is applied on lookup or create; case folding uses `$UpCase` only. | `T-202`, `T-201` |
 | **INV-7** | **Every feature ID in `features.md` has exactly one test ID in `SPEC.md`, and that test exists in the tree and passes in CI.** | `cargo xtask spec-lint` (fails the build) |
 | **INV-8** | **No new runtime dependency without an ADR** in `docs/adr/`. Dev/test-only dependencies need only a PR note. | review gate |

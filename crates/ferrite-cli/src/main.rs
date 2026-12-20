@@ -33,7 +33,9 @@ fn exit_code_for(e: &Error) -> u8 {
         Error::NotFound => EXIT_NOT_FOUND,
         Error::InvalidArg(_) | Error::NotDir => EXIT_USAGE,
         Error::ReadOnly => EXIT_PERMISSION,
-        Error::Unsupported(_) | Error::Corrupt(_) | Error::Refused(_) => EXIT_REFUSED,
+        Error::Unsupported(_) | Error::Corrupt(_) | Error::Refused(_) | Error::Fault { .. } => {
+            EXIT_REFUSED
+        }
         Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => EXIT_PERMISSION,
         Error::Io(_) => EXIT_REFUSED,
     }
@@ -46,6 +48,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [--json]
   ferrite cat <image> <path>
   ferrite verify <image> [--deep] [--json]
+  ferrite repair <image> [--wal DIR] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME]"
     );
