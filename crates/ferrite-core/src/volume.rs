@@ -351,9 +351,14 @@ impl Volume {
                         nr.data_size,
                     )
                 } else {
+                    // Bytes past valid-data-length are not part of the file yet, whatever the
+                    // clusters happen to hold: read only up to VDL and leave the rest zero (F-305).
                     let size = nr.data_size as usize;
+                    let init = nr.init_size.min(nr.data_size) as usize;
                     let mut buf = vec![0u8; size];
-                    read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, 0, &mut buf)?;
+                    if init > 0 {
+                        read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, 0, &mut buf[..init])?;
+                    }
                     Ok(buf)
                 }
             }
@@ -361,6 +366,28 @@ impl Volume {
     }
 
     /// Structural checks that do not touch user data (F-405, Part 1 subset).
+    /// Read `len` bytes at `offset`, without materialising the whole file (F-305's sparse ranges).
+    pub fn read_record_range(&self, rec: &Record, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let data = rec.data_attr()?.ok_or(Error::NotFound)?;
+        let mut buf = vec![0u8; len];
+        match &data.value {
+            Value::Resident(v) => {
+                let start = (offset as usize).min(v.len());
+                let end = (start + len).min(v.len());
+                buf[..end - start].copy_from_slice(&v[start..end]);
+            }
+            Value::NonResident(nr) => {
+                let init = nr.init_size.min(nr.data_size);
+                let end = offset + len as u64;
+                if offset < init {
+                    let n = (init.min(end) - offset) as usize;
+                    read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, offset, &mut buf[..n])?;
+                }
+            }
+        }
+        Ok(buf)
+    }
+
     pub fn verify_basic(&self) -> Vec<(u32, String)> {
         let mut findings = Vec::new();
         // Records 0-11 are the system records we expect to be present and in use;

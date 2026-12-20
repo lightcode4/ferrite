@@ -250,11 +250,123 @@ impl<'a> Writer<'a> {
         self.overwrite_at(path, size, data)
     }
 
-    /// Resize a file. Growing writes zeros (sparse growth arrives with F-305).
+    /// Resize a file (F-305). Growing is sparse: the size grows, the valid-data-length does not,
+    /// and no cluster is allocated — reads past the valid data return zeros. Shrinking trims the
+    /// run list and gives the tail's clusters back to `$Bitmap`.
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
-        let mut content = self.vol.read_file(path)?;
-        content.resize(size as usize, 0);
-        self.rewrite(path, &content)
+        let entry = self.vol.lookup(path)?;
+        let rec = self.vol.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::InvalidArg("path is a directory".into()));
+        }
+        if rec
+            .data_attr()?
+            .is_some_and(|a| a.is_compressed())
+        {
+            return Err(Error::Unsupported("truncating a compressed file"));
+        }
+        let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
+
+        let (old_size, old_init, runs) = match &data_attr.value {
+            crate::attr::Value::Resident(v) => (v.len() as u64, v.len() as u64, Vec::new()),
+            crate::attr::Value::NonResident(nr) => (nr.data_size, nr.init_size, nr.runs.clone()),
+        };
+        if size == old_size {
+            return Ok(());
+        }
+
+        // Resident files are tiny: rebuild the value, and let `rewrite` decide residency.
+        if runs.is_empty() && size <= RESIDENT_LIMIT as u64 {
+            let mut content = self.vol.read_file(path)?;
+            content.resize(size as usize, 0);
+            return self.rewrite(path, &content);
+        }
+
+        let cs = self.vol.cluster_size() as u64;
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        let (new_runs, new_init, new_alloc) = if size > old_size {
+            // Sparse growth: clusters that were never written stay unallocated. A file that was
+            // resident still has to move its bytes into clusters, once.
+            let mut runs = runs;
+            let mut alloc_size = runlist::total_clusters(&runs) * cs;
+            if alloc_size == 0 && old_size > 0 {
+                let need = old_init.div_ceil(cs).max(1);
+                runs = alloc.alloc(need)?;
+                alloc_size = runlist::total_clusters(&runs) * cs;
+                let old = self.vol.read_file(path)?;
+                stage_stream(&runs, cs, 0, &old, &mut plan)?;
+            }
+            (runs, old_init, alloc_size)
+        } else {
+            // Shrink: keep only the clusters that still hold valid data.
+            let new_init = old_init.min(size);
+            let keep_clusters = new_init.div_ceil(cs);
+            let mut kept: Vec<DataRun> = Vec::new();
+            let mut dropped: Vec<DataRun> = Vec::new();
+            for r in &runs {
+                if r.vcn >= keep_clusters {
+                    dropped.push(r.clone());
+                } else if r.vcn + r.length > keep_clusters {
+                    let keep = keep_clusters - r.vcn;
+                    let mut head = r.clone();
+                    head.length = keep;
+                    kept.push(head);
+                    let mut tail = r.clone();
+                    tail.vcn = keep_clusters;
+                    tail.length = r.length - keep;
+                    dropped.push(tail);
+                } else {
+                    kept.push(r.clone());
+                }
+            }
+            kept.retain(|r| r.length > 0);
+            if !dropped.is_empty() {
+                alloc.free(&dropped);
+                plan.freed.extend(dropped);
+            }
+            let alloc_size = keep_clusters * cs;
+            (kept, new_init, alloc_size)
+        };
+
+        let times = now_filetime();
+        let new_attr = if new_runs.is_empty() && new_init == 0 {
+            resident_attr(ATTR_DATA, &[])
+        } else {
+            nonresident_attr(&new_runs, new_alloc, size, new_init)
+        };
+
+        let mut fn_value = self
+            .vol
+            .attr_bytes(&rec.attr(ATTR_FILE_NAME)?.ok_or(Error::Corrupt("file has no $FILE_NAME"))?)?;
+        fn_value[0x28..0x30].copy_from_slice(&new_alloc.to_le_bytes());
+        fn_value[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+        for i in 1..4 {
+            fn_value[8 + i * 8..8 + i * 8 + 8].copy_from_slice(&times.to_le_bytes());
+        }
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &fn_value);
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
+        replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
+        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+
+        let key = IndexEntry {
+            file_ref: entry.record,
+            name: crate::mft::FileName {
+                alloc_size: new_alloc,
+                size,
+                ..self.file_name_of(&rec)?
+            },
+            child_vcn: None,
+            is_last: false,
+        };
+        let parent_raw = self.parent_with_entry(entry.parent, key, true, &mut alloc, &mut plan)?;
+        self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan)
     }
 
     fn rewrite(&self, path: &str, content: &[u8]) -> Result<()> {

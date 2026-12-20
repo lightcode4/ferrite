@@ -279,3 +279,62 @@ fn t_302_alloc_extend_overwrite() {
     assert_eq!(vol.read_file("log.bin").expect("read after remount"), model);
     assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
 }
+
+/// `truncate` up allocates nothing and reads as zeros; `truncate` down gives clusters back;
+/// bytes past valid-data-length read as zeros even when their clusters still hold old data
+/// (T-305 / F-305).
+#[test]
+fn t_305_size_vs_vdl() {
+    let original = image();
+    let dir = wal_dir("vdl");
+    let used = |bytes: &[u8]| -> u64 {
+        let vol = Volume::open(Arc::new(MemDevice::new(bytes.to_vec()))).expect("open ro");
+        let bm = vol.bitmap_stream().expect("bitmap");
+        let info = vol.info().expect("info");
+        (0..info.cluster_count)
+            .filter(|l| bm[(*l / 8) as usize] & (1 << (*l % 8)) != 0)
+            .count() as u64
+    };
+    let baseline = used(&original);
+
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+        let cs = vol.cluster_size() as u64;
+
+        let body: Vec<u8> = (0..3 * cs as u32).map(|i| (i % 251) as u8).collect();
+        w.create_file("", "sparse.bin", &body).expect("create");
+        assert_eq!(used(&dev.snapshot()), baseline + 3, "three clusters of content");
+
+        // Grow by 1 GiB: size moves, nothing is allocated, the gap reads as zeros.
+        w.truncate("sparse.bin", 1 << 30).expect("grow sparse");
+        assert_eq!(vol.lookup("sparse.bin").expect("lookup").size, 1 << 30);
+        assert_eq!(used(&dev.snapshot()), baseline + 3, "sparse growth must not allocate");
+        let rec = vol.record(vol.lookup("sparse.bin").expect("lookup").record).expect("record");
+        let hole = vol.read_record_range(&rec, 512 << 20, 4096).expect("read hole");
+        assert!(hole.iter().all(|b| *b == 0), "the hole reads as zeros");
+        assert_eq!(vol.read_record_range(&rec, 0, 4096).expect("head"), &body[..4096]);
+
+        // Shrink below the allocated extent: the tail's clusters go back to `$Bitmap`.
+        w.truncate("sparse.bin", 5000).expect("shrink");
+        assert_eq!(vol.lookup("sparse.bin").expect("lookup").size, 5000);
+        assert_eq!(used(&dev.snapshot()), baseline + 2, "one cluster returned");
+        assert_eq!(vol.read_file("sparse.bin").expect("read shrunk"), &body[..5000]);
+
+        // Grow again without writing: the second cluster still holds the old bytes, but they are
+        // past valid-data-length, so they must read as zeros.
+        w.truncate("sparse.bin", 3 * cs).expect("grow again");
+        let mut expected = body[..5000].to_vec();
+        expected.resize(3 * cs as usize, 0);
+        assert_eq!(vol.read_file("sparse.bin").expect("read past VDL"), expected);
+        assert_eq!(used(&dev.snapshot()), baseline + 2, "growing again allocates nothing");
+        vol.close_clean().expect("clean unmount");
+    }
+
+    let after = dev.snapshot();
+    let vol = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
+    assert_eq!(vol.lookup("sparse.bin").expect("lookup after remount").size, 3 * 4096);
+    assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
+}
