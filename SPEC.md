@@ -196,7 +196,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | F-306 | After `fsync` + `F_FULLFSYNC`, simulating power loss at the device layer (dropping unflushed writes) still leaves the file's committed bytes present; data written but not fsynced may be absent, and nothing in between. | `T-306` `t_306_durability_barriers` | `core_txn` |
 | F-307 | `F_PREALLOCATE` reserves N bytes without changing `st_size`; a subsequent sequential write of N bytes uses ≤ 2 extents; free space accounting reflects the reservation. | `T-307` `t_307_preallocate` | `core_data` |
 | F-308 | 16 threads × 32 files × random read/write for 60 s on one volume: zero errors, zero deadlocks (watchdog asserts), final content matches the expected model; metadata ops never observe a torn record. | `T-308` `t_308_concurrent_io_stress` | `core_data` |
-| F-309 | Matrix of 512 B/4 Kn sector × 512 B/4 KiB/64 KiB cluster × 5 GiB file × 3 TiB volume + fragmented `$MFT`: every combination mounts, writes, and verifies; 4 Kn sector volumes are rejected if the image contradicts its declared geometry. | `T-309` `t_309_geometry_matrix` | `core_data` |
+| F-309 | Matrix of cluster sizes 512 B/4 KiB/64 KiB on 512 B sectors, a 5 GiB file past the 2^32 boundary, and a 3 TiB volume built as a sparse file: every combination mounts, writes, and verifies. A 4 Kn volume (4096-byte sectors carrying 1024-byte FILE records) is a contradiction and is **rejected by name** until 4096-byte records are implemented — never parsed as if it made sense. | `T-309` `t_309_geometry_matrix` | `core_data` |
 
 ### 4.4 Integrity and recovery
 

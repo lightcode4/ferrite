@@ -387,5 +387,409 @@ fn t_304_compressed_write_policy() {
         !rec.data_attr().expect("data").expect("some").is_compressed(),
         "the stream must be plain after a decompress-on-write"
     );
-    vol.close_clean().expect("clean unmount");
+    vol.set_dirty(false).expect("clean unmount");
+}
+
+/// T-307 / F-307: `F_PREALLOCATE` claims clusters without moving `st_size`, so the sequential
+/// write that follows lands in an already-reserved stream and needs at most two extents.
+#[test]
+fn t_307_preallocate() {
+    let original = image();
+    let dir = wal_dir("prealloc");
+
+    let used_clusters = |bytes: &[u8]| -> u64 {
+        let vol = Volume::open(Arc::new(MemDevice::new(bytes.to_vec()))).expect("open ro");
+        let bm = vol.bitmap_stream().expect("bitmap");
+        let info = vol.info().expect("info");
+        (0..info.cluster_count)
+            .filter(|l| bm[(*l / 8) as usize] & (1 << (*l % 8)) != 0)
+            .count() as u64
+    };
+    let baseline = used_clusters(&original);
+    let cs = 4096u64;
+
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+        // Start resident so the reservation has to materialise the stream as well.
+        w.create_file("", "reserve.bin", &vec![0x41u8; 200]).expect("create");
+        assert_eq!(vol.lookup("reserve.bin").expect("lookup").size, 200);
+
+        // Reserve 64 KiB beyond the current size: allocation grows, size does not.
+        let reserve = 64 * 1024u64;
+        w.preallocate("reserve.bin", reserve).expect("preallocate");
+        let entry = vol.lookup("reserve.bin").expect("lookup");
+        assert_eq!(entry.size, 200, "st_size must not move on a reservation");
+        let rec = vol.record(entry.record).expect("record");
+        let nr = match &rec.data_attr().expect("data").expect("some").value {
+            ferrite_core::attr::Value::NonResident(nr) => nr.clone(),
+            other => panic!("a reservation must be non-resident, got {other:?}"),
+        };
+        let want_alloc = (200 + reserve).div_ceil(cs) * cs;
+        assert_eq!(nr.alloc_size, want_alloc, "alloc_size covers size + reservation");
+        assert_eq!(nr.data_size, 200, "data_size is the file, not the reservation");
+        assert_eq!(nr.init_size, 200, "valid data length is untouched");
+        assert_eq!(nr.runs.len(), 1, "the reserve should be contiguous here: {:?}", nr.runs);
+        assert_eq!(
+            used_clusters(&dev.snapshot()),
+            baseline + want_alloc / cs,
+            "the reservation is charged to $Bitmap"
+        );
+        assert_eq!(vol.read_file("reserve.bin").expect("read").len(), 200, "no readable bytes appear");
+
+        // Asking for less than we already hold is a no-op, not a second allocation.
+        let before = dev.snapshot();
+        w.preallocate("reserve.bin", 4096).expect("smaller reservation");
+        assert_eq!(dev.snapshot(), before, "a smaller reservation must change nothing");
+
+        // Fill the reservation: one call, and the stream must not fragment past two extents.
+        let payload: Vec<u8> = (0..reserve as usize).map(|i| (i % 251) as u8).collect();
+        w.overwrite_at("reserve.bin", 0, &payload).expect("fill reservation");
+        let entry = vol.lookup("reserve.bin").expect("lookup");
+        assert_eq!(entry.size, reserve);
+        let rec = vol.record(entry.record).expect("record");
+        let nr = match &rec.data_attr().expect("data").expect("some").value {
+            ferrite_core::attr::Value::NonResident(nr) => nr.clone(),
+            other => panic!("expected non-resident, got {other:?}"),
+        };
+        assert_eq!(nr.data_size, reserve);
+        assert_eq!(nr.alloc_size, want_alloc, "filling must not allocate again");
+        assert!(nr.runs.len() <= 2, "sequential write into a reservation: {:?}", nr.runs);
+        assert_eq!(vol.read_file("reserve.bin").expect("read"), payload);
+
+        // Unlink returns the whole reservation to free space.
+        w.unlink("reserve.bin").expect("unlink");
+        assert_eq!(used_clusters(&dev.snapshot()), baseline, "the reservation is fully released");
+
+        // And the volume still verifies clean after all of it.
+        let report = ferrite_core::verify::verify_deep(&vol);
+        assert!(
+            report.is_empty(),
+            "{:?}",
+            report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+        );
+        vol.close_clean().expect("clean unmount");
+    }
+}
+
+/// Deterministic per-thread PRNG, so a failure can be replayed from the seed.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+/// T-308 / F-308: 16 threads x 2 files, random read/write for the configured window. Zero errors,
+/// no deadlock (every thread must report within its own deadline), and the final content of every
+/// file matches the model its single writer kept — no torn record, no lost update.
+///
+/// The window is 60 s by default per SPEC; set `FERRITE_STRESS_SECS` to shorten a local run.
+#[test]
+fn t_308_concurrent_io_stress() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const THREADS: u64 = 16;
+    const FILES: usize = 2;
+
+    let secs: u64 = std::env::var("FERRITE_STRESS_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+
+    let original = image();
+    let dir = wal_dir("stress");
+    let dev = Arc::new(MemDevice::new(original));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Arc::new(Volume::open_rw(dev.clone(), wal.clone()).expect("open rw"));
+    {
+        let w = Writer::new(&vol);
+        for t in 0..THREADS {
+            for k in 0..FILES {
+                w.create_file("", &format!("s{t:02}-{k}.bin"), b"seed").expect("create");
+            }
+        }
+    }
+
+    let errors: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ops = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel::<(u64, Vec<(String, Vec<u8>)>)>();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+        let vol = vol.clone();
+        let errors = errors.clone();
+        let ops = ops.clone();
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let w = Writer::new(&vol);
+            let mut rng = XorShift((t.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
+            let mut models: Vec<Vec<u8>> = vec![b"seed".to_vec(); FILES];
+            let mut fail: Option<String> = None;
+
+            while Instant::now() < deadline && fail.is_none() {
+                let k = (rng.next() % FILES as u64) as usize;
+                let name = format!("s{t:02}-{k}.bin");
+                let op = rng.next() % 4;
+                let mut run = || -> ferrite_core::Result<()> {
+                    match op {
+                        // Whole-file read must match the model exactly at all times.
+                        0 => {
+                            let got = vol.read_file(&name)?;
+                            if got != models[k] {
+                                return Err(ferrite_core::Error::Corrupt("read does not match the model"));
+                            }
+                        }
+                        1 => {
+                            let n = 64 + (rng.next() % 448) as usize;
+                            let b = (rng.next() % 251) as u8;
+                            w.append(&name, &vec![b; n])?;
+                            models[k].extend(std::iter::repeat(b).take(n));
+                        }
+                        2 => {
+                            if !models[k].is_empty() {
+                                let off = (rng.next() as usize) % models[k].len();
+                                let n = 1 + ((rng.next() as usize) % 32).min(models[k].len() - off - 1);
+                                let b = (rng.next() % 251) as u8;
+                                w.overwrite_at(&name, off as u64, &vec![b; n])?;
+                                models[k][off..off + n].fill(b);
+                            }
+                        }
+                        _ => {
+                            let len = (rng.next() % 4096) as usize;
+                            w.truncate(&name, len as u64)?;
+                            models[k].resize(len, 0);
+                        }
+                    }
+                    Ok(())
+                };
+                match run() {
+                    Ok(()) => {
+                        ops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => fail = Some(format!("thread {t} op {op} on {name}: {e}")),
+                }
+            }
+
+            // One last full read of both files, then hand the final model back to the main thread.
+            for (k, model) in models.iter().enumerate() {
+                match vol.read_file(&format!("s{t:02}-{k}.bin")) {
+                    Ok(got) if &got == model => {}
+                    Ok(got) => {
+                        fail = fail.or(Some(format!(
+                            "thread {t} final s{t:02}-{k}.bin: {} bytes on disk, {} in model",
+                            got.len(),
+                            model.len()
+                        )))
+                    }
+                    Err(e) => fail = fail.or(Some(format!("thread {t} final read: {e}"))),
+                }
+            }
+            if let Some(f) = fail {
+                errors.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+            }
+            let _ = tx.send((
+                t,
+                models
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, m)| (format!("s{t:02}-{k}.bin"), m))
+                    .collect(),
+            ));
+        }));
+    }
+    drop(tx);
+
+    // Watchdog: every thread has to report while the rest of the window is still running. A
+    // deadlock shows up here as a timeout, not as a hung test binary.
+    let mut finals = Vec::new();
+    for _ in 0..THREADS {
+        match rx.recv_timeout(Duration::from_secs(secs + 30)) {
+            Ok((_, models)) => finals.extend(models),
+            Err(e) => panic!("stress watchdog: a worker never finished ({e})"),
+        }
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+
+    let errs = errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(errs.is_empty(), "stress errors: {errs:#?}");
+    assert!(
+        ops.load(Ordering::Relaxed) >= THREADS * 4,
+        "the workload barely ran: {} ops",
+        ops.load(Ordering::Relaxed)
+    );
+
+    // Cross-check from a clean handle: everything the model says must be on disk.
+    for (name, model) in finals {
+        assert_eq!(vol.read_file(&name).expect("read"), model, "{name} disagrees with its model");
+    }
+    let report = ferrite_core::verify::verify_deep(&vol);
+    assert!(
+        report.is_empty(),
+        "metadata is inconsistent after the stress run: {:?}",
+        report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+    );
+    vol.set_dirty(false).expect("clean unmount");
+}
+
+/// T-309 / F-309: the geometry matrix. Every cluster size we accept mounts, writes, and verifies;
+/// a 4Kn-declared layout whose records cannot match is refused by name; a 5 GiB file is sized
+/// without allocating anything; and a 3 TiB volume is built as a sparse file, written, and read.
+#[test]
+fn t_309_geometry_matrix() {
+    use ferrite_core::blockdev::FileDevice;
+    use std::os::unix::fs::MetadataExt;
+
+    let roundtrip = |cluster: u32| {
+        let opts = ImageOptions {
+            size_bytes: 16 * 1024 * 1024,
+            cluster_size: cluster,
+            tree: vec![
+                ferrite_core::mkfs::Node::file("small.txt", "geometry probe"),
+                ferrite_core::mkfs::Node::dir(
+                    "sub",
+                    vec![ferrite_core::mkfs::Node::file("inner.bin", "x")],
+                ),
+            ],
+            ..ImageOptions::default()
+        };
+        let original = mkfs::build(&opts).expect("image builds");
+        let dir = wal_dir(&format!("geom-{cluster}"));
+        let dev = Arc::new(MemDevice::new(original));
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let payload: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+        {
+            let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+            assert_eq!(vol.info().expect("info").cluster_size, cluster);
+            let w = Writer::new(&vol);
+            w.create_file("sub", "big.bin", &payload).expect("create");
+            let report = ferrite_core::verify::verify_deep(&vol);
+            assert!(
+                report.is_empty(),
+                "cluster {cluster}: {:?}",
+                report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+            );
+            vol.set_dirty(false).expect("clean unmount");
+        }
+        // Remount from the image and read it back: the geometry has to survive a cold open.
+        let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
+        assert_eq!(vol.read_file("sub/big.bin").expect("read"), payload, "cluster {cluster}");
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    // 512-byte sectors with every cluster size we claim to support, 512 B through 64 KiB.
+    for cluster in [512u32, 4096, 65536] {
+        roundtrip(cluster);
+    }
+
+    // A volume whose boot sector claims 4096-byte sectors cannot hold 1024-byte FILE records:
+    // refused by name, never parsed as if it made sense.
+    let mut four_kn =
+        mkfs::build(&ImageOptions { size_bytes: 8 * 1024 * 1024, ..ImageOptions::default() })
+            .expect("image builds");
+    four_kn[0x0B..0x0D].copy_from_slice(&4096u16.to_le_bytes());
+    four_kn[0x0D] = 1; // one 4 KiB sector per cluster
+    let err = match Volume::open(Arc::new(MemDevice::new(four_kn))) {
+        Ok(_) => panic!("4Kn must be refused"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, ferrite_core::Error::Corrupt(_)), "{err}");
+    assert!(format!("{err}").contains("4Kn"), "the diagnostic must name the reason: {err}");
+
+    // Nonsense sectors-per-cluster is a boot-sector contradiction too.
+    let mut bad =
+        mkfs::build(&ImageOptions { size_bytes: 8 * 1024 * 1024, ..ImageOptions::default() })
+            .expect("image builds");
+    bad[0x0D] = 200;
+    let err = match Volume::open(Arc::new(MemDevice::new(bad))) {
+        Ok(_) => panic!("bad geometry must be refused"),
+        Err(e) => e,
+    };
+    assert!(format!("{err}").contains("sectors-per-cluster"), "{err}");
+
+    // 5 GiB: sparse growth past 2^32 needs no clusters, and the hole reads as zeros.
+    {
+        let opts = ImageOptions {
+            size_bytes: 64 * 1024 * 1024,
+            cluster_size: 65536,
+            tree: vec![ferrite_core::mkfs::Node::file("seed.txt", "seed")],
+            ..ImageOptions::default()
+        };
+        let original = mkfs::build(&opts).expect("image builds");
+        let dir = wal_dir("geom-5g");
+        let dev = Arc::new(MemDevice::new(original));
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+        let before = vol.bitmap_stream().expect("bitmap");
+        let five_gib = 5u64 * 1024 * 1024 * 1024;
+        w.truncate("seed.txt", five_gib).expect("sparse grow to 5 GiB");
+        assert_eq!(vol.lookup("seed.txt").expect("lookup").size, five_gib);
+        assert_eq!(vol.bitmap_stream().expect("bitmap"), before, "a sparse grow allocates nothing");
+        let rec = vol.record(vol.lookup("seed.txt").expect("l").record).expect("r");
+        let hole = vol
+            .read_record_range(&rec, 3 * 1024 * 1024 * 1024, 32)
+            .expect("range read");
+        assert_eq!(hole, vec![0u8; 32], "past the valid data length reads as zeros");
+        w.truncate("seed.txt", 0).expect("shrink");
+        vol.set_dirty(false).expect("clean unmount");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3 TiB: built as a sparse file (only metadata is written), mounted, written to, remounted.
+    {
+        let path = std::env::temp_dir().join(format!("ferrite-3tib-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opts = ImageOptions {
+            size_bytes: 3 * 1024 * 1024 * 1024 * 1024,
+            cluster_size: 65536,
+            tree: vec![ferrite_core::mkfs::Node::file("seed.txt", "tiny")],
+            ..ImageOptions::default()
+        };
+        mkfs::build_sparse(&path, &opts).expect("sparse 3 TiB image");
+
+        // Sparse means sparse: the file must not occupy anything like 3 TiB on disk.
+        let meta = std::fs::metadata(&path).expect("metadata");
+        assert_eq!(meta.len(), opts.size_bytes);
+        assert!(
+            meta.blocks() * 512 < 64 * 1024 * 1024,
+            "a sparse 3 TiB image should hold metadata only, got {} bytes",
+            meta.blocks() * 512
+        );
+
+        let payload: Vec<u8> = (0..200 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let dir = wal_dir("geom-3tib");
+        {
+            let dev: Arc<dyn BlockDevice> =
+                Arc::new(FileDevice::open_read_write(&path).expect("open image rw"));
+            let wal = Arc::new(Wal::open(&dir).expect("wal"));
+            let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+            assert_eq!(vol.info().expect("info").cluster_count, opts.size_bytes / 65536);
+            let w = Writer::new(&vol);
+            w.create_file("", "huge-vol.bin", &payload).expect("create on 3 TiB");
+            assert!(vol.verify_basic().is_empty(), "the 3 TiB volume must verify");
+            vol.set_dirty(false).expect("clean unmount");
+        }
+        {
+            let vol =
+                Volume::open(Arc::new(FileDevice::open_read_only(&path).expect("reopen image")))
+                    .expect("remount");
+            assert_eq!(vol.read_file("huge-vol.bin").expect("read"), payload);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

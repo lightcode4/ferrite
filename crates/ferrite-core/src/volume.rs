@@ -55,6 +55,65 @@ pub struct Volume {
     policy: WritePolicy,
     /// Sticky fail-stop state (INV-5). Once set, every write returns EIO with this code.
     fault: std::sync::Mutex<Option<(&'static str, String)>>,
+    /// Serialises mutations against every other reader and writer (F-308). A commit touches
+    /// several regions; without this a reader could see the new record with the old clusters.
+    gate: Gate,
+}
+
+/// A re-entrant mutual-exclusion gate: one thread at a time, but that thread may re-enter freely.
+///
+/// Re-entrancy is not a convenience here, it is the point: a mutation holds the gate and then
+/// calls the read helpers (`lookup`, `info`, `record_data`) to do its own work.
+struct Gate {
+    state: std::sync::Mutex<GateState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    owner: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self { state: std::sync::Mutex::new(GateState::default()), cv: std::sync::Condvar::new() }
+    }
+
+    fn lock(&self) -> GateGuard<'_> {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(me);
+                    state.depth = 1;
+                    break;
+                }
+                Some(owner) if owner == me => {
+                    state.depth += 1;
+                    break;
+                }
+                Some(_) => state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+        GateGuard { gate: self }
+    }
+}
+
+struct GateGuard<'a> {
+    gate: &'a Gate,
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.depth -= 1;
+        if state.depth == 0 {
+            state.owner = None;
+            self.gate.cv.notify_one();
+        }
+    }
 }
 
 impl Volume {
@@ -117,6 +176,15 @@ impl Volume {
         let record_size = boot.mft_record_size()?;
         let index_block_size = boot.index_block_size()?;
 
+        // A 4Kn volume keeps 4096-byte FILE records; a 1024-byte record inside 4096-byte sectors
+        // has no meaningful update-sequence array, so that layout is a contradiction, not a
+        // volume we can read. Refuse it by name instead of misparsing it (F-309).
+        if sector_size > record_size {
+            return Err(Error::Corrupt(
+                "record size below sector size: 4Kn volumes need 4096-byte FILE records",
+            ));
+        }
+
         // Record 0 is the only record we can find without a run list, so read it directly.
         let mut raw = vec![0u8; record_size as usize];
         dev.read_at(boot.mft_lcn * cluster_size as u64, &mut raw)?;
@@ -161,6 +229,7 @@ impl Volume {
             wal,
             policy,
             fault: std::sync::Mutex::new(None),
+            gate: Gate::new(),
         })
     }
 
@@ -190,6 +259,12 @@ impl Volume {
     /// Whether this handle has been fail-stopped.
     pub fn is_fail_stopped(&self) -> bool {
         self.fault.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Hold this for the length of one mutation or one read (F-308). Re-entrant on the thread
+    /// that already holds it, so a mutation can use the ordinary read helpers underneath.
+    pub fn write_gate(&self) -> impl Drop + '_ {
+        self.gate.lock()
     }
 
     /// Guard every write path: a fail-stopped handle refuses with the original code.
@@ -304,6 +379,11 @@ impl Volume {
     }
 
     pub fn record(&self, number: u64) -> Result<Record> {
+        let _gate = self.write_gate();
+        self.record_inner(number)
+    }
+
+    fn record_inner(&self, number: u64) -> Result<Record> {
         self.mft().record(number)
     }
 

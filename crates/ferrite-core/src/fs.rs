@@ -112,6 +112,8 @@ impl Volume {
 
     /// Resolve a slash-separated path. Symlinks are not followed in Part 1 (F-205 is Part 2).
     pub fn lookup(&self, path: &str) -> Result<Entry> {
+        // A read must not overlap a commit, or it can see the new record with the old clusters.
+        let _gate = self.write_gate();
         let mut current = self.root_record();
         let parts = name::split_path(path)?;
         if parts.is_empty() {

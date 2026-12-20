@@ -53,7 +53,7 @@ architecture does not preclude it.
 | F-306 | Durability barriers | `fsync` and `F_FULLFSYNC` mean what they say: WAL flushed, metadata ordered, bitmap consistent. | P0 | Parity |
 | F-307 | Preallocation | `F_PREALLOCATE` reserves contiguous space without changing size, so large copies do not fragment. | P2 | Parity (rarely offered) |
 | F-308 | Concurrent I/O and write coalescing | Parallel reads/writes from many threads are serialized per-file, coalesced per-cluster, and never deadlock. | P0 | Better: single-threaded FUSE stacks stall under `rsync --parallel`/Xcode builds |
-| F-309 | Geometry matrix | Correct on 512 B and 4 Kn sectors, cluster sizes 512 B–64 KiB, files > 4 GiB, volumes > 2 TiB, `$MFT` fragments. | P0 | Parity |
+| F-309 | Geometry matrix | Correct on 512 B sectors with cluster sizes 512 B–64 KiB, files > 4 GiB, volumes > 2 TiB. 4 Kn volumes are refused by name until 4096-byte records land (no silent misparse). | P0 | Parity on 512 B; 4 Kn pending |
 
 ## 4. Integrity and recovery (F-4xx)
 

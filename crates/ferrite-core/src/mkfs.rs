@@ -156,6 +156,33 @@ struct Plan {
 }
 
 pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
+    let mut image = vec![0u8; opts.size_bytes as usize];
+    assemble(opts, &mut |off, bytes| {
+        let start = usize::try_from(off).map_err(|_| Error::InvalidArg("offset too large".into()))?;
+        image
+            .get_mut(start..start + bytes.len())
+            .ok_or_else(|| Error::InvalidArg("write past the end of the image".into()))?
+            .copy_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(image)
+}
+
+/// Build an image straight into a sparse file: only the metadata clusters are written and the
+/// rest stays holes. This is how a 3 TiB volume gets made without 3 TiB of RAM (F-309, F-502).
+pub fn build_sparse(path: impl AsRef<std::path::Path>, opts: &ImageOptions) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::create(path.as_ref())?;
+    file.set_len(opts.size_bytes)?;
+    assemble(opts, &mut |off, bytes| {
+        file.write_all_at(bytes, off)
+            .map_err(|e| Error::Io(std::io::Error::other(format!("sparse image write: {e}"))))
+    })
+}
+
+/// Lay out one volume image and send every region to `put`.
+fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
     if opts.cluster_size < 512 || opts.cluster_size % 512 != 0 {
         return Err(Error::InvalidArg("cluster size must be a multiple of 512".into()));
     }
@@ -516,22 +543,17 @@ pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
     }
 
     // 7. Assemble the image.
-    let mut image = vec![0u8; opts.size_bytes as usize];
-    image[0..boot.len()].copy_from_slice(&boot);
-    let mft_off = (mft_lcn * cs) as usize;
+    put(0, &boot)?;
+    let mft_off = mft_lcn * cs;
     for (i, rec) in records.iter().enumerate() {
-        let off = mft_off + i * RECORD_SIZE;
-        image[off..off + RECORD_SIZE].copy_from_slice(rec);
+        put(mft_off + i as u64 * RECORD_SIZE as u64, rec)?;
     }
-    let mirr_off = (mirr_lcn * cs) as usize;
+    let mirr_off = mirr_lcn * cs;
     for i in 0..4 {
-        let off = mirr_off + i * RECORD_SIZE;
-        image[off..off + RECORD_SIZE].copy_from_slice(&records[i]);
+        put(mirr_off + i as u64 * RECORD_SIZE as u64, &records[i])?;
     }
-    let up_off = (upcase_lcn * cs) as usize;
-    image[up_off..up_off + upcase_bytes_vec.len()].copy_from_slice(&upcase_bytes_vec);
-    let bm_off = (bitmap_lcn * cs) as usize;
-    image[bm_off..bm_off + bitmap.len()].copy_from_slice(&bitmap);
+    put(upcase_lcn * cs, &upcase_bytes_vec)?;
+    put(bitmap_lcn * cs, &bitmap)?;
 
     // File data.
     for plan in plans.iter() {
@@ -546,8 +568,7 @@ pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
             if written >= plan.data.len() {
                 break;
             }
-            let off = (*lcn * cs) as usize;
-            image[off..off + (end - written)].copy_from_slice(&plan.data[written..end]);
+            put(*lcn * cs, &plan.data[written..end])?;
             written = end;
         }
     }
@@ -556,8 +577,7 @@ pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
     if let Some(lcn) = root_index_lcn {
         let blocks = build_blocks(&root_children_plans, root_block_count, &upcase)?;
         for (i, block) in blocks.iter().enumerate() {
-            let off = (lcn as usize + i) * cs as usize;
-            image[off..off + block.len()].copy_from_slice(block);
+            put(lcn * cs + i as u64 * cs, block)?;
         }
     }
     for i in 0..plans.len() {
@@ -566,13 +586,13 @@ pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
         }
         let children: Vec<&Plan> = plans[i].children.iter().map(|c| &plans[*c]).collect();
         let blocks = build_blocks(&children, plans[i].index_blocks, &upcase)?;
+        let base = plans[i].index_lcn.unwrap_or(0);
         for (b, block) in blocks.iter().enumerate() {
-            let off = (plans[i].index_lcn.unwrap_or(0) as usize + b) * cs as usize;
-            image[off..off + block.len()].copy_from_slice(block);
+            put(base * cs + b as u64 * cs, block)?;
         }
     }
 
-    Ok(image)
+    Ok(())
 }
 
 fn flatten(nodes: &[Node], parent: u64, plans: &mut Vec<Plan>, next: &mut u64) -> Vec<usize> {

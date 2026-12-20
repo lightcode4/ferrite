@@ -155,6 +155,7 @@ impl<'a> Writer<'a> {
 
     /// Create a file in `dir_path`. Returns its record number.
     pub fn create_file(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
+        let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
         let r = self.create_file_inner(dir_path, file_name, data);
         self.guarded(r)
@@ -222,6 +223,7 @@ impl<'a> Writer<'a> {
 
     /// Remove a file (or empty directory) and free what it owned.
     pub fn unlink(&self, path: &str) -> Result<()> {
+        let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
         let r = self.unlink_inner(path);
         self.guarded(r)
@@ -271,6 +273,7 @@ impl<'a> Writer<'a> {
 
     /// Append bytes to a file, extending its run list in place (F-302).
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
         let r = self.append_inner(path, data);
         self.guarded(r)
@@ -278,13 +281,15 @@ impl<'a> Writer<'a> {
 
     fn append_inner(&self, path: &str, data: &[u8]) -> Result<()> {
         let size = self.vol.lookup(path)?.size;
-        self.overwrite_at(path, size, data)
+        // Inner call: the public `overwrite_at` would take the write gate we already hold.
+        self.overwrite_inner(path, size, data)
     }
 
     /// Resize a file (F-305). Growing is sparse: the size grows, the valid-data-length does not,
     /// and no cluster is allocated — reads past the valid data return zeros. Shrinking trims the
     /// run list and gives the tail's clusters back to `$Bitmap`.
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
+        let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
         let r = self.truncate_inner(path, size);
         self.guarded(r)
@@ -359,6 +364,10 @@ impl<'a> Writer<'a> {
                     kept.push(head);
                     let mut tail = r.clone();
                     tail.vcn = keep_clusters;
+                    // The tail starts `keep` clusters further into the same extent, so its LCN
+                    // moves with it. Freeing the wrong address leaks one cluster and frees one
+                    // that a record still points at (F-308 found this).
+                    tail.lcn = r.lcn.map(|lcn| lcn + keep);
                     tail.length = r.length - keep;
                     dropped.push(tail);
                 } else {
@@ -805,9 +814,94 @@ impl<'a> Writer<'a> {
         Ok(capacity)
     }
 
+    /// Reserve `bytes` of allocation beyond the current file size (F-307, `F_PREALLOCATE`).
+    ///
+    /// The file's `data_size` and valid-data-length do not move: nothing readable appears, and a
+    /// reader sees the same bytes as before. What changes is `alloc_size` — the clusters are
+    /// claimed in `$Bitmap` now, so the stream that fills them later does not fragment.
+    pub fn preallocate(&self, path: &str, bytes: u64) -> Result<()> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.preallocate_inner(path, bytes);
+        self.guarded(r)
+    }
+
+    fn preallocate_inner(&self, path: &str, bytes: u64) -> Result<()> {
+        let entry = self.vol.lookup(path)?;
+        let rec = self.vol.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::InvalidArg("path is a directory".into()));
+        }
+        let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
+        if data_attr.is_compressed() {
+            return Err(Error::Unsupported("preallocating a compressed file"));
+        }
+
+        let (size, init, old_runs, old_alloc) = match &data_attr.value {
+            crate::attr::Value::Resident(v) => (v.len() as u64, v.len() as u64, Vec::new(), 0u64),
+            crate::attr::Value::NonResident(nr) => {
+                (nr.data_size, nr.init_size, nr.runs.clone(), nr.alloc_size)
+            }
+        };
+        let cs = self.vol.cluster_size() as u64;
+        let want = (size + bytes).div_ceil(cs) * cs;
+        if want <= old_alloc {
+            return Ok(()); // already reserved at least this much
+        }
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        // A resident file has no clusters yet: its bytes move out before anything is reserved.
+        let mut runs = old_runs;
+        if runs.is_empty() && size > 0 {
+            let need = size.div_ceil(cs);
+            runs = alloc.alloc(need)?;
+            let old = self.vol.read_file(path)?;
+            stage_stream(&runs, cs, 0, &old, &mut plan)?;
+        }
+
+        let have = runlist::total_clusters(&runs);
+        let need = want / cs - have;
+        if need > 0 {
+            let more = alloc.alloc(need)?;
+            runs = append_runs(&runs, &more);
+        }
+        let alloc_size = runlist::total_clusters(&runs) * cs;
+
+        // Size and valid-data-length are untouched: this is a reservation, not a write.
+        let new_attr = nonresident_attr(&runs, alloc_size, size, init);
+        let times = now_filetime();
+        let mut fn_value = self
+            .vol
+            .attr_bytes(&rec.attr(ATTR_FILE_NAME)?.ok_or(Error::Corrupt("file has no $FILE_NAME"))?)?;
+        fn_value[0x28..0x30].copy_from_slice(&alloc_size.to_le_bytes());
+        fn_value[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &fn_value);
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
+        replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
+        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+
+        // The directory entry's sizes describe the file, not the reservation.
+        let key = IndexEntry {
+            file_ref: entry.record,
+            name: crate::mft::FileName { alloc_size, size, ..self.file_name_of(&rec)? },
+            child_vcn: None,
+            is_last: false,
+        };
+        let parent_raw = self.parent_with_entry(entry.parent, key, true, &mut alloc, &mut plan)?;
+        self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan)
+    }
+
     /// Write `bytes` at `offset`, zero-filling any gap. Small files stay resident; larger ones
     /// extend their run list in place rather than being rebuilt (F-302).
     pub fn overwrite_at(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
         let r = self.overwrite_inner(path, offset, bytes);
         self.guarded(r)
@@ -819,11 +913,11 @@ impl<'a> Writer<'a> {
         if rec.is_dir() {
             return Err(Error::InvalidArg("path is a directory".into()));
         }
-        let end = offset + bytes.len() as u64;
         let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
 
         // Compressed data is read-only unless the caller opted into decompress-on-write (F-304).
         if data_attr.is_compressed() {
+            let end = offset + bytes.len() as u64;
             if !self.vol.write_policy().decompress_on_write {
                 return Err(Error::Unsupported(
                     "file is compressed; writing needs the decompress-on-write policy",
@@ -839,10 +933,16 @@ impl<'a> Writer<'a> {
             return self.rewrite(path, &content);
         }
 
-        let (old_size, old_runs) = match &data_attr.value {
-            crate::attr::Value::Resident(v) => (v.len() as u64, Vec::new()),
-            crate::attr::Value::NonResident(nr) => (nr.data_size, nr.runs.clone()),
+        let (old_size, old_init, old_runs) = match &data_attr.value {
+            crate::attr::Value::Resident(v) => (v.len() as u64, v.len() as u64, Vec::new()),
+            crate::attr::Value::NonResident(nr) => (nr.data_size, nr.init_size, nr.runs.clone()),
         };
+
+        let end = offset + bytes.len() as u64;
+        // Past the valid data length the file reads as zeros, so a write that starts beyond it has
+        // to lay those zeros down rather than promote stale clusters into view (F-305). The
+        // resident path grows its value; the clustered path writes the gap cluster by cluster.
+        let zero_from = old_init.min(offset);
 
         // Resident files are tiny by definition: splice the whole value and rewrite the record.
         if old_runs.is_empty() && end <= RESIDENT_LIMIT as u64 {
@@ -883,7 +983,7 @@ impl<'a> Writer<'a> {
         // Write only the clusters this call touches. A boundary cluster is read back so bytes
         // outside the written range survive — but the read must see this transaction's own staged
         // bytes, not the on-disk ones it is about to replace.
-        let first = offset / cs;
+        let first = zero_from / cs;
         let last = (end + cs - 1) / cs;
         for c in first..last.max(first + 1) {
             let lo = c * cs;
@@ -898,13 +998,20 @@ impl<'a> Writer<'a> {
                 Some(i) => plan.writes[i].1.clone(),
                 None => {
                     let mut b = vec![0u8; cs as usize];
-                    if lo < old_size {
-                        let keep = (old_size.min(hi) - lo) as usize;
+                    if lo < old_init {
+                        let keep = (old_init.min(hi) - lo) as usize;
                         read_stream(&runs, cs, lo, &mut b[..keep], self.vol.dev())?;
                     }
                     b
                 }
             };
+            // The gap the write skipped over is defined as zeros, and we are writing it.
+            let zero_lo = zero_from.max(lo);
+            let zero_hi = offset.min(hi);
+            if zero_hi > zero_lo {
+                let dst = (zero_lo - lo) as usize;
+                buf[dst..dst + (zero_hi - zero_lo) as usize].fill(0);
+            }
             let from = offset.max(lo);
             let to = end.min(hi);
             if to > from {
@@ -919,7 +1026,8 @@ impl<'a> Writer<'a> {
         }
 
         let new_size = old_size.max(end);
-        let new_attr = nonresident_attr(&runs, alloc_size, new_size, new_size);
+        let new_init = old_init.max(end);
+        let new_attr = nonresident_attr(&runs, alloc_size, new_size, new_init);
         let times = now_filetime();
         let mut fn_value = self
             .vol
