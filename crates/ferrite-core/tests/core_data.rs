@@ -338,3 +338,54 @@ fn t_305_size_vs_vdl() {
     assert_eq!(vol.lookup("sparse.bin").expect("lookup after remount").size, 3 * 4096);
     assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
 }
+
+/// A compressed file refuses writes by default and leaves the volume untouched; with the
+/// decompress-on-write policy the write lands and the stream becomes plain (T-304 / F-304).
+#[test]
+fn t_304_compressed_write_policy() {
+    let payload = "compressed payload;".repeat(100);
+    let original = mkfs::build(&ImageOptions {
+        tree: vec![mkfs::Node::file("packed.bin", payload.clone()).compressed()],
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
+
+    // Default policy: a refusal, not a half-write.
+    let dir = wal_dir("compressed-refuse");
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+        let before = dev.snapshot();
+        let err = w.append("packed.bin", b"x").err().expect("append must be refused");
+        assert!(
+            matches!(err, ferrite_core::Error::Unsupported(_)),
+            "expected EOPNOTSUPP, got {err:?}"
+        );
+        let err = w.truncate("packed.bin", 10).err().expect("truncate must be refused");
+        assert!(matches!(err, ferrite_core::Error::Unsupported(_)), "got {err:?}");
+        assert_eq!(dev.snapshot(), before, "a refused write must not touch the disk");
+    }
+
+    // Opt in: the write lands, and the file is no longer compressed.
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&wal_dir("compressed-allow")).expect("wal"));
+    let vol = Volume::open_rw_with_policy(
+        dev.clone(),
+        wal.clone(),
+        ferrite_core::volume::WritePolicy { decompress_on_write: true, ..Default::default() },
+    )
+    .expect("open rw with policy");
+    let w = Writer::new(&vol);
+    w.append("packed.bin", b"x").expect("allowed write");
+    let mut expected = payload.clone().into_bytes();
+    expected.push(b'x');
+    assert_eq!(vol.read_file("packed.bin").expect("read"), expected);
+    let rec = vol.record(vol.lookup("packed.bin").expect("lookup").record).expect("record");
+    assert!(
+        !rec.data_attr().expect("data").expect("some").is_compressed(),
+        "the stream must be plain after a decompress-on-write"
+    );
+    vol.close_clean().expect("clean unmount");
+}

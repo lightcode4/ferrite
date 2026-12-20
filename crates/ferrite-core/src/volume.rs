@@ -35,6 +35,9 @@ pub struct WritePolicy {
     pub allow_busy_logfile: bool,
     /// Mount RW even though `VOLUME_DIRTY` was already set on arrival.
     pub allow_dirty: bool,
+    /// Rewrite a compressed file uncompressed when it is written to. Off by default: a silent
+    /// decompression is a silent format change, and F-304 says the caller has to ask for it.
+    pub decompress_on_write: bool,
 }
 
 pub struct Volume {
@@ -47,11 +50,12 @@ pub struct Volume {
     sector_size: u32,
     index_block_size: u32,
     wal: Option<Arc<crate::txn::Wal>>,
+    policy: WritePolicy,
 }
 
 impl Volume {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self> {
-        Self::open_inner(dev, None)
+        Self::open_inner(dev, None, WritePolicy::default())
     }
 
     /// Open for writing: the sidecar log is replayed first, so a previous crash is repaired
@@ -71,7 +75,7 @@ impl Volume {
         if !dev.is_writable() {
             return Err(Error::ReadOnly);
         }
-        let vol = Self::open_inner(dev, Some(wal))?;
+        let vol = Self::open_inner(dev, Some(wal), policy.clone())?;
         let info = vol.info()?;
         if info.logfile_size > 0 {
             if !policy.allow_busy_logfile {
@@ -95,7 +99,11 @@ impl Volume {
         }
     }
 
-    fn open_inner(dev: Arc<dyn BlockDevice>, wal: Option<Arc<crate::txn::Wal>>) -> Result<Self> {
+    fn open_inner(
+        dev: Arc<dyn BlockDevice>,
+        wal: Option<Arc<crate::txn::Wal>>,
+        policy: WritePolicy,
+    ) -> Result<Self> {
         let mut boot_buf = [0u8; crate::boot::BOOT_SECTOR_SIZE];
         dev.read_at(0, &mut boot_buf)?;
         let boot = BootSector::parse(&boot_buf)?;
@@ -147,6 +155,7 @@ impl Volume {
             sector_size,
             index_block_size,
             wal,
+            policy,
         })
     }
 
@@ -163,6 +172,11 @@ impl Volume {
     /// Raw record bytes, still update-sequence protected — what the write path patches.
     pub fn mft_record_raw(&self, number: u64) -> Result<Vec<u8>> {
         Ok(self.mft().read_record_raw(number)?.1)
+    }
+
+    /// This handle's write policy (F-304's decompress-on-write switch lives here).
+    pub fn write_policy(&self) -> &WritePolicy {
+        &self.policy
     }
 
     /// The sidecar log, when this handle is writable.

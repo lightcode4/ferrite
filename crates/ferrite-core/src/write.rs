@@ -259,11 +259,18 @@ impl<'a> Writer<'a> {
         if rec.is_dir() {
             return Err(Error::InvalidArg("path is a directory".into()));
         }
-        if rec
-            .data_attr()?
-            .is_some_and(|a| a.is_compressed())
-        {
-            return Err(Error::Unsupported("truncating a compressed file"));
+        let compressed = rec.data_attr()?.is_some_and(|a| a.is_compressed());
+        if compressed {
+            if !self.vol.write_policy().decompress_on_write {
+                return Err(Error::Unsupported(
+                    "file is compressed; truncating it needs the decompress-on-write policy",
+                ));
+            }
+            let mut content = self.vol.read_file(path)?;
+            content.resize(size as usize, 0);
+            self.vol
+                .log_session("truncate: compressed file decompressed because the policy allowed it")?;
+            return self.rewrite(path, &content);
         }
         let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
 
@@ -771,6 +778,23 @@ impl<'a> Writer<'a> {
         }
         let end = offset + bytes.len() as u64;
         let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
+
+        // Compressed data is read-only unless the caller opted into decompress-on-write (F-304).
+        if data_attr.is_compressed() {
+            if !self.vol.write_policy().decompress_on_write {
+                return Err(Error::Unsupported(
+                    "file is compressed; writing needs the decompress-on-write policy",
+                ));
+            }
+            let mut content = self.vol.read_file(path)?;
+            if (content.len() as u64) < end {
+                content.resize(end as usize, 0);
+            }
+            content[offset as usize..end as usize].copy_from_slice(bytes);
+            self.vol
+                .log_session("write: compressed file decompressed because the policy allowed it")?;
+            return self.rewrite(path, &content);
+        }
 
         let (old_size, old_runs) = match &data_attr.value {
             crate::attr::Value::Resident(v) => (v.len() as u64, Vec::new()),
