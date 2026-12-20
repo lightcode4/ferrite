@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+._*
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Swift / Xcode
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+
+# Generated test fixtures (rebuilt by `cargo xtask fixture`, never committed)
+/tests/fixtures/images/
+*.ntfs.img
+*.ntfs.img.zst
+
+# Local artifacts
+/output/
+/logs/
+/diag-*.zip
+.env
+.env.*
