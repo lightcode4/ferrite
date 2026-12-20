@@ -94,6 +94,7 @@ cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --j
 cargo run -p ferrite-cli -- repair  <image> [--wal DIR]
 cargo run -p ferrite-cli -- rollback <image> [--wal DIR]
 cargo run -p ferrite-cli -- image create <out.img> --size 32MiB
+cargo run -p ferrite-cli -- diag    <image> [-o bundle.zip]   # redacted support bundle, F-505
 cargo test -p ferrite-core            # unit + image-based integration tests, no Apple APIs
 cargo test -p ferrite-core --test fs_names
 # Planned, not yet in the tree — do not treat as runnable until the xtask crate lands:

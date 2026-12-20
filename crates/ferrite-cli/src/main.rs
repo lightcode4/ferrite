@@ -66,6 +66,7 @@ fn usage() -> u8 {
   ferrite repair <image> [--wal DIR] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
+  ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
 exit codes:
   0  ok
@@ -343,6 +344,84 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             }
             // Leave the volume clean: an open RW session sets the dirty flag (F-402).
             vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "diag" => {
+            // `ferrite diag <image> [-o bundle.zip]` — a support bundle safe to send us (F-505).
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let wal_dir = args
+                .iter()
+                .position(|a| a == "--wal")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let out = args
+                .iter()
+                .position(|a| a == "-o" || a == "--out")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| format!("{path}.diag.zip"));
+
+            let mut entries = Vec::new();
+            entries.push(ferrite_core::diag::Entry::text(
+                "version.txt",
+                format!(
+                    "ferrite {}\ncli schema {}\nrustc {}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    JSON_SCHEMA,
+                    option_env!("RUSTC_VERSION").unwrap_or("unknown")
+                ),
+            ));
+
+            // Geometry, if the volume opens; a volume too broken to open is itself worth reporting.
+            let volume_text = match open(path) {
+                Ok(vol) => match vol.info() {
+                    Ok(info) => format!(
+                        "label: {}\nserial: {:#018x}\nsector: {}\ncluster: {}\nclusters: {}\nsize: {}\nrecord: {}\nindex block: {}\ncapacity: {}\ndirty: {}\nlogfile: {}\nread-only: {}\n",
+                        info.label.unwrap_or_else(|| "(none)".into()),
+                        info.serial,
+                        info.bytes_per_sector,
+                        info.cluster_size,
+                        info.cluster_count,
+                        info.size_bytes,
+                        info.mft_record_size,
+                        info.index_block_size,
+                        info.record_capacity,
+                        info.dirty,
+                        info.logfile_size,
+                        info.read_only
+                    ),
+                    Err(e) => format!("volume opened but would not report geometry: {e}\n"),
+                },
+                Err(e) => format!("volume did not open: {e}\n"),
+            };
+            entries.push(ferrite_core::diag::Entry::text("volume.txt", volume_text));
+
+            // Last 500 decisions, redacted. Only the tail: a support bundle is not an archive.
+            let log_path = std::path::Path::new(&wal_dir).join("session.log");
+            let log = std::fs::read_to_string(&log_path).unwrap_or_else(|_| String::new());
+            entries.push(ferrite_core::diag::Entry::text(
+                "decisions.log",
+                ferrite_core::diag::redact(&ferrite_core::diag::tail(&log, 500)),
+            ));
+
+            let bytes = ferrite_core::diag::bundle(&entries)?;
+            std::fs::write(&out, &bytes)?;
+            if json {
+                let names: Vec<String> = entries
+                    .iter()
+                    .map(|e| json_string(&e.name))
+                    .collect();
+                println!(
+                    "{{\"schema\":{},\"command\":\"diag\",\"path\":{},\"bytes\":{},\"entries\":[{}]}}",
+                    JSON_SCHEMA,
+                    json_string(&out),
+                    bytes.len(),
+                    names.join(",")
+                );
+            } else {
+                println!("wrote {out} ({} bytes, {} entries)", bytes.len(), entries.len());
+            }
             Ok(EXIT_OK)
         }
         "image" => {

@@ -408,3 +408,67 @@ fn t_504_cli_json_contract() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// T-505 / F-505: `ferrite diag` writes a real zip that describes the volume and nothing else —
+/// no file contents, no user paths, no credentials — and it is small enough to email.
+#[test]
+fn t_505_diag_bundle_redacted() {
+    use std::process::Command;
+
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string());
+    let tmp = std::env::temp_dir().join(format!("ferrite-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+
+    let image = tmp.join("diag.img");
+    ferrite_core::mkfs::build_sparse(&image, &ferrite_core::mkfs::ImageOptions::default())
+        .expect("image");
+    let image_s = image.to_string_lossy().to_string();
+
+    // A session log that is everything a support bundle must not leak: a person's path, a token,
+    // a password, and a private-key banner.
+    let wal = tmp.join("wal");
+    std::fs::create_dir_all(&wal).expect("wal dir");
+    std::fs::write(
+        wal.join("session.log"),
+        "2026-01-01 open /Volumes/FerriteTest ro\n\
+         2026-01-01 set_times /Users/alice/Desktop/secret-project/notes.txt\n\
+         export AWS_SECRET=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n\
+         Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n\
+         -----BEGIN RSA PRIVATE KEY-----\n\
+         2026-01-01 close clean\n",
+    )
+    .expect("log");
+
+    let out = tmp.join("bundle.zip");
+    let res = Command::new(&bin)
+        .args(["diag", &image_s, "--wal", &wal.to_string_lossy(), "-o", &out.to_string_lossy(), "--json"])
+        .output()
+        .expect("spawn ferrite diag");
+    assert!(res.status.success(), "diag failed: {}", String::from_utf8_lossy(&res.stderr));
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(stdout.contains("\"command\":\"diag\""), "{stdout}");
+    assert!(stdout.contains("\"version.txt\"") && stdout.contains("\"decisions.log\""), "{stdout}");
+
+    let zip = std::fs::read(&out).expect("bundle exists");
+    assert_eq!(&zip[0..4], &0x0403_4b50u32.to_le_bytes(), "starts with a local file header");
+    assert_eq!(&zip[zip.len() - 22..zip.len() - 18], &0x0605_4b50u32.to_le_bytes(), "EOCD present");
+    let entries = u16::from_le_bytes([zip[zip.len() - 12], zip[zip.len() - 11]]);
+    assert_eq!(entries, 3, "version, volume, decisions");
+
+    let text = String::from_utf8_lossy(&zip);
+    // The facts we want are there.
+    assert!(text.contains("volume.txt"), "geometry entry present");
+    assert!(text.contains("cluster:"), "geometry reported");
+    assert!(text.contains("2026-01-01 close clean"), "harmless log lines survive");
+    // The facts we must never ship are not.
+    for needle in ["alice", "secret-project", "wJalrXUtnFEMI", "eyJhbGciOiJIUzI1NiJ9", "PRIVATE KEY", "Bear"] {
+        assert!(!text.contains(needle), "bundle leaked {needle:?}");
+    }
+    // And it is diagnostics, not data: the fixture's file contents never appear.
+    assert!(!text.contains("hello from ferrite"), "bundle must not carry file contents");
+    assert!(zip.len() < 64 * 1024, "bundle is {} bytes", zip.len());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
