@@ -311,9 +311,10 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     _ => i += 1,
                 }
             }
-            let bytes = mkfs::build(&opts)?;
-            std::fs::write(out, &bytes)?;
-            println!("wrote {} bytes to {out}", bytes.len());
+            // Sparse: only the metadata clusters are written, so an 8 GiB image costs megabytes
+            // on disk until data lands in it (F-502).
+            mkfs::build_sparse(out, &opts)?;
+            println!("wrote sparse image {out} ({} bytes declared)", opts.size_bytes);
             Ok(EXIT_OK)
         }
         _ => Ok(usage()),

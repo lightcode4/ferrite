@@ -4,14 +4,14 @@
 //! says so (INV-2/INV-3). These tests interrupt the transaction at the only place that matters —
 //! between "log prepared" and "log committed" — and check that the volume is still the old one.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::txn::{ReplayReport, Wal};
 use ferrite_core::volume::WritePolicy;
-use ferrite_core::{Error, Result, Volume};
+use ferrite_core::{verify, Error, Result, Volume};
 
 mod support;
 
@@ -417,9 +417,130 @@ fn t_404_crash_replay_three_state() {
     }
 }
 
-/// T-408 (INV-5): when a write path discovers a structural inconsistency, the handle drops to
-/// read-only, every later write fails with EIO naming that inconsistency, and nothing further is
-/// written. Reads keep working — we stop writing, we do not stop serving what we can still trust.
+/// A device whose writes sit in a buffer until a sync moves them down, the way a drive with a
+/// volatile write cache behaves. Dropping the buffer is a power cut.
+struct VolatileDevice {
+    disk: MemDevice,
+    pending: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>,
+    syncing: AtomicBool,
+}
+
+impl VolatileDevice {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            disk: MemDevice::new(bytes),
+            pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            syncing: AtomicBool::new(true),
+        }
+    }
+
+    fn set_syncing(&self, on: bool) {
+        self.syncing.store(on, Ordering::SeqCst);
+    }
+
+    /// The bytes that would survive a power cut right now.
+    fn powered_off(&self) -> Vec<u8> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.disk.snapshot()
+    }
+}
+
+impl BlockDevice for VolatileDevice {
+    fn len(&self) -> u64 {
+        self.disk.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.disk.read_at(offset, buf)?;
+        // Reads see the buffer too: the drive is consistent, just not yet durable.
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let end = offset + buf.len() as u64;
+        let mut covered: u64 = offset;
+        for (at, bytes) in pending.range(..end) {
+            let at = *at;
+            let stop = (at + bytes.len() as u64).min(end);
+            if stop <= covered {
+                continue;
+            }
+            let from = covered.max(at);
+            let skip = (from - at) as usize;
+            let n = (stop - from) as usize;
+            buf[(from - offset) as usize..(from - offset) as usize + n]
+                .copy_from_slice(&bytes[skip..skip + n]);
+            covered = stop;
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(offset, buf.to_vec());
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        if !self.syncing.load(Ordering::SeqCst) {
+            return Ok(()); // a lost flush
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (offset, bytes) in std::mem::take(&mut *pending) {
+            self.disk.write_at(offset, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
+/// T-306 / F-306: a committed-and-synced write survives power loss; a write whose sync was lost
+/// leaves the previous state, never a half-applied one.
+#[test]
+fn t_306_durability_barriers() {
+    use ferrite_core::write::Writer;
+
+    let original = image();
+    let dev = Arc::new(VolatileDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(wal_dir("durable")).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let w = Writer::new(&vol);
+
+    // Write, then ask for the barrier the way a client's fsync does.
+    w.create_file("", "durable.bin", b"first version").expect("create");
+    vol.sync().expect("explicit fsync");
+
+    // Power cut: the buffer is gone.
+    let after_fsync = dev.powered_off();
+    {
+        let vol = Volume::open(Arc::new(MemDevice::new(after_fsync.clone()))).expect("remount");
+        assert_eq!(vol.read_file("durable.bin").expect("read"), b"first version");
+        assert!(verify::verify_deep(&vol).is_empty(), "a synced volume must verify clean");
+    }
+
+    // A device that drops flushes must leave the old bytes — not half of them — and must still
+    // verify clean when it comes back.
+    let dev2 = Arc::new(VolatileDevice::new(after_fsync.clone()));
+    dev2.set_syncing(false);
+    let wal2 = Arc::new(Wal::open(wal_dir("durable-3")).expect("wal"));
+    let vol2 = Volume::open_rw(dev2.clone(), wal2.clone()).expect("open rw");
+    let w3 = Writer::new(&vol2);
+    w3.append("durable.bin", b" lost update").expect("append onto volatile cache");
+    vol2.sync().expect("fsync that the hardware ignored");
+    let survived = dev2.powered_off();
+    let vol3 = Volume::open(Arc::new(MemDevice::new(survived))).expect("remount after loss");
+    let content = vol3.read_file("durable.bin").expect("read");
+    assert_eq!(content, b"first version", "an unsynced write must not appear");
+    assert!(
+        verify::verify_deep(&vol3).is_empty(),
+        "a volume that lost an unflushed write must still be structurally sound"
+    );
+    vol.close_clean().expect("clean unmount");
+    vol2.close_clean().expect("clean unmount");
+}
+
 #[test]
 fn t_408_fail_stop_readonly() {
     use ferrite_core::write::Writer;

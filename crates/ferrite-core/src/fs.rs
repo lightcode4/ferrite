@@ -46,6 +46,26 @@ pub struct PosixAttrs {
     pub mode: u32,
 }
 
+/// The four NTFS timestamps, in 100 ns units since 1601-01-01 (`FILETIME`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Times {
+    pub created: u64,
+    pub modified: u64,
+    pub mft_modified: u64,
+    pub accessed: u64,
+}
+
+impl Times {
+    /// The fields a caller may change; `None` leaves a stamp alone (F-207).
+    pub fn patched_with(self, modified: Option<u64>, accessed: Option<u64>) -> Self {
+        Self {
+            modified: modified.unwrap_or(self.modified),
+            accessed: accessed.unwrap_or(self.accessed),
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub record: u64,

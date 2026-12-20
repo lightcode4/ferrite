@@ -1217,6 +1217,84 @@ fn patch_standard_info(raw: &mut [u8], times: u64, flags: u32) -> Result<()> {
     Err(Error::Corrupt("record has no $STANDARD_INFORMATION"))
 }
 
+/// Set mtime/atime on an existing record (F-207, `utimensat`). `$STANDARD_INFORMATION` is the
+/// authority for times; `$FILE_NAME` carries a copy that Windows shows in a directory listing, so
+/// both move together or a Windows user sees a stale date.
+impl Volume {
+    pub fn set_times(&self, path: &str, times: crate::fs::Times) -> Result<()> {
+        let _gate = self.write_gate();
+        self.check_writable()?;
+        let r = self.set_times_inner(path, times);
+        match r {
+            Err(Error::Corrupt(code)) => {
+                let detail = format!("write path hit {code}; handle is now read-only");
+                self.fail_stop(code, detail.clone());
+                Err(Error::Fault { code, detail })
+            }
+            other => other,
+        }
+    }
+
+    fn set_times_inner(&self, path: &str, times: crate::fs::Times) -> Result<()> {
+        let entry = self.lookup(path)?;
+        let rec = self.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::InvalidArg("setting times on a directory is not supported yet".into()));
+        }
+
+        let (dev_off, mut raw) = self.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.sector_size())?;
+        set_standard_info_times(&mut raw, times)?;
+
+        // Mirror the two user-visible stamps into `$FILE_NAME`.
+        let fn_attr = rec
+            .attr(ATTR_FILE_NAME)?
+            .ok_or(Error::Corrupt("file has no $FILE_NAME"))?;
+        let mut fn_value = self.attr_bytes(&fn_attr)?;
+        fn_value[0x08..0x10].copy_from_slice(&times.created.to_le_bytes());
+        fn_value[0x10..0x18].copy_from_slice(&times.modified.to_le_bytes());
+        fn_value[0x18..0x20].copy_from_slice(&times.mft_modified.to_le_bytes());
+        fn_value[0x20..0x28].copy_from_slice(&times.accessed.to_le_bytes());
+        replace_attr(&mut raw, ATTR_FILE_NAME, &resident_attr(ATTR_FILE_NAME, &fn_value))?;
+
+        crate::mft::Record::protect(&mut raw, self.sector_size(), usn)?;
+        let mut txn = self.txn()?;
+        txn.write(dev_off, &raw)?;
+        txn.commit()
+    }
+}
+
+/// Overwrite the four stamps in the record's `$STANDARD_INFORMATION`, leaving flags alone.
+fn set_standard_info_times(raw: &mut [u8], times: crate::fs::Times) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    let mut pos = start;
+    while pos + 8 <= used {
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used || pos + len > raw.len() {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        if t == ATTR_STANDARD_INFORMATION {
+            let val = pos + u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+            if val + 0x20 > raw.len() {
+                return Err(Error::Corrupt("$STANDARD_INFORMATION value is truncated"));
+            }
+            for (i, stamp) in
+                [times.created, times.modified, times.mft_modified, times.accessed].iter().enumerate()
+            {
+                raw[val + i * 8..val + i * 8 + 8].copy_from_slice(&stamp.to_le_bytes());
+            }
+            return Ok(());
+        }
+        pos += len;
+    }
+    Err(Error::Corrupt("record has no $STANDARD_INFORMATION"))
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir == "/" {
         name.to_string()

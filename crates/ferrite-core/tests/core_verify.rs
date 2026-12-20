@@ -268,3 +268,54 @@ fn t_406_bitmap_repair_scoped() {
     assert!(report.changes.is_empty(), "a refusal must change nothing");
     assert_eq!(dev.snapshot(), before, "a refusal must not write");
 }
+
+/// T-502 / F-502: `ferrite image create --size 8GiB` writes a sparse image — megabytes on disk,
+/// gigabytes of capacity — that mounts read-write, takes data, and verifies.
+#[test]
+fn t_502_image_create_sparse() {
+    use ferrite_core::blockdev::FileDevice;
+    use std::os::unix::fs::MetadataExt;
+
+    let path = std::env::temp_dir().join(format!("ferrite-sparse-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let opts = mkfs::ImageOptions {
+        size_bytes: 8 * 1024 * 1024 * 1024,
+        cluster_size: 4096,
+        ..Default::default()
+    };
+    mkfs::build_sparse(&path, &opts).expect("sparse image");
+
+    let meta = std::fs::metadata(&path).expect("metadata");
+    assert_eq!(meta.len(), 8 * 1024 * 1024 * 1024, "the image declares its full size");
+    assert!(
+        meta.blocks() * 512 < 32 * 1024 * 1024,
+        "8 GiB of declared capacity should cost megabytes on disk, not {} bytes",
+        meta.blocks() * 512
+    );
+
+    let dir = std::env::temp_dir().join(format!("ferrite-sparse-wal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let dev: Arc<dyn BlockDevice> =
+            Arc::new(FileDevice::open_read_write(&path).expect("open rw"));
+        let wal = Arc::new(ferrite_core::txn::Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("mount rw");
+        let info = vol.info().expect("info");
+        assert_eq!(info.size_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(info.cluster_count, 2 * 1024 * 1024, "capacity is reported in clusters");
+        assert!(!info.read_only);
+
+        let payload: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let w = ferrite_core::write::Writer::new(&vol);
+        w.create_file("", "mib.bin", &payload).expect("write 1 MiB");
+        assert_eq!(vol.read_file("mib.bin").expect("read"), payload);
+        let findings = ferrite_core::verify::verify_deep(&vol);
+        assert!(findings.is_empty(), "{:?}", findings.iter().map(|f| &f.code).collect::<Vec<_>>());
+        vol.set_dirty(false).expect("clean unmount");
+    }
+
+    let grown = std::fs::metadata(&path).expect("metadata").blocks() * 512;
+    assert!(grown < 64 * 1024 * 1024, "1 MiB of data should not balloon the image: {grown}");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+}

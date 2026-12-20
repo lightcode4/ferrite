@@ -261,6 +261,13 @@ impl Volume {
         self.fault.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
+    /// Flush the device (F-306): what a caller expects `fsync` to mean. Commits sync on their
+    /// own; this is for the barrier a filesystem client asks for explicitly.
+    pub fn sync(&self) -> Result<()> {
+        let _gate = self.write_gate();
+        self.dev.sync()
+    }
+
     /// Hold this for the length of one mutation or one read (F-308). Re-entrant on the thread
     /// that already holds it, so a mutation can use the ordinary read helpers underneath.
     pub fn write_gate(&self) -> impl Drop + '_ {
@@ -468,6 +475,25 @@ impl Volume {
     }
 
     /// Read a file's unnamed `$DATA`, decompressing when the attribute is compressed (F-303).
+    /// The four timestamps straight off `$STANDARD_INFORMATION` (F-207): no rounding, no
+    /// timezone, no host clock — the on-disk values, at 100 ns resolution.
+    pub fn times(&self, rec: &Record) -> Result<crate::fs::Times> {
+        let attr = rec
+            .attr(crate::attr::ATTR_STANDARD_INFORMATION)?
+            .ok_or(Error::Corrupt("record has no $STANDARD_INFORMATION"))?;
+        let bytes = self.attr_bytes(&attr)?;
+        if bytes.len() < 0x20 {
+            return Err(Error::Corrupt("$STANDARD_INFORMATION truncated"));
+        }
+        let at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap_or_default());
+        Ok(crate::fs::Times {
+            created: at(0x00),
+            modified: at(0x08),
+            mft_modified: at(0x10),
+            accessed: at(0x18),
+        })
+    }
+
     pub fn record_data(&self, rec: &Record) -> Result<Vec<u8>> {
         let data = rec.data_attr()?.ok_or(Error::NotFound)?;
         match &data.value {
