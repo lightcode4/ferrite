@@ -1,0 +1,379 @@
+# SPEC.md — Ferrite: our own NTFS engine for macOS
+
+Status: **draft v0.1** · Owner: engine · Supersedes: none
+Companion docs: `features.md` (product), `AGENTS.md` (rules), `research/rea-ntfs-for-mac.md` (evidence)
+
+---
+
+## 1. Goal and scope
+
+Ship `Ferrite`: a read/write NTFS filesystem for macOS that needs **no kernel extension, no
+macFUSE, and no reduction of system security**, implemented as a user-space FSKit module over an
+NTFS engine we write ourselves.
+
+**In scope (v1):** mount read-only and read-write, full POSIX file semantics on NTFS volumes,
+crash-safe metadata updates, dirty-volume safety, verify/format, CLI + menu-bar app, Developer ID
+and App Store packaging.
+
+**Out of scope:** see `features.md` §"Explicit non-goals" — BitLocker/EFS, partitioning, `$LogFile`
+replay, kext/FUSE fallbacks.
+
+**Success looks like:** a user formats a 2 TB USB SSD as NTFS on Windows, moves it to a Mac, edits
+files for a day, ejects, and plugs it back into Windows — and Windows shows no dirty bit, no
+chkdsk prompt, no lost file, and byte-identical names.
+
+---
+
+## 2. Environment facts that shape the design
+
+These are measured or documented constraints, not preferences. Each drove a decision in §3.
+
+1. **macOS reads NTFS but does not write it.** Write support was removed from the in-box driver by
+   the Ventura era; tooling that "re-enables" it either used a hidden pre-Ventura re-mount path or
+   now depends on `NTFS-3G` + `macFUSE` ([Mounty](https://mounty.app/)).
+2. **FSKit is the supported user-space path.** Available from macOS 15.4, it lets a filesystem ship
+   as an app extension (`FSModule`) running in user space, wired into Disk Arbitration, NetFS and
+   `mount(8)`, and it is compatible with Mac App Store distribution. The current release supports
+   only `FSUnaryFileSystem` — one resource, one volume per container ([Apple](https://developer.apple.com/documentation/fskit)).
+   NTFS volumes are exactly that shape, so this is not a constraint for us.
+3. **The in-box read-only NTFS driver masks third-party FSKit NTFS modules during probing.**
+   DiskArbitration lets kext probes run first, so a third-party NTFS `FSModule` is never selected
+   automatically; `mount -F` is the escape hatch, and on physical disks it then hits privilege
+   problems because `fskitd` did not open the device as root ([Apple Developer Forums](https://developer.apple.com/forums/tags/fskit)).
+   → This is our highest-risk unknown and gets its own decision (§3.4) and its own spike (Part 1).
+4. **Kext drivers cost the user real security.** On Apple silicon a kext flow requires booting into
+   Recovery and lowering the security policy. That is the single strongest reason a user looks for
+   an alternative, and the reason INV-1 exists.
+5. **Incumbent capability baseline** (so v1 is not a downgrade): all NTFS versions from NT 3.1 to
+   Windows 11, compressed and sparse file access, automount, volume format/check/repair,
+   Boot Camp compatibility, full non-Latin name support ([Paragon](https://www.paragon-software.com/us/home/ntfs-mac/));
+   smart caching, native xattrs, filename translation, image creation ([Tuxera](https://ntfsformac.tuxera.com/)).
+   FSKit-based competitors now exist ([iBoysoft](https://iboysoft.com/ntfs-for-mac/iboysoft-ntfs-for-mac-fskit-based-user-space-driver.html),
+   [NTFSTool](https://ntfstool.com/security)), which confirms the architecture but not the execution.
+
+Local dev box (verified 2026-12-20): macOS 27.2.1 arm64, `rustc 1.100.0`, `cargo 1.100.0`,
+Apple clang, Swift from Command Line Tools. **No NTFS volume is currently attached**, so all
+development happens on generated images.
+
+---
+
+## 3. Architecture decisions
+
+### 3.1 Layering
+
+```
+SwiftUI app  ──────────────┐
+                           ├── FerriteHelper (SMAppService daemon, root, mount/format only)
+FSModule (Swift, FSKit) ───┤
+  FSUnaryFileSystem        │
+  FSUnaryFileSystemOperations
+        │  C ABI (ferrite_bridge_*)
+        ▼
+ferrite-bridge (Rust, cdylib + staticlib)   ← only unsafe + errno mapping
+        ▼
+ferrite-core (Rust)  boot · mft · attr · upcase · txn · fs · volume
+        ▼
+BlockDevice trait → RawDevice (app) | FileDevice (tests) | MockDevice (unit)
+```
+
+Nothing above the bridge knows NTFS; nothing in core knows FSKit or errno.
+
+### 3.2 Why Rust core + Swift shell
+
+The FSKit entry point must be Swift/Obj-C (app extension, App Store compatible). The on-disk engine
+benefits most from memory safety plus cheap fuzzing and property testing in CI on Linux, with no
+Apple frameworks. Bridge surface is deliberately dumb: 14 functions, fixed-size structs, no
+allocation ownership shared across the boundary, `catch_unwind` on every entry.
+
+### 3.3 Write-ahead log and the three-state guarantee
+
+Metadata changes are transactions in a sidecar WAL (`/.ferrite/wal.<volume-uuid>`), never in-place
+edits:
+
+1. `begin` → journal intent (target LCNs, before-image, after-image) + `fsync`.
+2. `apply` → write metadata clusters in a safe order (`$Bitmap` allocation *before* link is
+   visible), then `fsync`.
+3. `commit` → mark the WAL record committed, `fsync`, then release the record.
+
+Crash at any point leaves either the old state or the new state visible after replay. A third state
+is a bug by definition (`T-404`). `FERRITE_CRASH_AT=<n>` kills the process at the n-th write barrier
+to test this exhaustively.
+
+### 3.4 Mount model (the risky part)
+
+- **Discovery:** subscribe to Disk Arbitration; the module never claims a disk it was not asked to
+  claim.
+- **Automatic path:** register the FSKit module and let the system probe. Expect Apple's read-only
+  NTFS driver to win the probe (fact 3). Accepted, and surfaced honestly in the UI.
+- **Explicit path (default):** the menu-bar app or CLI asks `FerriteHelper` to mount a specific
+  `BSD name` + mount point. The helper opens the device as root, hands the descriptor to the
+  module, and mounts through the FSKit mount path. This bypasses the probe race instead of fighting
+  it.
+- **Fallback if 3.4 fails on physical media:** unmount Apple's read-only mount, claim the `DADisk`,
+  mount explicitly. If neither works on a given macOS build, we ship read-only there and say so —
+  we never fall back to a kext.
+- **Decision record:** ADR-0003, and Part 1 does not exit until a physical USB volume mounts
+  read-write with codesigned helper + module. An image-only success does not count.
+
+### 3.5 Name policy (highest semantic risk)
+
+`$FILE_NAME` stores UTF-16 code units. We treat them as opaque: **no NFC/NFD normalization** on
+lookup or create, **case folding only through `$UpCase`** (per-volume table, so per-volume behavior
+matches the Windows machine that formatted it). macOS callers that expect normalization-insensitive
+lookup (APFS behavior) will see stricter behavior; we document that and never silently rewrite
+names. `:` maps to `\0xF022` (the Apple "illegal character" private-use escape) on the POSIX surface,
+matching what other Mac filesystem drivers do.
+
+### 3.6 Ownership, modes, flags
+
+Default mount owner = the user who authorized the mount; files report `uid`/`gid` from mount
+options, mode `0755`/`0644` (or `0777`/`0666` with `-o allow_other`), with the NTFS read-only
+attribute honoured as `0444`. `FERRITE_OWNER=` overrides. We do not attempt to model Windows ACLs
+in v1; `$SECURITY_DESCRIPTOR` is preserved untouched.
+
+### 3.7 FSKit mapping summary
+
+| FSKit operation | Core call | Notes |
+|---|---|---|
+| `loadResource` | `volume::open_ro` | geometry validation, `$UpCase` load, boot sector checks |
+| `activate`/`mount` | `volume::mount(mode)` | read-only unless RW gate passes (`T-403`, `T-407`) |
+| `attributes(of:)` | `fs::stat` | fills `.volumeID`, file ids from MFT record number |
+| `enumerateDirectory` | `fs::readdir_batch` | stable cookies, additive packer, no full-index load |
+| `lookupItem(named:)` | `fs::lookup` | `$UpCase` fold, no normalization |
+| `createItem` | `fs::create` | validates name (`T-203`), txn-allocates record |
+| `removeItem` | `fs::unlink` / `rmdir` | non-empty dir refusal, txn-deallocates |
+| `renameItem` | `fs::rename` | same-volume only; case-only rename handled explicitly |
+| `read(from:)` | `fs::read` | extent-based, sparse holes → zeros, LZNT1 decompress |
+| `write(contents:to:)` | `fs::write` | WAL + allocate + `$Bitmap` txn, coalesced per cluster |
+| `setAttributes` | `fs::setattr` | size, times, mode bits; unsupported → `ENOTSUP` |
+| `synchronize` | `txn::barrier` | `F_FULLFSYNC`-equivalent ordering |
+| `unmount` | `volume::close` | flush WAL, clear dirty flag, release device |
+
+---
+
+## 4. Acceptance criteria — one test per feature
+
+Every row is the whole definition of done for that feature: the criteria are what the test asserts,
+nothing more. Test IDs are permanent. Suites are defined in §5.
+
+### 4.1 Mount and volume lifecycle
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-101 | Generated NTFS image mounts through the FSModule read-only; `ls` lists the fixture's top-level entries and file contents read back byte-identical to the fixture manifest. | `T-101` `t_101_ro_mount_reads_fixture` | `e2e_mount` |
+| F-102 | Same volume mounted RW: create a 1 MiB file, edit it in place, rename it, delete it; after unmount, an independent NTFS reader (Windows VM or `ntfsls`/`ntfsinfo`) reports the final tree exactly, with zero free-cluster drift. | `T-102` `t_102_rw_full_cycle_verified_externally` | `e2e_write` |
+| F-103 | With automount enabled, attaching a fixture volume mounts it RW within 3 s without user interaction; with the toggle off, no mount occurs; the toggle survives relaunch (persisted, not in-memory). | `T-103` `t_103_automount_toggle_roundtrip` | `e2e_mount` |
+| F-104 | After a session that writes 100 files, unmount: `fsync` completes, `VOLUME_DIRTY` is clear on disk, the device is released (`diskutil info` shows unmounted), and a second unmount returns success idempotently; if WAL flush fails, unmount returns an error and keeps the volume mounted. | `T-104` `t_104_unmount_clears_dirty_and_releases` | `e2e_write` |
+| F-105 | Attach/detach events produce exactly one add and one remove notification per volume within 2 s, with mount point, mode, capacity, free space and a non-empty status reason string; no duplicate rows. | `T-105` `t_105_disk_events_single_add_remove` | `e2e_mount` |
+| F-106 | `ferrite mount ./fixture.ntfs.img /tmp/mnt` mounts a raw image RW without any physical device or Disk Arbitration event; verified by external reader after unmount. | `T-106` `t_106_image_mount_rw` | `e2e_mount` |
+| F-107 | Three fixtures (dirty flag set, non-empty `$LogFile`, hibernation file present) each mount read-only, each returns a distinguishing reason code, and none writes a single byte to the image (sha256 unchanged); the explicit override mounts RW and logs the decision. | `T-107` `t_107_dirty_guards_mount_ro_no_write` | `e2e_write` |
+| F-108 | Three volumes mounted simultaneously; a 200 MB write on A completes while B and C serve reads with p95 latency within 2× of their solo baseline; unmounting A does not disturb B or C. | `T-108` `t_108_three_volumes_independent` | `e2e_write` |
+
+### 4.2 Namespace and metadata semantics
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-201 | `readme.TXT` opens via `README.txt`; `stat` returns the stored case (`readme.TXT`); two names differing only in case resolve to one file; a `$UpCase`-folded Turkish dotless-i edge case matches the volume's own table, not a hardcoded locale rule. | `T-201` `t_201_case_fold_uses_volume_upcase` | `fs_names` |
+| F-202 | Create `é` as U+00E9 and as U+0065 U+0301; both exist as distinct files; after unmount/remount the on-disk names are byte-for-byte the inputs (no NFC, no NFD), and no `$UpCase` collision is silently merged. | `T-202` `t_202_no_unicode_normalization` | `fs_names` |
+| F-203 | 255 UTF-16 unit name accepted, 256 rejected with `ENAMETOOLONG`; `/` and NUL rejected with `EINVAL`; `:` stored and returned via the private-use escape; trailing dot and trailing space names survive a round-trip; a name that would exceed one MFT attribute is rejected before any allocation. | `T-203` `t_203_name_limits_and_illegals` | `fs_names` |
+| F-204 | Create/unlink/rename matrix: same-volume rename atomic across 1,000 iterations with no lost file; case-only rename changes stored case; rename into non-empty dir over existing file replaces it; `rmdir` on non-empty returns `ENOTEMPTY`; unlink of open file keeps data readable until last close, then frees; no `$MFT` record leaks (free-record count returns to baseline). | `T-204` `t_204_namespace_ops_leave_no_leaks` | `fs_names` |
+| F-205 | A Windows-created junction and symlink both appear as symlinks with the recorded target; `readlink` matches; a created hard link shares content and inode id; a mount-point reparse point is reported as an opaque file, not a broken link. | `T-205` `t_205_links_and_junctions` | `fs_attrs` |
+| F-206 | All entries report the mount owner's uid/gid; mode bits reflect the NTFS read-only attribute (`0444`); `-o owner=501:20` changes reported ownership without touching disk; chown to another uid fails with `EPERM` (or is a documented no-op) consistently. | `T-206` `t_206_ownership_and_mode_mapping` | `fs_attrs` |
+| F-207 | `stat` `birthtime` equals the fixture's NTFS creation timestamp; `utimensat` writes mtime with 100 ns precision and survives remount; reading a file 10× does not bump atime on disk more than once per configured interval. | `T-207` `t_207_timestamps_full_fidelity` | `fs_attrs` |
+| F-208 | Copy a file with a resource fork, FinderInfo, colour tag and custom icon to the volume; `xattr`/Finder show them intact; after remount they are intact; a subsequent Windows-side listing shows only the file plus its `:com.apple.*` streams, no stray visible files. | `T-208` `t_208_finder_metadata_roundtrip` | `fs_attrs` |
+| F-209 | `setxattr`/`getxattr`/`listxattr`/`removexattr` round-trip a 64 KiB value via ADS with the documented prefix; a name that is not a valid stream name fails cleanly; `listxattr` never returns our internal streams (`$DATA` of the WAL/checkpoint). | `T-209` `t_209_xattr_stream_mapping` | `fs_attrs` |
+| F-210 | A fixture directory with 100k entries enumerates with peak RSS < 32 MiB above baseline, cookies stay valid across batches (no duplicates, no skips), and two interleaved enumerations do not interfere. | `T-210` `t_210_large_dir_streaming_enum` | `fs_names` |
+
+### 4.3 Data path
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-301 | Fragmenting a file with 200 discontiguous runs reads back correctly at every offset; a sparse file with two data regions reads zeros in the hole; read of 1 byte at the last byte of the file returns only that byte. | `T-301` `t_301_extents_and_sparse_read` | `core_data` |
+| F-302 | Append 10,000 records, overwrite the middle, and grow `$MFT` beyond its current extent; all reads correct; `$Bitmap` free count matches an independent recount; `$MFT` mirror is updated. | `T-302` `t_302_alloc_extend_overwrite` | `core_data` |
+| F-303 | A fixture file compressed with LZNT1 reads correctly (full file and random 4 KiB slices); a file with inconsistent compression units returns `EIO` rather than decoded garbage. | `T-303` `t_303_lznt1_read` | `core_data` |
+| F-304 | Writing into a compressed file fails with `EOPNOTSUPP` and leaves the file unchanged (sha256 stable); with the opt-in policy, the write succeeds, the file becomes uncompressed, and content matches byte-for-byte. | `T-304` `t_304_compressed_write_policy` | `core_data` |
+| F-305 | `truncate` up by 1 GiB produces sparse zeros (no cluster allocation, verified via `$Bitmap` delta); truncate down shrinks valid-data-length; a fixture with `$DATA` size > valid-data-length reads zeros past valid data, never stale bytes. | `T-305` `t_305_size_vs_vdl` | `core_data` |
+| F-306 | After `fsync` + `F_FULLFSYNC`, simulating power loss at the device layer (dropping unflushed writes) still leaves the file's committed bytes present; data written but not fsynced may be absent, and nothing in between. | `T-306` `t_306_durability_barriers` | `core_txn` |
+| F-307 | `F_PREALLOCATE` reserves N bytes without changing `st_size`; a subsequent sequential write of N bytes uses ≤ 2 extents; free space accounting reflects the reservation. | `T-307` `t_307_preallocate` | `core_data` |
+| F-308 | 16 threads × 32 files × random read/write for 60 s on one volume: zero errors, zero deadlocks (watchdog asserts), final content matches the expected model; metadata ops never observe a torn record. | `T-308` `t_308_concurrent_io_stress` | `core_data` |
+| F-309 | Matrix of 512 B/4 Kn sector × 512 B/4 KiB/64 KiB cluster × 5 GiB file × 3 TiB volume + fragmented `$MFT`: every combination mounts, writes, and verifies; 4 Kn sector volumes are rejected if the image contradicts its declared geometry. | `T-309` `t_309_geometry_matrix` | `core_data` |
+
+### 4.4 Integrity and recovery
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-401 | Every metadata mutation in the codebase goes through `Txn` (compile-time: raw `BlockDevice::write` is `pub(crate)` to `txn` only); a mutation that is interrupted before commit leaves the before-image, after commit the after-image. | `T-401` `t_401_all_metadata_goes_through_wal` | `core_txn` |
+| F-402 | First write sets `VOLUME_DIRTY`; clean unmount clears it; a crash mid-write leaves it set; a Windows reader sees the expected flag in all three cases. | `T-402` `t_402_dirty_flag_lifecycle` | `core_txn` |
+| F-403 | Fixture with non-empty `$LogFile` refuses RW mount with a specific reason; override mounts RW and records the override in the volume's session log; `$LogFile` bytes are never modified by us (`sha256` before/after). | `T-403` `t_403_logfile_guard_never_truncates` | `core_txn` |
+| F-404 | Crash injection at every write barrier of a representative workload (create, rename, append, truncate, unlink): 100% of runs mount afterwards, and every file is in the old or the new state — never a third state, never a lost directory entry, never a leaked cluster. | `T-404` `t_404_crash_replay_three_state` | `core_txn` |
+| F-405 | `ferrite verify --deep` on 20 fixtures (5 deliberately corrupted: bad boot signature, bad `$UpCase`, broken runlist, bitmap mismatch, orphaned record) reports each expected finding with a stable code, and never writes to the image. | `T-405` `t_405_verify_reports_all_defects` | `core_verify` |
+| F-406 | Bitmap repair reconciles a bitmap with 3 injected leaks and 2 injected double-frees, reports every change, and leaves the volume fully readable; repair refuses to proceed when the MFT itself is inconsistent. | `T-406` `t_406_bitmap_repair_scoped` | `core_verify` |
+| F-407 | Before the first write, a checkpoint (boot sector + `$MFT` mirror + `$Bitmap` copy) exists; `ferrite rollback` restores the pre-session state and the volume passes `verify --deep`. | `T-407` `t_407_checkpoint_and_rollback` | `core_txn` |
+| F-408 | Injecting an inconsistency mid-session (corrupt record read) flips the mount to read-only, returns `EIO` for the failing op, keeps previously opened files readable, and reports a specific diagnostic code — never retries the write. | `T-408` `t_408_fail_stop_readonly` | `core_txn` |
+
+### 4.5 Management surface
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-501 | `ferrite format --quick /dev/rdiskN` produces a volume a Windows machine mounts without prompting, with the requested cluster size; a full format zeroes the data region; a non-NTFS, non-empty target requires `--force`. | `T-501` `t_501_format_matches_windows_expectations` | `e2e_write` |
+| F-502 | `ferrite image create --size 8G --cluster 4k out.img` produces a sparse image that mounts RW, reports 8 GiB capacity, and consumes < 32 MiB on disk before data is written. | `T-502` `t_502_image_create_sparse` | `core_verify` |
+| F-503 | Menu-bar app shows each volume with mode, mount point, capacity and status reason; the per-volume toggle changes the next mount's mode and is reflected immediately; eject is one click and reports failure loudly. | `T-503` `t_503_menubar_state_reflects_reality` | `e2e_mount` |
+| F-504 | CLI covers status/mount/umount/verify/format/info/bench; every command has `--json` emitting a stable schema (versioned); exit codes are documented (0 ok, 2 usage, 3 not-found, 4 permission, 5 volume-refused). | `T-504` `t_504_cli_json_contract` | `core_verify` |
+| F-505 | `ferrite diag` produces a zip containing version, `sw_vers`, module/helper state, volume geometry, last 500 decision log lines; it contains no file contents and no user paths beyond volume mount points; a secret-scanner over the zip finds nothing. | `T-505` `t_505_diag_bundle_redacted` | `core_verify` |
+| F-506 | Fixture with Cyrillic, CJK, Arabic (RTL), Hebrew, emoji (incl. ZWJ sequences) and combining-mark names: all list, open, create, rename, and survive remount + external reader with code units unchanged. | `T-506` `t_506_nonlatin_names_roundtrip` | `fs_names` |
+
+### 4.6 Distribution and trust
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-601 | Gate asserts: no `kext` in any bundle, `kmutil showloaded` gains nothing after install, no `macFUSE`/`/Library/Filesystems/*.fs` entries, `csrutil status` unchanged, install path requires no reboot; the check runs on a clean VM image and fails the release if anything changed. | `T-601` `t_601_no_kext_no_sip_delta` | `gate` |
+| F-602 | `make dist` produces a notarized, stapled app that installs and mounts RW on a clean machine; the App Store configuration of the same FSModule builds, passes validation, and mounts RW from a sandboxed container. | `T-602` `t_602_notarized_and_appstore_build` | `gate` |
+| F-603 | 14-day trial fully functional; license check works offline for 30 days; expiry blocks writes but never blocks reads or unmount; no license prompt while a file copy is in flight. | `T-603` `t_603_licensing_never_blocks_fs_ops` | `gate` |
+| F-604 | Helper performs mount/format only after explicit user authorization; an unauthorized request fails with `EPERM` and leaves helper state unchanged; helper rejects a device path not previously authorized by the app; helper never accepts a shell string. | `T-604` `t_604_helper_least_privilege` | `gate` |
+| F-605 | Update check refuses a package with a bad signature, refuses to install while any volume is mounted, installs a valid package and preserves mount toggles; no data loss if the app is killed mid-update. | `T-605` `t_605_signed_update_gated` | `gate` |
+
+---
+
+## 5. Test system
+
+### 5.1 Suites
+
+| Suite | Runs where | Command | What it can prove |
+|---|---|---|---|
+| `core_data` | any OS, no Apple APIs | `cargo test -p ferrite-core --test core_data` | format logic against images + `MockDevice` |
+| `core_txn` | any OS | `cargo test -p ferrite-core --test core_txn` | crash injection, WAL replay, dirty flag |
+| `core_verify` | any OS | `cargo test -p ferrite-core --test core_verify` | verify/repair/format/image/CLI contracts |
+| `fs_names` | any OS | `cargo test -p ferrite-core --test fs_names` | lookup, creation, limits, Unicode, links |
+| `fs_attrs` | any OS | `cargo test -p ferrite-core --test fs_attrs` | ownership, times, xattrs, Finder metadata |
+| `e2e_mount` | macOS + signed module | `make gate-e2e SUITE=e2e_mount` | real FSKit mount/unmount, app state |
+| `e2e_write` | macOS + signed module + disposable device | `make gate-e2e SUITE=e2e_write` | real writes, external reader validation |
+| `gate` | release machine | `make gate-release` | invariants, packaging, licensing, helper |
+
+Non-`e2e`/`gate` suites must pass on Linux CI in under 10 minutes.
+
+### 5.2 Fixtures
+
+Images are **generated, never committed** (`.gitignore`). `cargo xtask fixture` builds them with
+`mkntfs` (dev-only dependency) plus a small writer that injects the hard cases: fragmented `$MFT`,
+non-empty `$LogFile`, dirty flag, hibernation file, LZNT1-compressed files, junctions, 100k-entry
+directory, combinational Unicode names, 512 B-sector and 64 KiB-cluster volumes.
+`tests/fixtures/manifest.toml` pins each image's logical content + sha256 of a deterministic build;
+a mismatch fails the suite before any test runs.
+
+### 5.3 External validation
+
+Any test that mutates an image ends with an independent read: `ntfsinfo`/`ntfsls` for structure, and
+for the release gate a **Windows VM** mount for the real acceptance question ("does Windows accept
+this volume cleanly?"). `T-102`, `T-104`, `T-502` are not allowed to pass on our own reader alone.
+
+### 5.4 Crash injection
+
+`FERRITE_CRASH_AT=n` aborts at the n-th write barrier, `FERRITE_TORN_WRITE=1` writes half a cluster,
+`FERRITE_LOSE_UNFLUSHED=1` drops everything not fsynced. `T-404` sweeps all three across a workload
+of 12 mutation shapes. Every new mutation shape must add itself to that sweep.
+
+---
+
+## 6. Performance budgets (targets, measured by `cargo xtask bench`)
+
+| Metric | Target | Reference |
+|---|---|---|
+| Sequential read, 1 MiB blocks, USB 3 SSD | ≥ 85% of the same disk measured on APFS | native-comparable |
+| Sequential write, 1 MiB blocks | ≥ 65% of APFS | kext drivers claim ~native; a user-space module pays a copy cost |
+| Small-file create (1 KiB, 1,000 files) | ≤ 12 µs/op p95 | Finder-folder-copy feel |
+| Metadata op (`stat` on warm cache) | ≤ 150 µs p95 | Finder scrolling |
+| Mount → first successful `ls` | ≤ 1.5 s for a 2 TB volume | perceived instant |
+| Directory listing 100k entries | ≤ 3 s, peak RSS +32 MiB | `T-210` |
+| CPU during 100 MB/s copy | ≤ 35% of one core | laptop battery sanity |
+
+Budgets are gates for Part 3 only; Parts 1–2 record numbers without failing.
+
+---
+
+## 7. Build plan — three parts
+
+Each part ends at a **gate**: a demoable result plus a green, non-skipped test set. No part may
+borrow the next part's scope to look finished.
+
+### Part 1 — Read-only engine, mounted for real
+
+**Goal:** a user can plug in an NTFS drive and read it through our FSKit module, with no kext.
+
+Scope: `ferrite-core` boot/`$MFT`/attributes/runlists/`$UpCase` read paths; `fs::lookup`,
+`fs::readdir_batch`, `fs::read`, `fs::stat`; `ferrite-bridge`; `FSModule` with `loadResource` /
+`activate` / enumerate / read; helper doing an explicit mount; LZNT1 read; sparse reads; name policy
+(§3.5); CLI `status`, `mount`, `umount`, `info`; fixture generator; external reader check.
+
+Exit gate:
+1. `T-101`, `T-105`, `T-106`, `T-201`–`T-203`, `T-206`, `T-210`, `T-301`, `T-303`, `T-506` green.
+2. **A physical USB NTFS volume mounts read-only via the codesigned module + helper on this macOS
+   build** — the ADR-0003 spike result is recorded, whichever way it goes.
+3. `T-601` green: install leaves no kext, no macFUSE, no SIP change, no reboot.
+4. Read throughput ≥ 70% of APFS baseline (budget not yet a gate; measure and record).
+
+Primary risk: mount privilege path (§2 fact 3). Mitigation: spike in week 1; fallback read-only
+via explicit helper mount; never a kext.
+
+### Part 2 — Write path with a spine
+
+**Goal:** Windows sees a clean volume after a full day of Mac editing, including after a forced crash.
+
+Scope: `txn` (WAL, replay, checkpoint, dirty flag), `$Bitmap` allocator with property tests,
+create/unlink/rename/rmdir, write path (allocate/extend/overwrite/truncate), `fsync` barriers,
+xattr↔ADS and Finder metadata, ownership/times/birthtime, compressed-write policy, verify +
+scoped repair, fail-stop degradation, `ferrite verify`, `format`, `image create`.
+
+Exit gate:
+1. `T-102`, `T-104`, `T-107`, `T-108`, `T-204`, `T-205`, `T-207`–`T-209`, `T-302`,
+   `T-304`–`T-309`, `T-401`–`T-408`, `T-501`, `T-502` green.
+2. `T-404` runs 12 mutation shapes × all crash points with zero third states.
+3. Windows VM mounts every post-test volume without a chkdsk prompt; `T-102`/`T-104` pass with the
+   external reader.
+4. No known path where a dirty or journaled volume gets written without an explicit override.
+
+Primary risk: silent corruption from ordering bugs. Mitigation: INV-2/INV-3, single write path,
+crash sweep as a merge gate, checkpoint/rollback as the safety net.
+
+### Part 3 — Product: install, trust, keep up
+
+**Goal:** a stranger can install, mount, work, update, and get support — and Apple can ship it.
+
+Scope: menu-bar app and volume panel, automount service, licensing/trial, signed auto-update,
+diagnostics bundle, notarization + App Store configuration, performance work to §6 budgets,
+accessibility/localization of the UI, migration guide from Paragon/Tuxera/macFUSE, uninstall path.
+
+Exit gate:
+1. `T-103`, `T-503`, `T-504`, `T-505`, `T-602`–`T-605` green.
+2. Clean-machine install → mount → edit → eject → Windows mount, with no manual steps and no
+   security downgrade.
+3. All §6 budgets met or explicitly renegotiated in this file with numbers.
+4. `T-601` runs from a clean VM and passes; the release checklist in `AGENTS.md` §5 is fully signed.
+
+Primary risk: App Store review of a filesystem module, and update/licensing friction. Mitigation:
+submit the FSModule configuration early in Part 3 (not at the end), keep licensing out of the I/O
+path by design (`T-603`).
+
+---
+
+## 8. Risk register
+
+| R | Risk | Impact | Mitigation | Owner |
+|---|---|---|---|---|
+| R-1 | FSKit probe masking + `fskitd` privilege on physical disks (fact 3) | can only mount images | explicit helper mount; DiskArbitration claim fallback; read-only ship if both fail; spike first | engine |
+| R-2 | Apple changes FSKit between 26 and 27+ | build breaks | single FSKit adapter layer, nightly CI against latest beta | app |
+| R-3 | Ordering bug corrupts a user volume | catastrophic trust loss | WAL + INV-2 + crash sweep + checkpoint/rollback + fail-stop | engine |
+| R-4 | Name/normalization mismatch breaks Finder expectations | confusing UX, dupes | opaque UTF-16 policy (§3.5), dedicated suite `fs_names`, documented | engine |
+| R-5 | User-space copy cost misses write budget | "slower than Tuxera" reviews | zero-copy bridges where safe, cluster coalescing, `T-308` profiling | engine |
+| R-6 | App Store rejection of privileged mount | no MAS channel | Developer ID channel is primary; MAS configuration independently validated (`T-602`) | app |
+
+---
+
+## 9. Open questions
+
+1. Do we implement `$LogFile` replay in v1.1, or keep deferring it forever? Deferring means a
+   hibernated Windows volume can only ever be read. (Decision needed before Part 3 scope freeze.)
+2. Is `$UsnJrnl` worth updating on write? Windows tolerates it being stale; skipping avoids a whole
+   class of bugs. Current default: skip, document.
+3. Do we expose per-volume `noatime`/`nobrowse`/`allow_other` in the UI, or keep them CLI-only?
+4. Windows "Fast Startup" volumes: read-only by default is safe but annoying. Is "offer a one-click
+   Windows-side fix instructions" enough, or do we need a guided flow?

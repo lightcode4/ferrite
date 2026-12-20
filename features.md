@@ -1,0 +1,104 @@
+# features.md — Ferrite feature catalogue
+
+Product truth for **Ferrite**, our own NTFS engine for macOS.
+Every row here has exactly one acceptance test in `SPEC.md` §4. IDs are stable: never renumber,
+never delete a shipped ID (mark it `REMOVED` with a pointer instead).
+
+**Priority:** P0 = v1 blocker · P1 = v1 if green, else v1.1 · P2 = post-v1, spec'd now so the
+architecture does not preclude it.
+
+**"Parity" column** means: at least as good as the best incumbent on that row
+(Paragon Microsoft NTFS for Mac / Tuxera NTFS / iBoysoft / Mounty+NTFS-3G). See
+`research/rea-ntfs-for-mac.md` for the evidence behind each comparison.
+
+---
+
+## 1. Mount and volume lifecycle (F-1xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-101 | Read-only FSKit mount | Plug in an NTFS drive, it appears in Finder and opens — no driver, no reboot. | P0 | Parity on behavior; different mechanism (user-space `FSUnaryFileSystem`, no kext) |
+| F-102 | Read-write mount | Any NTFS volume from NTFS 3.1 through Windows 11 mounts read-write; create/edit/rename/delete all work. | P0 | Parity (all versions, all operations) |
+| F-103 | Automount at attach and login | Volumes come up read-write by default after an opt-in toggle; can be turned off per volume and globally. | P0 | Parity (incumbents automount; we make it opt-in with a visible state) |
+| F-104 | Safe unmount / eject | Eject flushes, clears the dirty flag, and releases the volume so Windows never sees a dirty disk. | P0 | Better: we clear `VOLUME_DIRTY` only after a successful WAL close, and refuse eject if that fails |
+| F-105 | Live volume discovery + status | Drives appear/disappear in the app immediately with mount point, mode, capacity, and health. | P0 | Parity on discovery; we surface *why* a volume is read-only instead of a generic error |
+| F-106 | Mount NTFS inside a raw disk image | `.img`/raw VM disks mount like physical volumes — the primary dev/test path and a real VM feature. | P0 | Differentiator; incumbents rely on Disk Arbitration only and mostly require physical media |
+| F-107 | Dirty / hibernated volume guard | Volume with a non-empty `$LogFile`, a hibernation file, or Fast Startup state mounts read-only with a one-line reason and an explicit override that warns before writing. | P0 | Better: incumbents generally force-mount or fail opaquely; we never silently write to a volume Windows did not close |
+| F-108 | Multi-volume, multi-disk concurrency | Several NTFS volumes mounted at once, independent state, no cross-volume blocking. | P1 | Parity |
+
+## 2. Namespace and metadata semantics (F-2xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-201 | Case-insensitive lookup via `$UpCase` | `README.txt` opens as `readme.TXT`; the stored case is preserved and shown exactly as Windows wrote it. | P0 | Parity |
+| F-202 | No normalization on names | Files created on macOS with NFC or NFD names survive a Windows round-trip unchanged; we never silently rewrite bytes. | P0 | Better: macFUSE/NTFS-3G normalize; we preserve code units exactly |
+| F-203 | NTFS name rules | 255 UTF-16 code-unit limit, `/` and NUL rejected, `:` disambiguated from streams, trailing dots/spaces handled the way Windows does. | P0 | Parity on limit; explicit errors instead of failing at write time |
+| F-204 | Create / unlink / rename / rmdir | Finder-grade file operations: atomic same-volume rename, case-only rename, non-empty directory refusal, no orphaned records. | P0 | Parity |
+| F-205 | Hard links, symlinks, junctions | Read Windows symlinks/junctions as POSIX symlinks; create hard links; report reparse points that are not links as opaque. | P1 | Better: Mounty/NTFS-3G mangle junctions; incumbents are inconsistent |
+| F-206 | Ownership and mode mapping | Files appear owned by the mounting user (default `uid:gid` from the mount owner) with sane modes; configurable per mount. | P0 | Parity |
+| F-207 | Full timestamp fidelity | `birthtime` from NTFS creation time, mtime/atime to 100 ns, `utimensat` writes back, `atime` updates not amplified to every read. | P1 | Better: `birthtime` is usually lost or faked elsewhere |
+| F-208 | Finder metadata round-trip | Resource forks, FinderInfo, tags, and custom icons live in `com.apple.*` alternative data streams and come back when the volume returns to a Mac. | P0 | Parity (modern products do this; naive NTFS-3G does not) |
+| F-209 | Extended attributes ⇄ ADS | `xattr`/`listxattr`/`removexattr` map to named streams with a documented prefix, so `tar`/`rsync`/`git` behave. | P1 | Better: explicit, documented mapping instead of silent drops |
+| F-210 | Large-directory streaming readdir | Directories with 100k+ entries list without loading the whole index into memory; `ls` stays responsive and cookies are stable. | P1 | Better: this is a common complaint against small vendors |
+
+## 3. Data path (F-3xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-301 | Extent-based read with sparse support | Reading uses runlists directly; sparse holes read as zeros; no whole-file buffering. | P0 | Parity |
+| F-302 | Write: allocate, extend, overwrite | Appending and in-place overwrite both work, including growing `$MFT`, allocating new runs, and updating `$Bitmap` transactionally. | P0 | Parity |
+| F-303 | LZNT1-compressed file read | Windows-compressed files and folders read transparently. | P1 | Parity (Paragon advertises compressed access) |
+| F-304 | Compressed write policy | Writing into compressed data is explicit: default refuses with a clear error, opt-in "decompress on write" rewrites the stream uncompressed. | P1 | Better: no silent corruption, no silent decompression |
+| F-305 | Size vs valid-data-length | `truncate` up produces a sparse tail, down shrinks valid data length correctly; files whose initialized length is short read as zeros, not garbage. | P0 | Better: this is a classic corruption source in FUSE drivers |
+| F-306 | Durability barriers | `fsync` and `F_FULLFSYNC` mean what they say: WAL flushed, metadata ordered, bitmap consistent. | P0 | Parity |
+| F-307 | Preallocation | `F_PREALLOCATE` reserves contiguous space without changing size, so large copies do not fragment. | P2 | Parity (rarely offered) |
+| F-308 | Concurrent I/O and write coalescing | Parallel reads/writes from many threads are serialized per-file, coalesced per-cluster, and never deadlock. | P0 | Better: single-threaded FUSE stacks stall under `rsync --parallel`/Xcode builds |
+| F-309 | Geometry matrix | Correct on 512 B and 4 Kn sectors, cluster sizes 512 B–64 KiB, files > 4 GiB, volumes > 2 TiB, `$MFT` fragments. | P0 | Parity |
+
+## 4. Integrity and recovery (F-4xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-401 | Internal write-ahead log | Every metadata mutation is a transaction; a torn update is replayed or rolled back, never left half-applied. | P0 | Better: this is our core engineering bet (see `SPEC.md` §3) |
+| F-402 | Dirty-flag discipline | We set `VOLUME_DIRTY` on first write and clear it only after a clean close — exactly what Windows expects. | P0 | Better: drivers that skip this make Windows run chkdsk |
+| F-403 | `$LogFile` awareness | A volume whose NTFS journal is non-empty is treated as "Windows did not finish"; we refuse write unless the user explicitly overrides, and we never truncate the journal ourselves. | P0 | Better: competitors mount and hope |
+| F-404 | Crash replay | After a crash mid-write, remount either shows the old state or the new state, and the volume stays mountable in Windows. | P0 | Better |
+| F-405 | Volume verify | `ferrite verify` structurally checks boot sector, MFT records, runlists, bitmap/`$UpCase` consistency and reports findings without touching data. | P1 | Parity (Paragon/Tuxera offer check-and-repair) with a read-only default |
+| F-406 | Conservative repair | Repair is limited to a documented safe subset (bitmap reconciliation from a full MFT walk), with a written report of every change. | P1 | Deliberate difference: no MFT surgery sold as "repair" |
+| F-407 | Pre-write checkpoint | First write to a volume snapshots the boot sector, `$MFT` mirror, and `$Bitmap` into a sidecar file, enabling rollback of our own session. | P1 | Differentiator |
+| F-408 | Fail-stop read-only degradation | Any structural inconsistency drops the mount to read-only with a specific diagnostic; no partial writes continue. | P0 | Better |
+
+## 5. Management surface (F-5xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-501 | Format as NTFS | Quick format (and optional zero-fill) to NTFS with selectable cluster size, from the app or CLI. | P1 | Parity |
+| F-502 | Create NTFS disk image | Build a sparse raw image with a valid NTFS filesystem, sized by the user — useful for VMs and for tests. | P1 | Differentiator (Tuxera sells image creation; we make it a one-liner) |
+| F-503 | Menu-bar app | Volume list, per-volume read-only/write toggle, mount point, one-click eject, clear status text. | P0 | Parity on function; the difference is honest state reporting (see F-107) |
+| F-504 | CLI | `ferrite status/mount/umount/verify/format/info/bench` with machine-readable `--json`. | P0 | Better: scriptable, which incumbents largely are not |
+| F-505 | Diagnostics bundle | One command collects version, macOS build, volume geometry, recent decisions, and permission state into a redacted zip for support. | P1 | Better |
+| F-506 | Non-Latin and emoji names | Cyrillic, CJK, Arabic, emoji, and RTL names round-trip and display correctly in Finder and Terminal. | P0 | Parity (Paragon advertises full alphabet support) |
+
+## 6. Distribution and trust (F-6xx)
+
+| ID | Feature | What the user gets | Pri | Parity / difference |
+|---|---|---|---|---|
+| F-601 | No-kext invariant, verifiable | Install needs no reboot, no Recovery Mode, no reduced security; Apple Pay and SIP stay on. The property is asserted by a test, not a marketing line. | P0 | Better: the main reason to switch away from kext drivers |
+| F-602 | Notarized + App Store-ready packaging | Signed Developer ID build that notarizes cleanly, and an App Store configuration of the same FSModule. | P0 | Parity |
+| F-603 | Licensing and trial | 14-day full trial, offline-tolerant license check, no nag during file operations. | P1 | Parity |
+| F-604 | Authorized privileged helper | A `SMAppService` daemon performs mount/format after explicit user authorization; the app itself never runs as root. | P0 | Parity on capability; better on least privilege |
+| F-605 | Signed auto-update | Updates are signature-verified before install and never interrupt a mounted volume. | P1 | Parity |
+
+---
+
+## Explicit non-goals for v1
+
+Listed so they are not smuggled in as "small additions":
+
+- **BitLocker / EFS decryption.** Out of scope. BitLocker volumes are reported as unsupported.
+- **Partition resizing or conversion.** `diskutil` owns partitioning; we only touch the filesystem.
+- **NTFS journal (`$LogFile`) replay.** We detect and defer, we do not implement Windows' LFS.
+- **Boot Camp write support beyond the normal volume path** (no special-casing of Apple's
+  read-only mount, no SIP tricks).
+- **Kernel extension, `macFUSE`, or FUSE-layer compatibility shims** (INV-1).
+- **Windows-to-Mac migration tooling, backup scheduler, or cloud sync.** Not our product.

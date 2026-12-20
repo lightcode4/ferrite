@@ -1,0 +1,208 @@
+# AGENTS.md — operating rules for this repository
+
+This file is the contract for any agent (human or AI) that changes code or specs here.
+Read it fully before your first edit. `SPEC.md` is the technical source of truth;
+`features.md` is the product truth; this file is *how we are allowed to work*.
+If the three disagree, stop and fix the disagreement — do not pick a side silently.
+
+---
+
+## 1. What this repo is
+
+**Ferrite** — a read/write NTFS filesystem for macOS, delivered as a user-space
+**FSKit file-system module** (an `FSUnaryFileSystem` app extension) plus a container
+app, CLI, and privileged helper. Codename `ferrite`, engine crate `ferrite-core`,
+CLI binary `ferrite`, bundle id `com.lightcode4.ferrite`.
+
+We reimplement the NTFS on-disk format ourselves. We do **not** ship, link, or
+shell out to `ntfs-3g`, Paragon UFSD, Tuxera, `macFUSE`, or Apple's `mount_ntfs`.
+
+---
+
+## 2. Non-negotiable invariants
+
+Each invariant names where it is enforced. Breaking one is a stop-the-line defect,
+not a code-review comment.
+
+| ID | Invariant | Enforced by |
+|---|---|---|
+| **INV-1** | **No kernel extension. No `macFUSE`. No SIP/Recovery-Mode security downgrade.** Ever, in any build configuration, including dev builds. | `tests/gate/no_kext.rs` + release checklist + manual `kmutil showloaded` inspection |
+| **INV-2** | **No write reaches a volume that has not passed the pre-write gate** (`$LogFile` empty or replayed, dirty flag understood, geometry validated, checkpoint written). | `ferrite-core::write::gate`, checked in `T-401`, `T-403`, `T-407` |
+| **INV-3** | **Every metadata mutation is a WAL transaction.** No ad-hoc metadata write path, no "quick fix" that bypasses `Txn`. | `T-401`; `#![deny(clippy::disallowed_methods)]` on raw `BlockDevice::write` outside `ferrite-core::txn` |
+| **INV-4** | **No `panic!`/`unwrap`/`expect`/indexing that can panic in the I/O path.** Panics must never cross the C ABI boundary into FSKit. | `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]` in `ferrite-core`; `catch_unwind` at the FFI trampoline |
+| **INV-5** | **The volume is fail-stop, not best-effort.** On any detected structural inconsistency, drop to read-only and return `EIO` — never "repair while serving". | `T-408` |
+| **INV-6** | **Names are stored and returned as exact UTF-16 code units.** No Unicode normalization is applied on lookup or create; case folding uses `$UpCase` only. | `T-202`, `T-201` |
+| **INV-7** | **Every feature ID in `features.md` has exactly one test ID in `SPEC.md`, and that test exists in the tree and passes in CI.** | `cargo xtask spec-lint` (fails the build) |
+| **INV-8** | **No new runtime dependency without an ADR** in `docs/adr/`. Dev/test-only dependencies need only a PR note. | review gate |
+
+---
+
+## 3. Repo map
+
+```
+AGENTS.md                 # this file — rules
+features.md               # product feature catalogue (F-xxx), priority, competitor contrast
+SPEC.md                   # spec: acceptance criteria + one test per feature + build plan
+research/rea-ntfs-for-mac.md  # REA study of the incumbent NTFS-for-mac products
+docs/adr/                 # architecture decision records (0001-…)
+crates/
+  ferrite-core/           # on-disk format engine (no Apple APIs, pure Rust, testable on any OS)
+    src/boot/             # boot sector, BPB, MFT geometry
+    src/mft/              # FILE records, attributes, runlists
+    src/attr/             # $STANDARD_INFORMATION, $FILE_NAME, $DATA, $INDEX_*, …
+    src/upcase/           # $UpCase load + fold
+    src/txn/              # WAL: txn lifecycle, replay, checkpoint
+    src/fs/               # POSIX-facing VFS layer: lookup, readdir, create, unlink, rename, read, write
+    src/volume/           # mount, geometry validation, dirty/log checks, verify, format
+  ferrite-cli/            # `ferrite` CLI (thin over core)
+  ferrite-bridge/         # C ABI (`ferrite_*`) exposing the VFS to Swift; no business logic
+apps/
+  Ferrite/                # SwiftUI menu-bar + volume panel app
+  FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
+  FerriteHelper/          # privileged helper (SMAppService daemon) for mount/format
+tests/
+  fixtures/               # fixture generator inputs + manifest (images are generated, not committed)
+  gate/                   # invariant gates (no-kext, spec-lint, docs-drift)
+xtask/                    # `cargo xtask` tasks: fixture, spec-lint, bench, dist
+```
+
+`ferrite-core` must build and test on Linux and macOS with no Apple frameworks.
+If logic needs `diskutil`, `DiskArbitration`, or FSKit, it belongs in the app or bridge,
+not in core.
+
+---
+
+## 4. Toolchain and commands
+
+Verified on this machine: macOS 27.2.1 (arm64), `rustc 1.100.0`, `clang`, `swift`
+(Command Line Tools only — **full Xcode is required** to build/sign the FSModule; this is a
+documented prerequisite, not something to work around).
+
+```bash
+cargo test -p ferrite-core            # unit + image-based integration tests, no Apple APIs
+cargo test -p ferrite-core --test fs_names
+cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
+cargo xtask spec-lint                 # INV-7: every F-xxx ↔ one T-xxx, test exists
+cargo xtask bench                     # throughput/latency harness, writes results to output/
+make app                              # build + codesign app, extension, helper (needs Xcode)
+make gate-e2e                         # real-volume E2E: mount, write, unmount, verify (needs admin)
+```
+
+Rules:
+- CI runs `fmt --check`, `clippy -D warnings`, `cargo test -p ferrite-core`, `xtask spec-lint`.
+- `make gate-e2e` runs on real hardware with a **disposable** NTFS volume. Never point it at a
+  volume containing data you care about.
+- Any command that can modify a block device must take an explicit `--device` / `--mount` target.
+  No code path may default to "the first NTFS volume found" when writing.
+
+---
+
+## 5. Definition of done
+
+A change is done only when **all** of these hold:
+
+1. The feature's acceptance criteria in `SPEC.md` are met, stated in the PR description.
+2. **Exactly one** named test (its `T-xxx` from `SPEC.md`) exists, is green, and would fail if the
+   feature regressed. If you added a feature, you added the row to both `features.md` and `SPEC.md`.
+3. `cargo xtask spec-lint` passes (no orphan features, no orphan tests).
+4. No invariant from §2 is weakened. If a change *must* touch one, update this file **in the same
+   commit** with a short rationale and an ADR.
+5. On-disk writes: the change was exercised against a generated image *and* a copy of a
+   Windows-created volume, then re-read by a real NTFS reader (Windows VM or `ntfsinfo`/`ntfsls`)
+   to confirm the result is structurally valid.
+6. Docs that state behavior (`SPEC.md`, `features.md`, README) are updated in the same PR — docs
+   drift is a failing gate, not a follow-up.
+
+---
+
+## 6. Disk-format change protocol (the dangerous part)
+
+Writing filesystem metadata can destroy user data. Any change under `src/mft`, `src/attr`,
+`src/txn`, `src/volume`, or any new write path follows this protocol:
+
+1. **Work on images, not devices.** Develop against `cargo xtask fixture` images in `output/`.
+   Loopback/raw image mounts are the default test target (`T-106`).
+2. **Checkpoint before first write.** `T-407` guarantees a metadata checkpoint exists; if you
+   disable it to debug, say so in the PR and never merge it.
+3. **One transaction, one test.** Every new metadata mutation gets a crash-injection test that
+   kills the process at the write barrier (`FERRITE_CRASH_AT=n`) and asserts either the old or the
+   new state is visible after replay — never a third state (`T-404`).
+4. **Verify after write.** `ferrite verify --deep` must pass on every image your test mutates;
+   wire that assertion into the test, not into a manual step.
+5. **Never "fix" a volume to make a test pass.** A failing check means the engine is wrong or the
+   fixture is unrealistic. Repair logic exists only behind `T-406`'s narrow bitmap scope.
+
+---
+
+## 7. Code rules
+
+- **Unsafe policy:** `unsafe` is allowed only in `ferrite-bridge` (FFI) and in the raw
+  `BlockDevice` syscall wrapper. Each block carries a `// SAFETY:` comment naming the invariant it
+  relies on. New `unsafe` elsewhere requires an ADR.
+- **Error model:** one `FerriteError` enum; the bridge maps it to POSIX errno in exactly one place
+  (`ferrite-bridge/src/errno.rs`). Core never knows about errno; the app never sees `FerriteError`.
+- **Block I/O:** all reads/writes go through `trait BlockDevice`. Tests use `MockDevice` and
+  `FileDevice`; the app supplies `RawDevice`. No direct `File::write` in core.
+- **Allocation:** allocation decisions live in `src/volume/alloc.rs` only. `$Bitmap` bit math has
+  property tests (`proptest`) and must agree with a brute-force reference implementation.
+- **Caching:** caches are per-mount and must be invalidatable on unmount; no global mutable state.
+- **Logging:** `tracing` in core, `os_log` in Swift, one correlation id per mounted volume. Never
+  log file contents or full paths of user data at `info` or above.
+- **Naming:** types `CamelCase`, functions `snake_case`, test names `t_<id>_<behavior>`
+  (e.g. `t_203_name_length_limit_utf16`). Test file layout mirrors `SPEC.md` §5's suite table.
+- **Formatting:** `cargo fmt`, 100-col, 4-space indent in Rust, 4-space in Swift, alphabetical
+  imports. Comments explain *why*, never *what*.
+
+---
+
+## 8. Git and review
+
+- Conventional Commits: `feat(scope): …`, `fix(scope): …`, `docs: …`, `test(scope): …`,
+  `chore: …`, `spec: …`. Scope = feature area (`mft`, `txn`, `fskit`, `app`, …).
+- Reference IDs in the body: `Implements F-204 (T-204)`, `Fixes INV-3 violation in …`.
+- Branches: `feat/<F-id>-slug`, `fix/<slug>`. Default branch `main`; no direct pushes to `main`
+  once CI exists — squash-merge via PR.
+- Commit messages must not claim work that is not in the diff. No "WIP, will add tests".
+- One logical change per commit. Spec-only commits are fine and encouraged before code.
+- Never force-push a shared branch. Never rewrite someone else's commits.
+- No secrets, license keys, notarization credentials, or private keys in the repo or in test
+  fixtures. Signing identities come from the keychain via `make`, never from repo files.
+- Generated artifacts (`target/`, images, `output/`) are never committed. If a fixture is
+  expensive, add it to the generator, not the git history.
+
+---
+
+## 9. REA protocol (how we study other products)
+
+**REA = Reverse-Engineering & Evidence Assessment.** We study competitors to learn *behavior and
+constraints*, never to copy implementation.
+
+Allowed:
+- Public documentation, release notes, support KBs, pricing/feature pages, App Store listings.
+- Black-box behavior observation on your own machine: what appears in `/Library/Filesystems`,
+  `mount` flags, `kmutil showloaded`, fs_usage traces, timing measurements, error codes returned
+  to `cp`/`rsync`.
+- Apple's own documentation and forum threads about FSKit, DiskArbitration, and NTFS.
+
+Not allowed:
+- Decompiling or disassembling third-party binaries, or shipping any of their code, strings, or
+  assets.
+- Bypassing license checks, or reverse-engineering keys/activation.
+- Writing to a volume containing someone else's data during a probe. Probe read-only by default.
+
+Every REA claim that lands in `SPEC.md` must be reproducible: a command, an observation, and a date
+in `research/rea-ntfs-for-mac.md`. Claims we could not verify are labelled `UNVERIFIED` and are
+never used as a hard design constraint.
+
+---
+
+## 10. Stop conditions — ask, don't improvise
+
+Stop and escalate (do not guess) when:
+
+- A change would need a kext, `macFUSE`, disabled SIP, or a security downgrade (INV-1).
+- A test can only pass by writing to a device path that is not a fixture or an explicit `--device`.
+- A spec conflict appears between `features.md` and `SPEC.md`.
+- You believe an invariant must be relaxed.
+- You found — or caused — a structural inconsistency on a real volume. Report the volume state,
+  the step, and do not attempt repair on it.
