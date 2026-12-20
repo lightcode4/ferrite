@@ -94,6 +94,19 @@ pub fn total_clusters(runs: &[DataRun]) -> u64 {
     runs.last().map(|r| r.end_vcn()).unwrap_or(0)
 }
 
+/// Device byte offset for a stream byte offset. `None` when the run is sparse or unmapped,
+/// which the write path treats as "cannot be a metadata target".
+pub fn map_offset(runs: &[DataRun], cluster_size: u32, offset: u64) -> Option<u64> {
+    let cs = cluster_size as u64;
+    if cs == 0 {
+        return None;
+    }
+    let vcn = offset / cs;
+    let run = run_for_vcn(runs, vcn)?;
+    let lcn = run.lcn?;
+    Some((lcn + (vcn - run.vcn)) * cs + offset % cs)
+}
+
 /// Encode runs. `segments` is `(lcn or None for sparse, length in clusters)`.
 pub fn encode(segments: &[(Option<u64>, u64)]) -> Vec<u8> {
     let mut out = Vec::new();

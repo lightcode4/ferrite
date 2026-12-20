@@ -101,6 +101,11 @@ impl MemDevice {
     pub fn into_inner(self) -> Vec<u8> {
         self.data.into_inner().expect("poisoned MemDevice")
     }
+
+    /// Copy of the current contents, for tests that hold the device behind an `Arc`.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.data.lock().expect("poisoned").clone()
+    }
 }
 
 impl BlockDevice for MemDevice {

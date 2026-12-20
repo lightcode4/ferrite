@@ -38,10 +38,24 @@ pub struct Volume {
     cluster_size: u32,
     sector_size: u32,
     index_block_size: u32,
+    wal: Option<Arc<crate::txn::Wal>>,
 }
 
 impl Volume {
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        Self::open_inner(dev, None)
+    }
+
+    /// Open for writing: the sidecar log is replayed first, so a previous crash is repaired
+    /// before anything is read through this handle (F-401/F-404).
+    pub fn open_rw(dev: Arc<dyn BlockDevice>, wal: Arc<crate::txn::Wal>) -> Result<Self> {
+        if !dev.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        Self::open_inner(dev, Some(wal))
+    }
+
+    fn open_inner(dev: Arc<dyn BlockDevice>, wal: Option<Arc<crate::txn::Wal>>) -> Result<Self> {
         let mut boot_buf = [0u8; crate::boot::BOOT_SECTOR_SIZE];
         dev.read_at(0, &mut boot_buf)?;
         let boot = BootSector::parse(&boot_buf)?;
@@ -78,6 +92,11 @@ impl Volume {
             return Err(Error::Corrupt("record 5 is not a directory"));
         }
 
+        // Repair any transaction the previous session left in flight before exposing the volume.
+        if let Some(w) = &wal {
+            w.replay(dev.as_ref())?;
+        }
+
         Ok(Self {
             dev,
             boot,
@@ -87,7 +106,49 @@ impl Volume {
             cluster_size,
             sector_size,
             index_block_size,
+            wal,
         })
+    }
+
+    /// The sidecar log, when this handle is writable.
+    pub fn wal(&self) -> Option<&Arc<crate::txn::Wal>> {
+        self.wal.as_ref()
+    }
+
+    /// Set or clear `VOLUME_DIRTY` in `$Volume` (records 3), through the WAL (F-402).
+    ///
+    /// Windows and every other NTFS reader interpret this bit the same way, so a crash that
+    /// leaves it set makes the next reader refuse to write without a check.
+    pub fn set_dirty(&self, dirty: bool) -> Result<()> {
+        let wal = self.wal.as_ref().ok_or(Error::ReadOnly)?;
+        let (dev_off, mut raw) = self.mft.read_record_raw(3)?;
+        crate::mft::Record::unfix(&mut raw, self.sector_size)?;
+
+        let value_off = resident_value_offset(&raw, ATTR_VOLUME_INFORMATION)
+            .ok_or(Error::Corrupt("$Volume has no $VOLUME_INFORMATION"))?;
+        if value_off + 6 > raw.len() {
+            return Err(Error::Corrupt("$VOLUME_INFORMATION value truncated"));
+        }
+        let mut flags = u16::from_le_bytes([raw[value_off + 4], raw[value_off + 5]]);
+        let want = if dirty { flags | 0x0001 } else { flags & !0x0001 };
+        if want == flags {
+            return Ok(());
+        }
+        flags = want;
+        raw[value_off + 4..value_off + 6].copy_from_slice(&flags.to_le_bytes());
+        crate::mft::Record::refix(&mut raw, self.sector_size)?;
+
+        let mut txn = wal.begin(self.dev.as_ref());
+        txn.write(dev_off, &raw)?;
+        txn.commit()
+    }
+
+    /// Clean-unmount sequence: clear the dirty flag, then release the handle.
+    pub fn close_clean(self) -> Result<()> {
+        if self.wal.is_some() {
+            self.set_dirty(false)?;
+        }
+        Ok(())
     }
 
     pub fn cluster_size(&self) -> u32 {
@@ -263,4 +324,29 @@ pub fn attr_type_name(t: u32) -> &'static str {
         attr::ATTR_REPARSE_POINT => "$REPARSE_POINT",
         _ => "unknown",
     }
+}
+
+/// Offset of a resident attribute's value inside an unfixed record buffer.
+fn resident_value_offset(rec: &[u8], type_code: u32) -> Option<usize> {
+    if rec.len() < 0x18 {
+        return None;
+    }
+    let mut off = u16::from_le_bytes([rec[0x14], rec[0x15]]) as usize;
+    while off + 8 <= rec.len() {
+        let t = u32::from_le_bytes(rec[off..off + 4].try_into().ok()?);
+        if t == 0xFFFF_FFFF {
+            return None;
+        }
+        let len = u32::from_le_bytes(rec[off + 4..off + 8].try_into().ok()?) as usize;
+        if len < 0x18 || off + len > rec.len() {
+            return None;
+        }
+        if t == type_code && rec[off + 8] == 0 {
+            let vlen = u16::from_le_bytes([rec[off + 0x10], rec[off + 0x11]]) as usize;
+            let voff = u16::from_le_bytes([rec[off + 0x14], rec[off + 0x15]]) as usize;
+            return (voff + vlen <= len).then_some(off + voff);
+        }
+        off += len;
+    }
+    None
 }

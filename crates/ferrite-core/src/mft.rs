@@ -106,28 +106,9 @@ impl Record {
         }
         let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
         let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-        let expected = 1 + buf.len() / sector_size as usize;
-        if usa_count != expected {
-            return Err(Error::Corrupt("update sequence count does not match record size"));
-        }
+        Self::unfix(&mut buf, sector_size)?;
         if usa_off + usa_count * 2 > buf.len() {
             return Err(Error::Corrupt("update sequence array out of bounds"));
-        }
-        let usn = [buf[usa_off], buf[usa_off + 1]];
-
-        // Replace each sector's trailing USN with the saved bytes, verifying the marker.
-        for i in 1..usa_count {
-            let sector_end = i * sector_size as usize;
-            if sector_end > buf.len() {
-                return Err(Error::Corrupt("sector end past record"));
-            }
-            let marker = [buf[sector_end - 2], buf[sector_end - 1]];
-            if marker != usn {
-                return Err(Error::Corrupt("update sequence mismatch"));
-            }
-            let saved = [buf[usa_off + i * 2], buf[usa_off + i * 2 + 1]];
-            buf[sector_end - 2] = saved[0];
-            buf[sector_end - 1] = saved[1];
         }
 
         Ok(Self {
@@ -144,6 +125,60 @@ impl Record {
 
     pub fn in_use(&self) -> bool {
         self.flags & 0x0001 != 0
+    }
+
+    /// Undo the update-sequence protection in place, verifying every sector marker.
+    ///
+    /// Write paths call this to obtain the record's true bytes, patch a field, then `refix`.
+    pub fn unfix(buf: &mut [u8], sector_size: u32) -> Result<()> {
+        if buf.len() < 0x30 || &buf[0..4] != MAGIC {
+            return Err(Error::Corrupt("record magic is not FILE"));
+        }
+        let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+        let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        let expected = 1 + buf.len() / sector_size as usize;
+        if usa_count != expected {
+            return Err(Error::Corrupt("update sequence count does not match record size"));
+        }
+        if usa_off + usa_count * 2 > buf.len() {
+            return Err(Error::Corrupt("update sequence array out of bounds"));
+        }
+        let usn = [buf[usa_off], buf[usa_off + 1]];
+        for i in 1..usa_count {
+            let sector_end = i * sector_size as usize;
+            if sector_end > buf.len() {
+                return Err(Error::Corrupt("sector end past record"));
+            }
+            let marker = [buf[sector_end - 2], buf[sector_end - 1]];
+            if marker != usn {
+                return Err(Error::Corrupt("update sequence mismatch"));
+            }
+            let saved = [buf[usa_off + i * 2], buf[usa_off + i * 2 + 1]];
+            buf[sector_end - 2] = saved[0];
+            buf[sector_end - 1] = saved[1];
+        }
+        Ok(())
+    }
+
+    /// Re-apply the update-sequence protection after patching. The USN itself is unchanged,
+    /// so re-protection restores exactly the bytes `unfix` removed.
+    pub fn refix(buf: &mut [u8], sector_size: u32) -> Result<()> {
+        let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+        let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        let expected = 1 + buf.len() / sector_size as usize;
+        if usa_count != expected || usa_off + usa_count * 2 > buf.len() {
+            return Err(Error::Corrupt("update sequence array is not usable for writing"));
+        }
+        let usn = [buf[usa_off], buf[usa_off + 1]];
+        for i in 1..usa_count {
+            let sector_end = i * sector_size as usize;
+            if sector_end > buf.len() {
+                return Err(Error::Corrupt("sector end past record"));
+            }
+            buf[sector_end - 2] = usn[0];
+            buf[sector_end - 1] = usn[1];
+        }
+        Ok(())
     }
 
     pub fn is_dir(&self) -> bool {
@@ -229,6 +264,32 @@ impl Mft {
     /// Records the `$MFT` stream can hold (records past the end are not created records).
     pub fn record_capacity(&self) -> u64 {
         self.stream_bytes() / self.record_size as u64
+    }
+
+    /// Device byte offset of a record, for the write path.
+    pub fn record_offset(&self, number: u64) -> Result<u64> {
+        let off = number
+            .checked_mul(self.record_size as u64)
+            .ok_or(Error::Corrupt("record offset overflow"))?;
+        if off + self.record_size as u64 > self.stream_bytes() {
+            return Err(Error::NotFound);
+        }
+        crate::runlist::map_offset(&self.runs, self.cluster_size, off)
+            .ok_or(Error::Corrupt("$MFT record sits in an unmapped run"))
+    }
+
+    /// Raw (still fixup-protected) record bytes plus their device offset.
+    ///
+    /// Mutations patch a copy of this buffer and stage it through the WAL (F-401); nothing
+    /// writes a record that did not come from here.
+    pub fn read_record_raw(&self, number: u64) -> Result<(u64, Vec<u8>)> {
+        let off = number
+            .checked_mul(self.record_size as u64)
+            .ok_or(Error::Corrupt("record offset overflow"))?;
+        let dev_off = self.record_offset(number)?;
+        let mut buf = vec![0u8; self.record_size as usize];
+        read_runs(&*self.dev, &self.runs, self.cluster_size, off, &mut buf)?;
+        Ok((dev_off, buf))
     }
 
     pub fn record(&self, number: u64) -> Result<Record> {
