@@ -20,6 +20,7 @@ pub mod name;
 pub mod runlist;
 pub mod txn;
 pub mod upcase;
+pub mod verify;
 pub mod volume;
 pub mod write;
 

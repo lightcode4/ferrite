@@ -1,0 +1,169 @@
+//! `core_verify` — structural verification (T-405) and the scoped repair that follows it.
+
+use std::sync::Arc;
+
+use ferrite_core::blockdev::MemDevice;
+use ferrite_core::mkfs::{self, ImageOptions, Node};
+use ferrite_core::verify::{self, Class};
+use ferrite_core::Volume;
+
+fn image() -> Vec<u8> {
+    let payload: Vec<u8> = (0..9_000u32).map(|i| (i % 251) as u8).collect();
+    let tree = vec![
+        Node::file("notes.txt", "hello verifier"),
+        Node::file("big.bin", String::from_utf8_lossy(&payload).to_string()),
+        Node::dir(
+            "sub",
+            vec![Node::file("inner.txt", "inner"), Node::file("deep.bin", "x".repeat(3_000))],
+        ),
+    ];
+    mkfs::build(&ImageOptions { mft_records: 64, tree, ..ImageOptions::default() })
+        .expect("image builds")
+}
+
+fn open(bytes: &[u8]) -> Volume {
+    Volume::open(Arc::new(MemDevice::new(bytes.to_vec()))).expect("open ro")
+}
+
+fn codes(bytes: &[u8]) -> Vec<u32> {
+    verify::verify_device(Arc::new(MemDevice::new(bytes.to_vec())))
+        .iter()
+        .map(|f| f.code)
+        .collect()
+}
+
+fn classes(bytes: &[u8]) -> Vec<Class> {
+    verify::verify_device(Arc::new(MemDevice::new(bytes.to_vec())))
+        .iter()
+        .map(|f| f.class)
+        .collect()
+}
+
+/// Offset of the first attribute of `type_code` inside an unfixed record image.
+fn attr_offset(raw: &[u8], type_code: u32) -> usize {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("used")) as usize;
+    let mut pos = start;
+    while pos + 8 <= used {
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("type"));
+        if t == 0xFFFF_FFFF {
+            break;
+        }
+        if t == type_code {
+            return pos;
+        }
+        pos += u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("len")) as usize;
+    }
+    panic!("attribute {type_code:#x} not found");
+}
+
+/// The fixup array means a record's bytes on disk differ from its logical bytes at sector ends;
+/// patching a value deep inside a record is still safe because records here are one attribute
+/// stream and we only touch bytes far from the sector boundary.
+fn record_bytes_at(bytes: &[u8], offset: u64, len: usize) -> Vec<u8> {
+    bytes[offset as usize..offset as usize + len].to_vec()
+}
+
+fn write_at(bytes: &mut [u8], offset: u64, data: &[u8]) {
+    bytes[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+}
+
+/// A clean volume reports nothing, and verification never writes (T-405).
+#[test]
+fn t_405_verify_reports_all_defects() {
+    let clean = image();
+    let before = clean.clone();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(clean.clone())));
+    assert!(findings.is_empty(), "clean image must be clean: {:?}", findings.iter().map(|f| (f.code, &f.detail)).collect::<Vec<_>>());
+    assert_eq!(clean, before, "verification must not modify the image");
+
+    // 1. Boot signature gone: the volume cannot even be opened, and that is still a finding.
+    let mut bad = clean.clone();
+    bad[510] = 0;
+    assert!(codes(&bad).contains(&verify::BOOT_SIGNATURE), "{:?}", codes(&bad));
+    assert_eq!(classes(&bad)[0], Class::Boot);
+
+    // 2. `$UpCase` damaged: ASCII stops folding, so lookups would silently go case-sensitive.
+    let vol = open(&clean);
+    let up = vol.record(10).expect("$UpCase record");
+    let up_attr = up.attr(0x80).expect("attr").expect("$UpCase $DATA");
+    let up_lcn = match &up_attr.value {
+        ferrite_core::attr::Value::NonResident(nr) => nr.runs[0].lcn.expect("upcase lcn"),
+        _ => panic!("$UpCase should be non-resident"),
+    };
+    let mut bad = clean.clone();
+    let up_off = up_lcn * vol.cluster_size() as u64;
+    write_at(&mut bad, up_off, &vec![0u8; 512]);
+    let got = codes(&bad);
+    assert!(got.contains(&verify::UPCASE_FOLD), "upcase lcn={up_lcn}: {got:?}");
+
+
+    // 3. A run list that no longer covers the size it declares.
+    let big = vol.lookup("big.bin").expect("big.bin");
+    let rec_off = vol.mft_record_offset(big.record).expect("record offset");
+    let raw = record_bytes_at(&clean, rec_off, vol.record_size() as usize);
+    let data_at = attr_offset(&raw, 0x80);
+    let mut bad = clean.clone();
+    let size_field = rec_off + data_at as u64 + 0x30;
+    write_at(&mut bad, size_field, &(1u64 << 31).to_le_bytes());
+    assert!(codes(&bad).contains(&verify::RUNS_SHORT), "{:?}", codes(&bad));
+    assert!(classes(&bad).contains(&Class::Runlist));
+
+    // 4. `$Bitmap` claims a cluster nobody owns.
+    let runs = vol.bitmap_runs().expect("bitmap runs");
+    let bm_lcn = runs[0].lcn.expect("bitmap lcn");
+    let info = vol.info().expect("info");
+    let last = info.cluster_count - 1;
+    let mut bad = clean.clone();
+    let byte = bm_lcn * vol.cluster_size() as u64 + last / 8;
+    let bit = 1u8 << (last % 8);
+    write_at(&mut bad, byte, &[bit]);
+    assert!(codes(&bad).contains(&verify::BITMAP_LEAK), "{:?}", codes(&bad));
+
+    // 5. An in-use record no directory lists: a copy of a real record in a free slot.
+    let mut bad = clean.clone();
+    let notes = vol.lookup("notes.txt").expect("notes.txt");
+    let notes_off = vol.mft_record_offset(notes.record).expect("notes offset");
+    let notes_raw = record_bytes_at(&clean, notes_off, vol.record_size() as usize);
+    let mut free_slot = None;
+    for n in 16..info.record_capacity {
+        let off = vol.mft_record_offset(n).expect("slot offset");
+        if &clean[off as usize..off as usize + 4] != b"FILE" {
+            free_slot = Some((n, off));
+            break;
+        }
+    }
+    let (slot, slot_off) = free_slot.expect("a free record slot");
+    let mut orphan = notes_raw.clone();
+    // Point its `$FILE_NAME` at a record that does not exist, so nothing can claim it.
+    let fn_at = attr_offset(&orphan, 0x30);
+    let val_at = fn_at + u16::from_le_bytes([orphan[fn_at + 0x14], orphan[fn_at + 0x15]]) as usize;
+    orphan[val_at..val_at + 8].copy_from_slice(&((1u64 << 48) | 0xFFFF_FFFFu64).to_le_bytes());
+    write_at(&mut bad, slot_off, &orphan);
+    let found = codes(&bad);
+    assert!(found.contains(&verify::RECORD_ORPHANED), "slot {slot}: {found:?}");
+}
+
+/// The run-list checker on its own: dense runs pass, and each defect class is named (T-405).
+#[test]
+fn run_check_names_each_defect() {
+    use ferrite_core::runlist::DataRun;
+    let run = |vcn, lcn, length| DataRun { vcn, lcn: Some(lcn), length };
+    let cs = 4096u64;
+
+    // Dense, in range, and its size fits: clean.
+    assert!(verify::check_runs(&[run(0, 10, 2), run(2, 20, 1)], 100, 3 * cs, 3 * cs, cs).is_empty());
+
+    // A gap in the VCN numbering.
+    let gaps = verify::check_runs(&[run(0, 10, 1), run(5, 20, 1)], 100, 2 * cs, 2 * cs, cs);
+    assert!(gaps.iter().any(|f| f.code == verify::RUNS_NOT_DENSE));
+
+    // A run past the volume end.
+    let past = verify::check_runs(&[run(0, 99, 5)], 100, 5 * cs, 5 * cs, cs);
+    assert!(past.iter().any(|f| f.code == verify::RUNS_OUT_OF_RANGE));
+
+    // A declared size the runs cannot hold.
+    let short = verify::check_runs(&[run(0, 10, 1)], 100, cs, 1 << 20, cs);
+    assert!(short.iter().any(|f| f.code == verify::RUNS_SHORT));
+    assert!(short.iter().all(|f| f.class == Class::Runlist));
+}

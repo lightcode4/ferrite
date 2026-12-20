@@ -24,6 +24,8 @@ pub struct VolumeInfo {
     pub mft_record_size: u32,
     pub index_block_size: u32,
     pub record_capacity: u64,
+    pub mft_lcn: u64,
+    pub mft_mirror_lcn: u64,
     pub dirty: bool,
     pub logfile_size: u64,
     pub read_only: bool,
@@ -309,6 +311,8 @@ impl Volume {
             mft_record_size: self.record_size,
             index_block_size: self.index_block_size,
             record_capacity: self.mft().record_capacity(),
+            mft_lcn: self.boot.mft_lcn,
+            mft_mirror_lcn: self.boot.mftmirr_lcn,
             dirty,
             logfile_size,
             read_only: !self.dev.is_writable(),
@@ -380,6 +384,11 @@ impl Volume {
     }
 
     /// Structural checks that do not touch user data (F-405, Part 1 subset).
+    /// Entries of a directory identified by record number (verify walks the tree by record).
+    pub fn list_entries(&self, dir: u64) -> Result<Vec<crate::fs::Entry>> {
+        self.dir_entries(dir)
+    }
+
     /// Read `len` bytes at `offset`, without materialising the whole file (F-305's sparse ranges).
     pub fn read_record_range(&self, rec: &Record, offset: u64, len: usize) -> Result<Vec<u8>> {
         let data = rec.data_attr()?.ok_or(Error::NotFound)?;

@@ -45,7 +45,7 @@ fn usage() -> u8 {
   ferrite info <image> [--json]
   ferrite ls <image> [path] [--json]
   ferrite cat <image> <path>
-  ferrite verify <image> [--json]
+  ferrite verify <image> [--deep] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME]"
     );
@@ -62,6 +62,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         return Ok(usage());
     }
     let json = args.iter().any(|a| a == "--json");
+    let deep = args.iter().any(|a| a == "--deep");
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
 
     match args[0].as_str() {
@@ -171,6 +172,34 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         }
         "verify" => {
             let Some(path) = positional.get(1) else { return Ok(usage()) };
+            if deep {
+                // A volume too broken to open is still a finding, not an error: the boot sector
+                // is the first thing a deep verify looks at (F-405).
+                let dev: Arc<dyn BlockDevice> =
+                    Arc::new(FileDevice::open_read_only(path)?);
+                let findings = ferrite_core::verify::verify_device(dev);
+                if json {
+                    let items: Vec<String> = findings
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{{\"code\":{},\"class\":{},\"message\":{}}}",
+                                f.code,
+                                json_string(f.class.as_str()),
+                                json_string(&f.detail)
+                            )
+                        })
+                        .collect();
+                    println!("{{\"clean\":{},\"findings\":[{}]}}", findings.is_empty(), items.join(","));
+                } else if findings.is_empty() {
+                    println!("{path}: clean (deep)");
+                } else {
+                    for f in &findings {
+                        println!("{path}: {:#06x} [{}] {}", f.code, f.class.as_str(), f.detail);
+                    }
+                }
+                return Ok(if findings.is_empty() { EXIT_OK } else { EXIT_REFUSED });
+            }
             let vol = open(path)?;
             let findings = vol.verify_basic();
             if json {
