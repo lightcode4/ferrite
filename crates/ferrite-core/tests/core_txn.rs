@@ -10,7 +10,10 @@ use std::sync::Arc;
 use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::txn::{ReplayReport, Wal};
+use ferrite_core::volume::WritePolicy;
 use ferrite_core::{Error, Result, Volume};
+
+mod support;
 
 /// A device that starts failing writes after `fail_after` of them, the way a powered-down
 /// controller stops acknowledging I/O.
@@ -113,7 +116,10 @@ fn t_401_all_metadata_goes_through_wal() {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, "txn.rs" | "blockdev.rs" | "mkfs.rs") {
+        // Allowed: the log itself, the device layer, the image builder, and checkpoint restore.
+        // The last one is deliberate: rollback has to work when the volume cannot be mounted at
+        // all, so it writes metadata verbatim rather than through a session transaction.
+        if matches!(name, "txn.rs" | "blockdev.rs" | "mkfs.rs" | "checkpoint.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read source");
@@ -173,4 +179,120 @@ fn t_401_replay_of_empty_log_is_a_no_op() {
     let dev = MemDevice::new(original.clone());
     assert_eq!(wal.replay(&dev).expect("replay"), ReplayReport::default());
     assert_eq!(dev.snapshot(), original);
+}
+
+/// T-407: the first write of a session is preceded by a checkpoint, and rollback restores the
+/// pre-session metadata exactly — even after damage the per-transaction log cannot undo.
+#[test]
+fn t_407_checkpoint_and_rollback() {
+    use ferrite_core::checkpoint::Checkpoint;
+
+    let original = image();
+    let dir = wal_dir("t407");
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    let ckpt = Checkpoint::open(dir.join("checkpoint"));
+    assert!(ckpt.ensure(&vol).expect("checkpoint"), "first session must write one");
+    assert!(!ckpt.ensure(&vol).expect("checkpoint"), "a second call must not rewrite it");
+
+    vol.set_dirty(true).expect("first write");
+
+    // Damage that bypasses the log entirely: a boot sector full of 0xFF.
+    dev.write_at(0, &[0xFFu8; 512]).expect("smash");
+    drop(vol);
+    assert!(Volume::open(dev.clone()).is_err(), "a smashed boot sector must not mount");
+
+    let report = ckpt.restore(dev.as_ref()).expect("rollback");
+    assert!(report.boot_bytes > 0 && report.mft_bytes > 0 && report.bitmap_bytes > 0);
+    assert_eq!(dev.snapshot(), original, "rollback must reproduce the pre-session metadata");
+
+    let vol = Volume::open(dev.clone()).expect("mount after rollback");
+    assert!(vol.verify_basic().is_empty(), "a rolled-back volume must verify clean: {:?}", vol.verify_basic());
+    assert!(!vol.info().expect("info").dirty, "rollback also reverts the dirty flag");
+}
+
+/// T-403: content in `$LogFile` means Windows owes us a replay. We refuse to write, the override
+/// is recorded in the session log, and not one byte of `$LogFile` is ever touched.
+#[test]
+fn t_403_logfile_guard_never_truncates() {
+    use ferrite_core::attr::{Value, ATTR_DATA};
+
+    let img = mkfs::build(&ImageOptions { busy_logfile: true, ..ImageOptions::default() })
+        .expect("busy fixture builds");
+
+    // Locate the logfile's extents from the read-only view so we can hash exactly them.
+    let ro = Volume::open(Arc::new(MemDevice::new(img.clone()))).expect("open ro");
+    let info = ro.info().expect("info");
+    assert!(info.logfile_size > 0, "fixture must have a non-empty $LogFile");
+    let cs = info.cluster_size as u64;
+    let rec = ro.record(2).expect("$LogFile record");
+    let data = rec.attr(ATTR_DATA).expect("attr").expect("$LogFile has $DATA");
+    let runs = match &data.value {
+        Value::NonResident(nr) => nr.runs.clone(),
+        Value::Resident(_) => panic!("fixture logfile must be non-resident"),
+    };
+    drop(ro);
+
+    let mut ranges = Vec::new();
+    for r in &runs {
+        if let Some(lcn) = r.lcn {
+            ranges.push((lcn * cs, r.length * cs));
+        }
+    }
+    assert!(!ranges.is_empty());
+    let logfile_bytes = |image: &[u8]| -> [u8; 32] {
+        let mut flat = Vec::new();
+        for (off, len) in &ranges {
+            flat.extend_from_slice(&image[*off as usize..(*off + *len) as usize]);
+        }
+        support::sha256(&flat)
+    };
+    let before = logfile_bytes(&img);
+
+    // Default policy: refuse, with a reason that names the cause.
+    let dir = wal_dir("t403");
+    let dev = Arc::new(MemDevice::new(img.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    match Volume::open_rw(dev.clone(), wal) {
+        Err(Error::Refused(reason)) => {
+            assert!(reason.contains("$LogFile"), "reason must name the logfile: {reason}");
+        }
+        Ok(_) => panic!("expected a refusal, got a mounted volume"),
+        Err(e) => panic!("expected Error::Refused, got {e:?}"),
+    }
+    assert_eq!(dev.snapshot(), img, "a refusal must not write anything");
+
+    // Override: mounts RW, records the decision, leaves the logfile alone.
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw_with_policy(
+        dev.clone(),
+        wal.clone(),
+        WritePolicy { allow_busy_logfile: true, ..WritePolicy::default() },
+    )
+    .expect("override mounts");
+    vol.set_dirty(true).expect("first write");
+    drop(vol);
+
+    let lines = wal.session_log().expect("session log");
+    assert!(
+        lines.iter().any(|l| l.contains("logfile override")),
+        "the override must be in the session log: {lines:?}",
+    );
+
+    let after = dev.snapshot();
+    assert_eq!(logfile_bytes(&after), before, "$LogFile bytes must be untouched");
+
+    // The only bytes that changed are inside one record (the dirty flag).
+    let changed = after.iter().zip(img.iter()).filter(|(a, b)| a != b).count();
+    assert!(
+        changed > 0 && changed <= 1024,
+        "exactly one record may have changed, got {changed} bytes",
+    );
+
+    // And the volume still reports the pending Windows replay.
+    let reread = Volume::open(Arc::new(MemDevice::new(after))).expect("reopen ro");
+    assert!(reread.info().expect("info").logfile_size > 0);
+    assert!(reread.info().expect("info").dirty);
 }

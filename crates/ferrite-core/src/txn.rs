@@ -133,6 +133,29 @@ impl Wal {
         Ok(())
     }
 
+    /// Append a decision-log line next to the log (F-503/F-505). Line-oriented, append-only,
+    /// `fsync`ed: an override that is not durable is not an audit trail.
+    pub fn log(&self, event: &str) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("session.log"))?;
+        writeln!(f, "{event}")?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// The session log as lines, oldest first.
+    pub fn session_log(&self) -> Result<Vec<String>> {
+        let path = self.dir.join("session.log");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut text = String::new();
+        File::open(&path)?.read_to_string(&mut text)?;
+        Ok(text.lines().map(|l| l.to_string()).collect())
+    }
+
     /// Roll back every prepared-but-uncommitted transaction, discard every committed one.
     ///
     /// Runs before the volume is exposed for reading, so a caller never observes a torn state.

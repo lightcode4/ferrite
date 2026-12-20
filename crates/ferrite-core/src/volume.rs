@@ -29,6 +29,14 @@ pub struct VolumeInfo {
     pub read_only: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WritePolicy {
+    /// Mount RW even though `$LogFile` has content that only Windows can replay.
+    pub allow_busy_logfile: bool,
+    /// Mount RW even though `VOLUME_DIRTY` was already set on arrival.
+    pub allow_dirty: bool,
+}
+
 pub struct Volume {
     dev: Arc<dyn BlockDevice>,
     boot: BootSector,
@@ -49,10 +57,42 @@ impl Volume {
     /// Open for writing: the sidecar log is replayed first, so a previous crash is repaired
     /// before anything is read through this handle (F-401/F-404).
     pub fn open_rw(dev: Arc<dyn BlockDevice>, wal: Arc<crate::txn::Wal>) -> Result<Self> {
+        Self::open_rw_with_policy(dev, wal, WritePolicy::default())
+    }
+
+    /// Open for writing under an explicit policy. A non-empty `$LogFile` means Windows did not
+    /// finish a transaction; we refuse rather than guess, unless the caller says otherwise
+    /// (F-403). Mounting RW also marks the volume dirty for this session's lifetime.
+    pub fn open_rw_with_policy(
+        dev: Arc<dyn BlockDevice>,
+        wal: Arc<crate::txn::Wal>,
+        policy: WritePolicy,
+    ) -> Result<Self> {
         if !dev.is_writable() {
             return Err(Error::ReadOnly);
         }
-        Self::open_inner(dev, Some(wal))
+        let vol = Self::open_inner(dev, Some(wal))?;
+        let info = vol.info()?;
+        if info.logfile_size > 0 {
+            if !policy.allow_busy_logfile {
+                return Err(Error::Refused(
+                    "$LogFile is non-empty: a Windows session must replay it before we write",
+                ));
+            }
+            vol.log_session("mount: logfile override accepted, $LogFile left untouched")?;
+        }
+        if policy.allow_dirty {
+            vol.log_session("mount: dirty-flag override accepted")?;
+        }
+        Ok(vol)
+    }
+
+    /// Append one line to this volume's session log (F-403/F-505 decision log).
+    pub fn log_session(&self, event: &str) -> Result<()> {
+        match &self.wal {
+            Some(w) => w.log(event),
+            None => Ok(()),
+        }
     }
 
     fn open_inner(dev: Arc<dyn BlockDevice>, wal: Option<Arc<crate::txn::Wal>>) -> Result<Self> {
@@ -220,6 +260,36 @@ impl Volume {
             logfile_size,
             read_only: !self.dev.is_writable(),
         })
+    }
+
+    /// The `$MFT` run list, for the checkpoint and for diagnostics.
+    pub fn mft_runs(&self) -> Vec<crate::runlist::DataRun> {
+        self.mft.runs().to_vec()
+    }
+
+    /// The whole `$MFT` stream as bytes (used by the session checkpoint, F-407).
+    pub fn mft_stream(&self) -> Result<Vec<u8>> {
+        let runs = self.mft.runs();
+        let len = crate::runlist::total_clusters(runs) * self.cluster_size as u64;
+        let mut buf = vec![0u8; len as usize];
+        read_runs(self.dev.as_ref(), runs, self.cluster_size, 0, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// The `$Bitmap` attribute of record 6, as a stream.
+    pub fn bitmap_stream(&self) -> Result<Vec<u8>> {
+        let rec = self.mft.record(6)?;
+        let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
+        read_attribute_stream(self.dev.as_ref(), &attr, self.cluster_size)
+    }
+
+    pub fn bitmap_runs(&self) -> Result<Vec<crate::runlist::DataRun>> {
+        let rec = self.mft.record(6)?;
+        let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
+        match &attr.value {
+            Value::NonResident(nr) => Ok(nr.runs.clone()),
+            Value::Resident(_) => Ok(Vec::new()),
+        }
     }
 
     /// Read a whole attribute value (resident, or non-resident without compression).

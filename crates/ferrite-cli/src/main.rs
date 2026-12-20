@@ -33,7 +33,7 @@ fn exit_code_for(e: &Error) -> u8 {
         Error::NotFound => EXIT_NOT_FOUND,
         Error::InvalidArg(_) | Error::NotDir => EXIT_USAGE,
         Error::ReadOnly => EXIT_PERMISSION,
-        Error::Unsupported(_) | Error::Corrupt(_) => EXIT_REFUSED,
+        Error::Unsupported(_) | Error::Corrupt(_) | Error::Refused(_) => EXIT_REFUSED,
         Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => EXIT_PERMISSION,
         Error::Io(_) => EXIT_REFUSED,
     }
@@ -46,6 +46,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [--json]
   ferrite cat <image> <path>
   ferrite verify <image> [--json]
+  ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME]"
     );
     EXIT_USAGE
@@ -135,6 +136,37 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let data = vol.read_file(file)?;
             use std::io::Write;
             std::io::stdout().write_all(&data)?;
+            Ok(EXIT_OK)
+        }
+        "rollback" => {
+            // `ferrite rollback <image> [--wal DIR]` — restore the session checkpoint (F-407).
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let wal_dir = args
+                .iter()
+                .position(|a| a == "--wal")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
+            let ckpt = ferrite_core::checkpoint::Checkpoint::open(
+                std::path::Path::new(&wal_dir).join("checkpoint"),
+            );
+            if !ckpt.exists() {
+                eprintln!("ferrite: no checkpoint in {}", ckpt.dir().display());
+                return Ok(EXIT_NOT_FOUND);
+            }
+            let report = ckpt.restore(dev.as_ref())?;
+            if json {
+                println!(
+                    "{{\"restored\":true,\"boot_bytes\":{},\"mft_bytes\":{},\"bitmap_bytes\":{}}}",
+                    report.boot_bytes, report.mft_bytes, report.bitmap_bytes
+                );
+            } else {
+                println!(
+                    "{path}: restored {} boot, {} $MFT, {} $Bitmap bytes",
+                    report.boot_bytes, report.mft_bytes, report.bitmap_bytes
+                );
+            }
             Ok(EXIT_OK)
         }
         "verify" => {

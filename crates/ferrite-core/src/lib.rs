@@ -9,6 +9,7 @@
 
 pub mod attr;
 pub mod blockdev;
+pub mod checkpoint;
 pub mod boot;
 pub mod error;
 pub mod fs;

@@ -19,6 +19,8 @@ pub enum Error {
     ReadOnly,
     /// Well-formed request we deliberately do not support in this build.
     Unsupported(&'static str),
+    /// Policy refusal: the volume is readable but we will not mount it this way (F-403).
+    Refused(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -33,6 +35,7 @@ impl fmt::Display for Error {
             Error::InvalidArg(m) => write!(f, "invalid argument: {m}"),
             Error::ReadOnly => write!(f, "volume is read-only"),
             Error::Unsupported(w) => write!(f, "unsupported: {w}"),
+            Error::Refused(w) => write!(f, "refused: {w}"),
         }
     }
 }
@@ -56,6 +59,7 @@ impl Error {
             Error::InvalidArg(_) => 22,  // EINVAL
             Error::ReadOnly => 30,       // EROFS
             Error::Unsupported(_) => 45, // EOPNOTSUPP
+            Error::Refused(_) => 16,     // EBUSY
         }
     }
 }
