@@ -529,6 +529,110 @@ impl<'a> Writer<'a> {
         )
     }
 
+    /// Remove a directory and everything under it, in one transaction (F-212).
+    ///
+    /// A folder delete through a mount is one user action; paying a durable transaction per file
+    /// makes it as slow as the copy that created it. Only the parent's index changes — the
+    /// directories inside are being deleted, so their indexes are never rebuilt — and every
+    /// record and cluster the subtree owned is released in the same commit.
+    pub fn remove_tree(&self, path: &str) -> Result<u64> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.remove_tree_inner(path);
+        self.guarded(r)
+    }
+
+    fn remove_tree_inner(&self, path: &str) -> Result<u64> {
+        let top = self.vol.lookup(path)?;
+        if !top.is_dir {
+            self.unlink_inner(path)?;
+            return Ok(1);
+        }
+
+        // Depth-first, so the walk sees children before it needs the parent's entries.
+        let mut victims: Vec<crate::fs::Entry> = Vec::new();
+        let mut stack = vec![(path.trim_end_matches('/').to_string(), top.clone())];
+        while let Some((at, entry)) = stack.pop() {
+            if entry.is_dir {
+                for child in self.vol.list(&at)? {
+                    stack.push((join(&at, &child.name), child.clone()));
+                }
+            }
+            victims.push(entry);
+        }
+
+        let top_rec = self.vol.record(top.record)?;
+        if self.name_count(&top_rec)? > 1 {
+            return Err(Error::InvalidArg(
+                "directory has another name; unlink that name first".into(),
+            ));
+        }
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+        };
+        let rec_size = self.vol.record_size();
+        let sector = self.vol.sector_size();
+
+        for entry in &victims {
+            let rec = self.vol.record(entry.record)?;
+            let names = self.name_count(&rec)?;
+            if names > 1 {
+                // One name of a hard-linked file: the record and its data stay, unless this is
+                // the directory we were asked to delete (refused above).
+                let (off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+                let usn = unfix_record(&mut raw, sector)?;
+                drop_file_name(&mut raw, entry.parent, &entry.name_units)?;
+                Record::protect(&mut raw, sector, usn)?;
+                plan.writes.push((off, raw));
+                continue;
+            }
+            for a in rec.attributes()? {
+                if let crate::attr::Value::NonResident(nr) = &a.value {
+                    alloc.free(&nr.runs);
+                    plan.freed.extend(nr.runs.clone());
+                }
+            }
+            let cleared = assemble(rec_size, sector, entry.record, rec.sequence, 0, &[])?;
+            plan.writes
+                .push((self.vol.mft_record_offset(entry.record)?, cleared));
+        }
+
+        // Exactly one index changes: the deleted directory's name in its parent.
+        let parent_raw = self.parent_with_entry(
+            top.parent,
+            IndexEntry {
+                file_ref: top.record,
+                name: self.file_name_of(&top_rec)?,
+                child_vcn: None,
+                is_last: false,
+            },
+            false,
+            &mut alloc,
+            &mut plan,
+        )?;
+        self.commit(
+            top.record,
+            &[],
+            Some((top.parent, &parent_raw)),
+            &alloc,
+            plan,
+        )?;
+        Ok(victims.len() as u64)
+    }
+
+    /// How many `$FILE_NAME` attributes a record carries (one per hard link).
+    fn name_count(&self, rec: &Record) -> Result<usize> {
+        Ok(rec
+            .attributes()?
+            .iter()
+            .filter(|a| a.type_code == ATTR_FILE_NAME)
+            .count())
+    }
+
     /// Append bytes to a file, extending its run list in place (F-302).
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
         let _gate = self.vol.write_gate();

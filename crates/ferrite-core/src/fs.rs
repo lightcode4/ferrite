@@ -261,6 +261,11 @@ impl Volume {
         crate::write::Writer::new(self).create_files_in(dir_path, files)
     }
 
+    /// Delete a directory and everything under it in one transaction (F-212).
+    pub fn remove_tree(&self, path: &str) -> Result<u64> {
+        crate::write::Writer::new(self).remove_tree(path)
+    }
+
     /// Rename, possibly across directories on the same volume (F-204).
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         crate::write::Writer::new(self).rename(from, to)

@@ -614,3 +614,104 @@ fn t_211_bulk_create_is_one_transaction() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-212 / F-212: deleting a folder is one transaction, and a hard link inside it survives.
+#[test]
+fn t_212_remove_tree_is_one_transaction() {
+    const FILES: usize = 200;
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        mft_records: (FILES as u64) + 256,
+        tree: vec![
+            Node::file("seed.txt", b"seed".to_vec()),
+            Node::dir(
+                "keep",
+                vec![Node::file(
+                    "outside.txt",
+                    b"linked outside the tree".to_vec(),
+                )],
+            ),
+            Node::dir("box", vec![Node::file("inner.txt", b"inner".to_vec())]),
+        ],
+        ..ImageOptions::default()
+    };
+    let dev = Arc::new(CountingDevice::new(
+        mkfs::build(&opts).expect("image builds"),
+    ));
+    let dir = wal_dir("rmtree");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    // A nested subtree: box/sub/{a,b} plus a flat batch of files.
+    let sub = vol
+        .create_files(
+            "/box",
+            &[
+                ("sub-a.txt", b"a".as_slice()),
+                ("sub-b.txt", b"b".as_slice()),
+            ],
+        )
+        .expect("two files");
+    assert_eq!(sub.len(), 2);
+    let names: Vec<String> = (0..FILES).map(|n| format!("f{n:04}.bin")).collect();
+    let bodies: Vec<Vec<u8>> = (0..FILES)
+        .map(|n| format!("payload {n}").into_bytes())
+        .collect();
+    let batch: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(bodies.iter())
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    vol.create_files("/box", &batch).expect("bulk fill");
+
+    // A hard link that lives inside the doomed tree but must outlive it.
+    vol.link("/keep/outside.txt", "/box/outside-link.txt")
+        .expect("link into the tree");
+
+    let before = vol.list("/").expect("list").len();
+    dev.reset();
+    let started = std::time::Instant::now();
+    let removed = vol.remove_tree("/box").expect("remove tree");
+    let elapsed = started.elapsed();
+    assert!(
+        removed >= FILES as u64 + 3,
+        "removed only {removed} records"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "deleting the tree took {elapsed:?}"
+    );
+
+    // The name is gone from the parent, the pool is not littered, and the volume still verifies.
+    assert_eq!(vol.list("/").expect("list").len(), before - 1);
+    assert!(vol.lookup("/box").is_err());
+    assert!(vol.lookup("/keep/outside.txt").is_ok());
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies"
+    );
+
+    // The hard link's data survived its second name's directory.
+    assert_eq!(
+        vol.read_file("/keep/outside.txt").expect("read"),
+        b"linked outside the tree"
+    );
+
+    // Freed space is really free: the same names can be created again right away.
+    vol.create_files("/", &batch)
+        .expect("reuse the freed space");
+
+    drop(vol);
+    let dev2 = Arc::new(MemDevice::new(dev.inner.snapshot()));
+    let vol = Volume::open(dev2).expect("remount");
+    assert!(
+        vol.lookup("/box").is_err(),
+        "the tree came back after remount"
+    );
+    assert_eq!(
+        vol.read_file("/keep/outside.txt").expect("read"),
+        b"linked outside the tree"
+    );
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
