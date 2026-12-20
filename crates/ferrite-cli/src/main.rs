@@ -17,13 +17,28 @@ const EXIT_NOT_FOUND: u8 = 3;
 const EXIT_PERMISSION: u8 = 4;
 const EXIT_REFUSED: u8 = 5;
 
+/// Version of the `--json` envelope. Bumping it is a breaking change for scripts (F-504).
+const JSON_SCHEMA: u32 = 1;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let json = args.iter().any(|a| a == "--json");
     match run(&args) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("ferrite: {e}");
-            ExitCode::from(exit_code_for(&e))
+            let code = exit_code_for(&e);
+            if json {
+                // Same envelope shape as the success path, so a script can always parse it (F-504).
+                eprintln!(
+                    "{{\"schema\":{},\"error\":{{\"code\":{},\"message\":{}}}}}",
+                    JSON_SCHEMA,
+                    code,
+                    json_string(&e.to_string())
+                );
+            } else {
+                eprintln!("ferrite: {e}");
+            }
+            ExitCode::from(code)
         }
     }
 }
@@ -46,11 +61,20 @@ fn usage() -> u8 {
         "usage:
   ferrite info <image> [--json]
   ferrite ls <image> [path] [--json]
-  ferrite cat <image> <path>
+  ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
   ferrite repair <image> [--wal DIR] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
-  ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME]"
+  ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
+
+exit codes:
+  0  ok
+  2  usage error
+  3  not found
+  4  permission denied
+  5  volume refused the operation (read-only, corrupt, fail-stopped)
+
+every --json object carries \"schema\": 1"
     );
     EXIT_USAGE
 }
@@ -75,14 +99,17 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let info = vol.info()?;
             if json {
                 println!(
-                    "{{\"label\":{},\"serial\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{}}}",
-                    info.label.as_ref().map(|l| format!("\"{l}\"")).unwrap_or_else(|| "null".to_string()),
+                    "{{\"schema\":{},\"command\":\"info\",\"label\":{},\"serial\":{},\"bytes_per_sector\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"record_capacity\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{}}}",
+                    JSON_SCHEMA,
+                    info.label.as_ref().map(|l| json_string(l)).unwrap_or_else(|| "null".to_string()),
                     info.serial,
+                    info.bytes_per_sector,
                     info.cluster_size,
                     info.size_bytes,
                     info.cluster_count,
                     info.mft_record_size,
                     info.index_block_size,
+                    info.record_capacity,
                     info.dirty,
                     info.logfile_size,
                     info.read_only
@@ -119,7 +146,12 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                         )
                     })
                     .collect();
-                println!("[{}]", items.join(","));
+                println!(
+                    "{{\"schema\":{},\"command\":\"ls\",\"path\":{},\"entries\":[{}]}}",
+                    JSON_SCHEMA,
+                    json_string(if dir.is_empty() { "/" } else { dir }),
+                    items.join(",")
+                );
             } else {
                 for e in entries {
                     println!(
@@ -138,6 +170,26 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             };
             let vol = open(path)?;
             let data = vol.read_file(file)?;
+            if json {
+                // A pipe wants the bytes; a script wants to know what it is getting. Text stays
+                // text, anything else is reported by size and hash-free `binary` flag.
+                match std::str::from_utf8(&data) {
+                    Ok(text) => println!(
+                        "{{\"schema\":{},\"command\":\"cat\",\"path\":{},\"size\":{},\"binary\":false,\"text\":{}}}",
+                        JSON_SCHEMA,
+                        json_string(file),
+                        data.len(),
+                        json_string(text)
+                    ),
+                    Err(_) => println!(
+                        "{{\"schema\":{},\"command\":\"cat\",\"path\":{},\"size\":{},\"binary\":true}}",
+                        JSON_SCHEMA,
+                        json_string(file),
+                        data.len()
+                    ),
+                }
+                return Ok(EXIT_OK);
+            }
             use std::io::Write;
             std::io::stdout().write_all(&data)?;
             Ok(EXIT_OK)
@@ -162,8 +214,8 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let report = ckpt.restore(dev.as_ref())?;
             if json {
                 println!(
-                    "{{\"restored\":true,\"boot_bytes\":{},\"mft_bytes\":{},\"bitmap_bytes\":{}}}",
-                    report.boot_bytes, report.mft_bytes, report.bitmap_bytes
+                    "{{\"schema\":{},\"command\":\"rollback\",\"restored\":true,\"boot_bytes\":{},\"mft_bytes\":{},\"bitmap_bytes\":{}}}",
+                    JSON_SCHEMA, report.boot_bytes, report.mft_bytes, report.bitmap_bytes
                 );
             } else {
                 println!(
@@ -193,7 +245,12 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                             )
                         })
                         .collect();
-                    println!("{{\"clean\":{},\"findings\":[{}]}}", findings.is_empty(), items.join(","));
+                    println!(
+                        "{{\"schema\":{},\"command\":\"verify\",\"deep\":true,\"clean\":{},\"findings\":[{}]}}",
+                        JSON_SCHEMA,
+                        findings.is_empty(),
+                        items.join(",")
+                    );
                 } else if findings.is_empty() {
                     println!("{path}: clean (deep)");
                 } else {
@@ -210,7 +267,12 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     .iter()
                     .map(|(code, msg)| format!("{{\"code\":{},\"message\":{}}}", code, json_string(msg)))
                     .collect();
-                println!("{{\"clean\":{},\"findings\":[{}]}}", findings.is_empty(), items.join(","));
+                println!(
+                    "{{\"schema\":{},\"command\":\"verify\",\"deep\":false,\"clean\":{},\"findings\":[{}]}}",
+                    JSON_SCHEMA,
+                    findings.is_empty(),
+                    items.join(",")
+                );
             } else if findings.is_empty() {
                 println!("{path}: clean");
             } else {
@@ -236,7 +298,8 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             if let Some(reason) = &report.refused {
                 if json {
                     println!(
-                        "{{\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                        JSON_SCHEMA,
                         json_string(reason)
                     );
                 } else {
@@ -260,7 +323,8 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     })
                     .collect();
                 println!(
-                    "{{\"repaired\":true,\"changes\":[{}]}}",
+                    "{{\"schema\":{},\"command\":\"repair\",\"repaired\":true,\"changes\":[{}]}}",
+                    JSON_SCHEMA,
                     items.join(",")
                 );
             } else if report.changes.is_empty() {
@@ -314,7 +378,18 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             // Sparse: only the metadata clusters are written, so an 8 GiB image costs megabytes
             // on disk until data lands in it (F-502).
             mkfs::build_sparse(out, &opts)?;
-            println!("wrote sparse image {out} ({} bytes declared)", opts.size_bytes);
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"image create\",\"path\":{},\"size_bytes\":{},\"cluster_size\":{},\"label\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(out),
+                    opts.size_bytes,
+                    opts.cluster_size,
+                    json_string(&opts.label)
+                );
+            } else {
+                println!("wrote sparse image {out} ({} bytes declared)", opts.size_bytes);
+            }
             Ok(EXIT_OK)
         }
         _ => Ok(usage()),

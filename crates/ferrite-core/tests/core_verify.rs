@@ -319,3 +319,92 @@ fn t_502_image_create_sparse() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-504 / F-504: the `--json` surface is a contract — one versioned envelope per command, a
+/// documented exit code per outcome, and the same envelope on the failure path.
+#[test]
+fn t_504_cli_json_contract() {
+    use std::process::Command;
+
+    // The harness exports this only when the binary is built for the test; build it if not.
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string());
+    let tmp = std::env::temp_dir().join(format!("ferrite-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let image = tmp.join("cli.img");
+    let image_s = image.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(&bin).args(args).output().expect("spawn ferrite");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // 0: `image create --json` reports what it built.
+    let (code, out, err) = run(&["image", "create", &image_s, "--size", "8MiB", "--json"]);
+    assert_eq!(code, 0, "image create failed: {err}");
+    assert!(out.contains("\"schema\":1"), "{out}");
+    assert!(out.contains("\"command\":\"image create\""), "{out}");
+    assert!(out.contains("\"size_bytes\":8388608"), "{out}");
+    assert!(image.exists());
+
+    // 0: `info --json` reports the geometry under the same envelope.
+    let (code, out, err) = run(&["info", &image_s, "--json"]);
+    assert_eq!(code, 0, "info failed: {err}");
+    assert!(out.contains("\"schema\":1") && out.contains("\"command\":\"info\""), "{out}");
+    assert!(out.contains("\"cluster_size\":4096"), "{out}");
+    assert!(out.contains("\"bytes_per_sector\":512"), "{out}");
+
+    // 0: `ls --json` wraps the entries in an object, not a bare array.
+    let (code, out, _) = run(&["ls", &image_s, "--json"]);
+    assert_eq!(code, 0);
+    assert!(out.trim_start().starts_with('{'), "ls must emit an object: {out}");
+    assert!(out.contains("\"entries\":["), "{out}");
+    assert!(out.contains("\"hello.txt\""), "{out}");
+
+    // 0: `cat --json` carries the text payload.
+    let (code, out, _) = run(&["cat", &image_s, "hello.txt", "--json"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"command\":\"cat\"") && out.contains("\"binary\":false"), "{out}");
+    assert!(out.contains("hello from ferrite"), "{out}");
+
+    // The version is on every envelope, so a script can refuse an unfamiliar one.
+    for args in [
+        vec!["info", image_s.as_str(), "--json"],
+        vec!["ls", image_s.as_str(), "--json"],
+        vec!["verify", image_s.as_str(), "--json"],
+        vec!["verify", image_s.as_str(), "--deep", "--json"],
+    ] {
+        let (_, out, _) = run(&args);
+        assert!(out.contains("\"schema\":1"), "{args:?} -> {out}");
+    }
+    let (code, out, _) = run(&["verify", &image_s, "--deep", "--json"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    // 3: a missing path is a not-found, and with --json the code is in the envelope on stderr.
+    let (code, _, err) = run(&["cat", &image_s, "nope.txt", "--json"]);
+    assert_eq!(code, 3, "missing file exit code: {err}");
+    assert!(err.contains("\"schema\":1") && err.contains("\"code\":3"), "{err}");
+
+    // 2: usage errors are distinguishable from not-found and from refusal.
+    let (code, _, _) = run(&["ls"]);
+    assert_eq!(code, 2, "missing argument is a usage error");
+
+    // 5: a volume that cannot be opened is a refusal, not a crash.
+    let bad = tmp.join("bad.img");
+    std::fs::write(&bad, vec![0u8; 8192]).expect("write junk");
+    let (code, _, err) = run(&["info", &bad.to_string_lossy(), "--json"]);
+    assert_eq!(code, 5, "corrupt volume exit code: {err}");
+    assert!(err.contains("\"schema\":1"), "{err}");
+
+    // 3: `rollback` with no checkpoint says so rather than inventing one.
+    let (code, _, _) = run(&["rollback", &image_s, "--wal", &tmp.join("wal").to_string_lossy()]);
+    assert_eq!(code, 3, "no checkpoint is a not-found");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
