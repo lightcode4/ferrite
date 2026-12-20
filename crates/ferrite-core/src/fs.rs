@@ -224,6 +224,16 @@ impl Volume {
         crate::write::Writer::new(self).remove_stream(path, name)
     }
 
+    /// Create a file with contents (F-204).
+    pub fn create_file(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
+        crate::write::Writer::new(self).create_file(dir_path, file_name, data)
+    }
+
+    /// Rename, possibly across directories on the same volume (F-204).
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        crate::write::Writer::new(self).rename(from, to)
+    }
+
     /// Create a hard link (F-205).
     pub fn link(&self, existing: &str, new_path: &str) -> Result<()> {
         crate::write::Writer::new(self).link(existing, new_path)

@@ -686,6 +686,23 @@ impl<'a> Writer<'a> {
             }
             entries.push(entry);
         }
+        self.rebuild_dir(parent, &rec, &root_value, raw, entries, alloc, plan)
+    }
+
+    /// Rewrite a directory's index from a sorted list of entries, inline when it fits.
+    ///
+    /// Kept separate from `parent_with_entry` because a rename can change two directories at once
+    /// and, in the same-directory case, needs to remove one name and insert another in one pass.
+    fn rebuild_dir(
+        &self,
+        parent: u64,
+        rec: &Record,
+        root_value: &[u8],
+        raw: Vec<u8>,
+        mut entries: Vec<IndexEntry>,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Vec<u8>> {
         entries.sort_by(|a, b| self.vol.upcase().cmp_name(&a.name.name, &b.name.name));
 
         // Retire the old INDX allocation; the rebuild may or may not need a new one.
@@ -703,7 +720,7 @@ impl<'a> Writer<'a> {
             .collect();
 
         // Try inline first: one record, no allocation.
-        let inline_value = rebuild_index_root(&root_value, &entries, false)?;
+        let inline_value = rebuild_index_root(root_value, &entries, false)?;
         let mut candidate = without_root.clone();
         candidate.push(resident_attr(ATTR_INDEX_ROOT, &inline_value));
         if let Ok(record) = assemble(
@@ -741,7 +758,7 @@ impl<'a> Writer<'a> {
             plan.writes.push((off, block));
         }
 
-        let spilled_value = rebuild_index_root(&root_value, &[], true)?;
+        let spilled_value = rebuild_index_root(root_value, &[], true)?;
         let alloc_value = nonresident_typed(
             ATTR_INDEX_ALLOCATION,
             &runs,
@@ -1625,6 +1642,179 @@ impl Writer<'_> {
 
         plan.writes.push((dev_off, raw));
         self.commit(entry.record, &[], Some((parent.record, &parent_raw)), &alloc, plan)
+    }
+}
+
+/// Rename within a volume: same directory, or a move to another one (F-204).
+impl Writer<'_> {
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.rename_inner(from, to);
+        self.guarded(r)
+    }
+
+    fn rename_inner(&self, from: &str, to: &str) -> Result<()> {
+        let entry = self.vol.lookup(from)?;
+        let (parent_path, new_name) = split_path(to);
+        let units = name::to_storage(new_name).map_err(|_| Error::InvalidArg("invalid file name".into()))?;
+        let new_parent = self.vol.lookup(parent_path)?;
+        if !new_parent.is_dir {
+            return Err(Error::NotDir);
+        }
+
+        match self.vol.lookup(to) {
+            // Already named exactly this: nothing to do. A *case-only* rename still has to
+            // proceed, because the stored case is part of the name (F-204).
+            Ok(target) if target.record == entry.record && target.name == new_name => return Ok(()),
+            Ok(target) if target.record == entry.record => {}
+            Ok(_) => return Err(Error::InvalidArg("destination already exists".into())),
+            Err(_) => {}
+        }
+
+        let rec = self.vol.record(entry.record)?;
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        // 1. The record's own `$FILE_NAME`, rewritten to the new parent and name. Other names the
+        //    record may have (hard links) are left exactly as they are.
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        let (_, mut attrs) = split_attrs(&raw)?;
+        let mut renamed = None;
+        for a in attrs.iter_mut() {
+            if u32::from_le_bytes(a[0..4].try_into().expect("type")) != ATTR_FILE_NAME {
+                continue;
+            }
+            let value_off = u16::from_le_bytes([a[0x14], a[0x15]]) as usize;
+            let value_len = u32::from_le_bytes(a[0x10..0x14].try_into().expect("vlen")) as usize;
+            let Some(v) = a.get(value_off..value_off + value_len) else { continue };
+            if v.len() < 8 {
+                continue;
+            }
+            let vparent = u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48;
+            let vname: Vec<u16> = v
+                .get(0x42..)
+                .map(|rest| {
+                    rest.chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|u| *u != 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if vparent != entry.parent || vname != entry.name_units {
+                continue;
+            }
+            let alloc_size = u64::from_le_bytes(v[0x28..0x30].try_into().expect("alloc"));
+            let size = u64::from_le_bytes(v[0x30..0x38].try_into().expect("size"));
+            let flags = u32::from_le_bytes(v[0x38..0x3C].try_into().expect("flags"));
+            let times = now_filetime();
+            let mut fresh =
+                file_name_attr(new_parent.record, &units, alloc_size, size, flags, times);
+            fresh[0x0E..0x10].copy_from_slice(&a[0x0E..0x10]);
+            renamed = Some((flags, alloc_size, size, times));
+            *a = fresh;
+            break;
+        }
+        let Some((flags, alloc_size, size, times)) = renamed else {
+            return Err(Error::Corrupt("record has no $FILE_NAME for this name"));
+        };
+        rebuild_attrs(&mut raw, &attrs)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+
+        // 2. The directories. Same directory: one rebuild that removes the old name and inserts
+        //    the new one, so the two can never both be visible.
+        if new_parent.record == entry.parent {
+            let parent_rec = self.vol.record(entry.parent)?;
+            let root_value = match &parent_rec
+                .attr(ATTR_INDEX_ROOT)?
+                .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+                .value
+            {
+                crate::attr::Value::Resident(v) => *v,
+                crate::attr::Value::NonResident(_) => {
+                    return Err(Error::Corrupt("$INDEX_ROOT must be resident"))
+                }
+            };
+            let mut entries = self.all_entries(entry.parent)?;
+            entries.retain(|e| {
+                !(e.file_ref == entry.record
+                    && self.vol.upcase().cmp_name(&e.name.name, &entry.name_units).is_eq())
+            });
+            entries.push(IndexEntry {
+                file_ref: entry.record,
+                name: crate::mft::FileName {
+                    parent: entry.parent,
+                    name: units,
+                    name_string: String::new(),
+                    namespace: 3,
+                    flags,
+                    alloc_size,
+                    size,
+                    created: times,
+                    modified: times,
+                    mft_modified: times,
+                    accessed: times,
+                },
+                child_vcn: None,
+                is_last: false,
+            });
+            let parent_raw = self.vol.mft_record_raw(entry.parent)?;
+            let parent_raw = self.rebuild_dir(
+                entry.parent,
+                &parent_rec,
+                &root_value,
+                parent_raw,
+                entries,
+                &mut alloc,
+                &mut plan,
+            )?;
+            return self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan);
+        }
+
+        // 3. Different directories: drop the old index entry, add the new one.
+        let old_name = self.file_name_of(&rec)?;
+        let old_parent_raw = self.parent_with_entry(
+            entry.parent,
+            IndexEntry {
+                file_ref: entry.record,
+                name: old_name,
+                child_vcn: None,
+                is_last: false,
+            },
+            false,
+            &mut alloc,
+            &mut plan,
+        )?;
+        let new_parent_raw = self.parent_with_entry(
+            new_parent.record,
+            IndexEntry {
+                file_ref: entry.record,
+                name: crate::mft::FileName {
+                    parent: new_parent.record,
+                    name: units,
+                    name_string: String::new(),
+                    namespace: 3,
+                    flags,
+                    alloc_size,
+                    size,
+                    created: times,
+                    modified: times,
+                    mft_modified: times,
+                    accessed: times,
+                },
+                child_vcn: None,
+                is_last: false,
+            },
+            true,
+            &mut alloc,
+            &mut plan,
+        )?;
+        // `commit` carries one parent; the second directory rides along in the same transaction.
+        let new_off = self.vol.mft_record_offset(new_parent.record)?;
+        plan.writes.push((new_off, new_parent_raw));
+        self.commit(entry.record, &[], Some((entry.parent, &old_parent_raw)), &alloc, plan)
     }
 }
 
