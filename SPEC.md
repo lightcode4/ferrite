@@ -298,6 +298,24 @@ of 12 mutation shapes. Every new mutation shape must add itself to that sweep.
 
 Budgets are gates for Part 3 only; Parts 1–2 record numbers without failing.
 
+### 6.1 Recorded baseline
+
+`cargo run --release -p xtask -- bench --files 500 --kb 32` on the M-series build box,
+2026-12-20, in-memory volume (so the device is not the variable):
+
+| Path | Result |
+|---|---|
+| read | 28 771 files/s, 899 MiB/s |
+| enumerate | 2.5 M entries/s |
+| create | 68 files/s, ~15 ms/op |
+| unlink | 69 files/s, ~15 ms/op |
+
+The create/unlink figure is dominated by one durable transaction each: WAL `fsync`, device
+`fsync`, `.ok` marker, directory `fsync` (F-306). It is a flat cost, not a scaling one — 100 files
+and 500 files both sit at ~15 ms/op. The 12 µs/op budget in the table above therefore only makes
+sense once FSKit batches a folder copy into a few transactions; per-syscall durability at that
+rate would mean lying about the three-state guarantee.
+
 ---
 
 ## 7. Build plan — three parts
