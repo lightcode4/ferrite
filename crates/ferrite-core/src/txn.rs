@@ -72,7 +72,10 @@ impl Wal {
                 seq = seq.max(n + 1);
             }
         }
-        Ok(Self { dir, seq: AtomicU64::new(seq) })
+        Ok(Self {
+            dir,
+            seq: AtomicU64::new(seq),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -100,7 +103,11 @@ impl Wal {
             buf.extend_from_slice(&(op.before.len() as u32).to_le_bytes());
             buf.extend_from_slice(&op.before);
         }
-        let mut f = OpenOptions::new().create(true).truncate(true).write(true).open(&path)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)?;
         f.write_all(&buf)?;
         f.sync_all()?;
         // The directory entry itself must be durable before we touch the volume.
@@ -197,7 +204,13 @@ impl Wal {
     /// Begin a transaction against this device.
     pub fn begin<'a>(&'a self, dev: &'a dyn BlockDevice) -> Txn<'a> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        Txn { wal: self, dev, seq, ops: Vec::new(), finished: false }
+        Txn {
+            wal: self,
+            dev,
+            seq,
+            ops: Vec::new(),
+            finished: false,
+        }
     }
 }
 
@@ -205,25 +218,43 @@ fn parse_wal(buf: &[u8], seq: u64) -> Result<Vec<WalEntry>> {
     if buf.len() < 20 || &buf[0..8] != WAL_MAGIC {
         return Err(Error::Corrupt("WAL record has no magic"));
     }
-    let stored_seq = u64::from_le_bytes(buf[8..16].try_into().map_err(|_| Error::Corrupt("WAL seq"))?);
+    let stored_seq = u64::from_le_bytes(
+        buf[8..16]
+            .try_into()
+            .map_err(|_| Error::Corrupt("WAL seq"))?,
+    );
     if stored_seq != seq {
         return Err(Error::Corrupt("WAL record sequence mismatch"));
     }
-    let count = u32::from_le_bytes(buf[16..20].try_into().map_err(|_| Error::Corrupt("WAL count"))?) as usize;
+    let count = u32::from_le_bytes(
+        buf[16..20]
+            .try_into()
+            .map_err(|_| Error::Corrupt("WAL count"))?,
+    ) as usize;
     let mut pos = 20usize;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         if pos + 12 > buf.len() {
             return Err(Error::Corrupt("WAL entry truncated"));
         }
-        let offset = u64::from_le_bytes(buf[pos..pos + 8].try_into().map_err(|_| Error::Corrupt("WAL off"))?);
-        let len = u32::from_le_bytes(buf[pos + 8..pos + 12].try_into().map_err(|_| Error::Corrupt("WAL len"))?)
-            as usize;
+        let offset = u64::from_le_bytes(
+            buf[pos..pos + 8]
+                .try_into()
+                .map_err(|_| Error::Corrupt("WAL off"))?,
+        );
+        let len = u32::from_le_bytes(
+            buf[pos + 8..pos + 12]
+                .try_into()
+                .map_err(|_| Error::Corrupt("WAL len"))?,
+        ) as usize;
         pos += 12;
         if pos + len > buf.len() {
             return Err(Error::Corrupt("WAL before-image truncated"));
         }
-        out.push(WalEntry { offset, before: buf[pos..pos + len].to_vec() });
+        out.push(WalEntry {
+            offset,
+            before: buf[pos..pos + len].to_vec(),
+        });
         pos += len;
     }
     Ok(out)
@@ -250,7 +281,11 @@ impl Txn<'_> {
         }
         let mut before = vec![0u8; after.len()];
         self.dev.read_at(offset, &mut before)?;
-        self.ops.push(StagedWrite { offset, before, after: after.to_vec() });
+        self.ops.push(StagedWrite {
+            offset,
+            before,
+            after: after.to_vec(),
+        });
         Ok(())
     }
 
@@ -301,7 +336,11 @@ mod tests {
         let mut got = [0u8; 4];
         dev.read_at(100, &mut got).expect("read back");
         assert_eq!(got, [1, 2, 3, 4]);
-        assert_eq!(fs::read_dir(&dir).expect("list").count(), 0, "log must be empty after commit");
+        assert_eq!(
+            fs::read_dir(&dir).expect("list").count(),
+            0,
+            "log must be empty after commit"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

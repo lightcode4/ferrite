@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::attr::{self, Attribute, Value, ATTR_DATA, ATTR_FILE_NAME};
-use crate::blockdev::{read_runs, BlockDevice};
+use crate::attr::{self, ATTR_DATA, ATTR_FILE_NAME, Attribute, Value};
+use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
 use crate::runlist::DataRun;
 
@@ -53,7 +53,9 @@ impl FileName {
             return Err(Error::Corrupt("empty file name"));
         }
         let end = 0x42 + name_len * 2;
-        let raw = v.get(0x42..end).ok_or(Error::Corrupt("file name truncated"))?;
+        let raw = v
+            .get(0x42..end)
+            .ok_or(Error::Corrupt("file name truncated"))?;
         let units: Vec<u16> = raw
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -117,8 +119,11 @@ impl Record {
             link_count: u16::from_le_bytes([buf[0x12], buf[0x13]]),
             flags: u16::from_le_bytes([buf[0x16], buf[0x17]]),
             used_size: u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]),
-            base_record: u64::from_le_bytes(buf[0x20..0x28].try_into().map_err(|_| Error::Corrupt("base record"))?)
-                & 0x0000_FFFF_FFFF_FFFF,
+            base_record: u64::from_le_bytes(
+                buf[0x20..0x28]
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("base record"))?,
+            ) & 0x0000_FFFF_FFFF_FFFF,
             data: buf,
         })
     }
@@ -138,7 +143,9 @@ impl Record {
         let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
         let expected = 1 + buf.len() / sector_size as usize;
         if usa_count != expected {
-            return Err(Error::Corrupt("update sequence count does not match record size"));
+            return Err(Error::Corrupt(
+                "update sequence count does not match record size",
+            ));
         }
         if usa_off + usa_count * 2 > buf.len() {
             return Err(Error::Corrupt("update sequence array out of bounds"));
@@ -171,7 +178,9 @@ impl Record {
         let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
         let expected = 1 + buf.len() / sector_size as usize;
         if usa_count != expected || usa_off + usa_count * 2 > buf.len() {
-            return Err(Error::Corrupt("update sequence array is not usable for writing"));
+            return Err(Error::Corrupt(
+                "update sequence array is not usable for writing",
+            ));
         }
         let marker = usn.to_le_bytes();
         buf[usa_off..usa_off + 2].copy_from_slice(&marker);
@@ -196,7 +205,9 @@ impl Record {
         let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
         let expected = 1 + buf.len() / sector_size as usize;
         if usa_count != expected || usa_off + usa_count * 2 > buf.len() {
-            return Err(Error::Corrupt("update sequence array is not usable for writing"));
+            return Err(Error::Corrupt(
+                "update sequence array is not usable for writing",
+            ));
         }
         let usn = [buf[usa_off], buf[usa_off + 1]];
         for i in 1..usa_count {
@@ -232,7 +243,11 @@ impl Record {
     }
 
     pub fn attrs(&self, type_code: u32) -> Result<Vec<Attribute<'_>>> {
-        Ok(self.attributes()?.into_iter().filter(|a| a.type_code == type_code).collect())
+        Ok(self
+            .attributes()?
+            .into_iter()
+            .filter(|a| a.type_code == type_code)
+            .collect())
     }
 
     /// The Win32 (or best available) file name for this record.
@@ -274,7 +289,13 @@ impl Mft {
         sector_size: u32,
         cluster_size: u32,
     ) -> Self {
-        Self { dev, runs, record_size, sector_size, cluster_size }
+        Self {
+            dev,
+            runs,
+            record_size,
+            sector_size,
+            cluster_size,
+        }
     }
 
     pub fn record_size(&self) -> u32 {

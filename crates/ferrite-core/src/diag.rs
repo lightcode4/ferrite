@@ -14,7 +14,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn text(name: &str, body: impl Into<String>) -> Self {
-        Self { name: name.to_string(), body: body.into().into_bytes() }
+        Self {
+            name: name.to_string(),
+            body: body.into().into_bytes(),
+        }
     }
 }
 
@@ -157,7 +160,10 @@ mod tests {
 
     #[test]
     fn zip_round_trips_through_its_own_directory() {
-        let entries = vec![Entry::text("a.txt", "hello"), Entry::text("b/c.txt", "world")];
+        let entries = vec![
+            Entry::text("a.txt", "hello"),
+            Entry::text("b/c.txt", "world"),
+        ];
         let zip = bundle(&entries).expect("bundle");
         assert_eq!(&zip[0..4], &0x0403_4b50u32.to_le_bytes());
         // End of central directory: entry count in the last 22 bytes.
@@ -174,13 +180,19 @@ mod tests {
         assert!(!red.contains("alice"), "{red}");
         assert!(!red.contains("hunter2"), "{red}");
         assert!(!red.contains("token"), "{red}");
-        assert!(red.contains("/Users/<redacted>/Documents/report.txt"), "{red}");
+        assert!(
+            red.contains("/Users/<redacted>/Documents/report.txt"),
+            "{red}"
+        );
         assert!(red.contains("plain line"), "{red}");
     }
 
     #[test]
     fn tail_keeps_the_last_lines() {
-        let text = (0..10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (0..10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let t = tail(&text, 3);
         assert_eq!(t, "line 7\nline 8\nline 9");
     }

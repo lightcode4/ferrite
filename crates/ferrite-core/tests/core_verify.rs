@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use ferrite_core::Volume;
 use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions, Node};
 use ferrite_core::verify::{self, Class};
-use ferrite_core::Volume;
 
 fn image() -> Vec<u8> {
     let payload = "0123456789abcdef".repeat(600); // 9,600 ASCII bytes
@@ -14,11 +14,18 @@ fn image() -> Vec<u8> {
         Node::file("big.bin", payload),
         Node::dir(
             "sub",
-            vec![Node::file("inner.txt", "inner"), Node::file("deep.bin", "x".repeat(3_000))],
+            vec![
+                Node::file("inner.txt", "inner"),
+                Node::file("deep.bin", "x".repeat(3_000)),
+            ],
         ),
     ];
-    mkfs::build(&ImageOptions { mft_records: 64, tree, ..ImageOptions::default() })
-        .expect("image builds")
+    mkfs::build(&ImageOptions {
+        mft_records: 64,
+        tree,
+        ..ImageOptions::default()
+    })
+    .expect("image builds")
 }
 
 fn open(bytes: &[u8]) -> Volume {
@@ -74,13 +81,24 @@ fn t_405_verify_reports_all_defects() {
     let clean = image();
     let before = clean.clone();
     let findings = verify::verify_device(Arc::new(MemDevice::new(clean.clone())));
-    assert!(findings.is_empty(), "clean image must be clean: {:?}", findings.iter().map(|f| (f.code, &f.detail)).collect::<Vec<_>>());
+    assert!(
+        findings.is_empty(),
+        "clean image must be clean: {:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(clean, before, "verification must not modify the image");
 
     // 1. Boot signature gone: the volume cannot even be opened, and that is still a finding.
     let mut bad = clean.clone();
     bad[510] = 0;
-    assert!(codes(&bad).contains(&verify::BOOT_SIGNATURE), "{:?}", codes(&bad));
+    assert!(
+        codes(&bad).contains(&verify::BOOT_SIGNATURE),
+        "{:?}",
+        codes(&bad)
+    );
     assert_eq!(classes(&bad)[0], Class::Boot);
 
     // 2. `$UpCase` damaged: ASCII stops folding, so lookups would silently go case-sensitive.
@@ -95,8 +113,10 @@ fn t_405_verify_reports_all_defects() {
     let up_off = up_lcn * vol.cluster_size() as u64;
     write_at(&mut bad, up_off, &vec![0u8; 512]);
     let got = codes(&bad);
-    assert!(got.contains(&verify::UPCASE_FOLD), "upcase lcn={up_lcn}: {got:?}");
-
+    assert!(
+        got.contains(&verify::UPCASE_FOLD),
+        "upcase lcn={up_lcn}: {got:?}"
+    );
 
     // 3. A run list that no longer covers the size it declares.
     let big = vol.lookup("big.bin").expect("big.bin");
@@ -106,7 +126,11 @@ fn t_405_verify_reports_all_defects() {
     let mut bad = clean.clone();
     let size_field = rec_off + data_at as u64 + 0x30;
     write_at(&mut bad, size_field, &(1u64 << 31).to_le_bytes());
-    assert!(codes(&bad).contains(&verify::RUNS_SHORT), "{:?}", codes(&bad));
+    assert!(
+        codes(&bad).contains(&verify::RUNS_SHORT),
+        "{:?}",
+        codes(&bad)
+    );
     assert!(classes(&bad).contains(&Class::Runlist));
 
     // 4. `$Bitmap` claims a cluster nobody owns.
@@ -118,7 +142,11 @@ fn t_405_verify_reports_all_defects() {
     let byte = bm_lcn * vol.cluster_size() as u64 + last / 8;
     let bit = 1u8 << (last % 8);
     write_at(&mut bad, byte, &[bit]);
-    assert!(codes(&bad).contains(&verify::BITMAP_LEAK), "{:?}", codes(&bad));
+    assert!(
+        codes(&bad).contains(&verify::BITMAP_LEAK),
+        "{:?}",
+        codes(&bad)
+    );
 
     // 5. An in-use record no directory lists: a copy of a real record in a free slot.
     let mut bad = clean.clone();
@@ -141,18 +169,27 @@ fn t_405_verify_reports_all_defects() {
     orphan[val_at..val_at + 8].copy_from_slice(&((1u64 << 48) | 0xFFFF_FFFFu64).to_le_bytes());
     write_at(&mut bad, slot_off, &orphan);
     let found = codes(&bad);
-    assert!(found.contains(&verify::RECORD_ORPHANED), "slot {slot}: {found:?}");
+    assert!(
+        found.contains(&verify::RECORD_ORPHANED),
+        "slot {slot}: {found:?}"
+    );
 }
 
 /// The run-list checker on its own: dense runs pass, and each defect class is named (T-405).
 #[test]
 fn run_check_names_each_defect() {
     use ferrite_core::runlist::DataRun;
-    let run = |vcn, lcn, length| DataRun { vcn, lcn: Some(lcn), length };
+    let run = |vcn, lcn, length| DataRun {
+        vcn,
+        lcn: Some(lcn),
+        length,
+    };
     let cs = 4096u64;
 
     // Dense, in range, and its size fits: clean.
-    assert!(verify::check_runs(&[run(0, 10, 2), run(2, 20, 1)], 100, 3 * cs, 3 * cs, cs).is_empty());
+    assert!(
+        verify::check_runs(&[run(0, 10, 2), run(2, 20, 1)], 100, 3 * cs, 3 * cs, cs).is_empty()
+    );
 
     // A gap in the VCN numbering.
     let gaps = verify::check_runs(&[run(0, 10, 1), run(5, 20, 1)], 100, 2 * cs, 2 * cs, cs);
@@ -227,14 +264,29 @@ fn t_406_bitmap_repair_scoped() {
     // The injected state is exactly what verify reports: five bitmap findings.
     let broken = dev.snapshot();
     let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
-    let bitmap_only: Vec<_> = findings.iter().filter(|f| f.class == Class::Bitmap).collect();
-    assert_eq!(bitmap_only.len(), 5, "three leaks and two double-frees: {:?}", findings.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>());
+    let bitmap_only: Vec<_> = findings
+        .iter()
+        .filter(|f| f.class == Class::Bitmap)
+        .collect();
+    assert_eq!(
+        bitmap_only.len(),
+        5,
+        "three leaks and two double-frees: {:?}",
+        findings
+            .iter()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
 
     // Repair under a writable handle.
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
     let report = repair::repair_bitmap(&vol).expect("repair runs");
-    assert!(report.refused.is_none(), "must not refuse: {:?}", report.refused);
+    assert!(
+        report.refused.is_none(),
+        "must not refuse: {:?}",
+        report.refused
+    );
     assert_eq!(report.changes.len(), 5, "{:?}", report.changes);
     assert_eq!(report.changes.iter().filter(|c| c.now_used).count(), 2);
     assert_eq!(report.changes.iter().filter(|c| !c.now_used).count(), 3);
@@ -244,7 +296,14 @@ fn t_406_bitmap_repair_scoped() {
     let fixed = dev.snapshot();
     let vol = Volume::open(Arc::new(MemDevice::new(fixed.clone()))).expect("remount");
     let after = verify::verify_deep(&vol);
-    assert!(after.is_empty(), "{:?}", after.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>());
+    assert!(
+        after.is_empty(),
+        "{:?}",
+        after
+            .iter()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(vol.read_file("big.bin").expect("read big.bin").len(), 9_600);
 
     // A structurally broken volume is refused, not "repaired".
@@ -254,17 +313,25 @@ fn t_406_bitmap_repair_scoped() {
     let mut raw = record_bytes_at(&clean, rec_off, vol.record_size() as usize);
     let data_at = attr_offset(&raw, 0x80);
     let mut broken = clean.clone();
-    write_at(&mut broken, rec_off + data_at as u64 + 0x30, &(1u64 << 33).to_le_bytes());
+    write_at(
+        &mut broken,
+        rec_off + data_at as u64 + 0x30,
+        &(1u64 << 33).to_le_bytes(),
+    );
     raw.clear();
 
     let dev = Arc::new(MemDevice::new(broken));
-    let wal_dir = std::env::temp_dir().join(format!("ferrite-repair-refuse-{}", std::process::id()));
+    let wal_dir =
+        std::env::temp_dir().join(format!("ferrite-repair-refuse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wal_dir);
     let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
     let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
     let before = dev.snapshot();
     let report = repair::repair_bitmap(&vol).expect("repair runs");
-    assert!(report.refused.is_some(), "a broken run list must stop repair");
+    assert!(
+        report.refused.is_some(),
+        "a broken run list must stop repair"
+    );
     assert!(report.changes.is_empty(), "a refusal must change nothing");
     assert_eq!(dev.snapshot(), before, "a refusal must not write");
 }
@@ -286,7 +353,11 @@ fn t_502_image_create_sparse() {
     mkfs::build_sparse(&path, &opts).expect("sparse image");
 
     let meta = std::fs::metadata(&path).expect("metadata");
-    assert_eq!(meta.len(), 8 * 1024 * 1024 * 1024, "the image declares its full size");
+    assert_eq!(
+        meta.len(),
+        8 * 1024 * 1024 * 1024,
+        "the image declares its full size"
+    );
     assert!(
         meta.blocks() * 512 < 32 * 1024 * 1024,
         "8 GiB of declared capacity should cost megabytes on disk, not {} bytes",
@@ -302,7 +373,11 @@ fn t_502_image_create_sparse() {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("mount rw");
         let info = vol.info().expect("info");
         assert_eq!(info.size_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(info.cluster_count, 2 * 1024 * 1024, "capacity is reported in clusters");
+        assert_eq!(
+            info.cluster_count,
+            2 * 1024 * 1024,
+            "capacity is reported in clusters"
+        );
         assert!(!info.read_only);
 
         let payload: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
@@ -310,12 +385,19 @@ fn t_502_image_create_sparse() {
         w.create_file("", "mib.bin", &payload).expect("write 1 MiB");
         assert_eq!(vol.read_file("mib.bin").expect("read"), payload);
         let findings = ferrite_core::verify::verify_deep(&vol);
-        assert!(findings.is_empty(), "{:?}", findings.iter().map(|f| &f.code).collect::<Vec<_>>());
+        assert!(
+            findings.is_empty(),
+            "{:?}",
+            findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
         vol.set_dirty(false).expect("clean unmount");
     }
 
     let grown = std::fs::metadata(&path).expect("metadata").blocks() * 512;
-    assert!(grown < 64 * 1024 * 1024, "1 MiB of data should not balloon the image: {grown}");
+    assert!(
+        grown < 64 * 1024 * 1024,
+        "1 MiB of data should not balloon the image: {grown}"
+    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -327,8 +409,9 @@ fn t_504_cli_json_contract() {
     use std::process::Command;
 
     // The harness exports this only when the binary is built for the test; build it if not.
-    let bin = std::env::var("CARGO_BIN_EXE_ferrite")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string());
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string()
+    });
     let tmp = std::env::temp_dir().join(format!("ferrite-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("temp dir");
@@ -336,7 +419,10 @@ fn t_504_cli_json_contract() {
     let image_s = image.to_string_lossy().to_string();
 
     let run = |args: &[&str]| -> (i32, String, String) {
-        let out = Command::new(&bin).args(args).output().expect("spawn ferrite");
+        let out = Command::new(&bin)
+            .args(args)
+            .output()
+            .expect("spawn ferrite");
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).to_string(),
@@ -355,21 +441,30 @@ fn t_504_cli_json_contract() {
     // 0: `info --json` reports the geometry under the same envelope.
     let (code, out, err) = run(&["info", &image_s, "--json"]);
     assert_eq!(code, 0, "info failed: {err}");
-    assert!(out.contains("\"schema\":1") && out.contains("\"command\":\"info\""), "{out}");
+    assert!(
+        out.contains("\"schema\":1") && out.contains("\"command\":\"info\""),
+        "{out}"
+    );
     assert!(out.contains("\"cluster_size\":4096"), "{out}");
     assert!(out.contains("\"bytes_per_sector\":512"), "{out}");
 
     // 0: `ls --json` wraps the entries in an object, not a bare array.
     let (code, out, _) = run(&["ls", &image_s, "--json"]);
     assert_eq!(code, 0);
-    assert!(out.trim_start().starts_with('{'), "ls must emit an object: {out}");
+    assert!(
+        out.trim_start().starts_with('{'),
+        "ls must emit an object: {out}"
+    );
     assert!(out.contains("\"entries\":["), "{out}");
     assert!(out.contains("\"hello.txt\""), "{out}");
 
     // 0: `cat --json` carries the text payload.
     let (code, out, _) = run(&["cat", &image_s, "hello.txt", "--json"]);
     assert_eq!(code, 0);
-    assert!(out.contains("\"command\":\"cat\"") && out.contains("\"binary\":false"), "{out}");
+    assert!(
+        out.contains("\"command\":\"cat\"") && out.contains("\"binary\":false"),
+        "{out}"
+    );
     assert!(out.contains("hello from ferrite"), "{out}");
 
     // The version is on every envelope, so a script can refuse an unfamiliar one.
@@ -389,7 +484,10 @@ fn t_504_cli_json_contract() {
     // 3: a missing path is a not-found, and with --json the code is in the envelope on stderr.
     let (code, _, err) = run(&["cat", &image_s, "nope.txt", "--json"]);
     assert_eq!(code, 3, "missing file exit code: {err}");
-    assert!(err.contains("\"schema\":1") && err.contains("\"code\":3"), "{err}");
+    assert!(
+        err.contains("\"schema\":1") && err.contains("\"code\":3"),
+        "{err}"
+    );
 
     // 2: usage errors are distinguishable from not-found and from refusal.
     let (code, _, _) = run(&["ls"]);
@@ -403,7 +501,12 @@ fn t_504_cli_json_contract() {
     assert!(err.contains("\"schema\":1"), "{err}");
 
     // 3: `rollback` with no checkpoint says so rather than inventing one.
-    let (code, _, _) = run(&["rollback", &image_s, "--wal", &tmp.join("wal").to_string_lossy()]);
+    let (code, _, _) = run(&[
+        "rollback",
+        &image_s,
+        "--wal",
+        &tmp.join("wal").to_string_lossy(),
+    ]);
     assert_eq!(code, 3, "no checkpoint is a not-found");
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -415,8 +518,9 @@ fn t_504_cli_json_contract() {
 fn t_505_diag_bundle_redacted() {
     use std::process::Command;
 
-    let bin = std::env::var("CARGO_BIN_EXE_ferrite")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string());
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string()
+    });
     let tmp = std::env::temp_dir().join(format!("ferrite-diag-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("temp dir");
@@ -443,17 +547,40 @@ fn t_505_diag_bundle_redacted() {
 
     let out = tmp.join("bundle.zip");
     let res = Command::new(&bin)
-        .args(["diag", &image_s, "--wal", &wal.to_string_lossy(), "-o", &out.to_string_lossy(), "--json"])
+        .args([
+            "diag",
+            &image_s,
+            "--wal",
+            &wal.to_string_lossy(),
+            "-o",
+            &out.to_string_lossy(),
+            "--json",
+        ])
         .output()
         .expect("spawn ferrite diag");
-    assert!(res.status.success(), "diag failed: {}", String::from_utf8_lossy(&res.stderr));
+    assert!(
+        res.status.success(),
+        "diag failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
     let stdout = String::from_utf8_lossy(&res.stdout);
     assert!(stdout.contains("\"command\":\"diag\""), "{stdout}");
-    assert!(stdout.contains("\"version.txt\"") && stdout.contains("\"decisions.log\""), "{stdout}");
+    assert!(
+        stdout.contains("\"version.txt\"") && stdout.contains("\"decisions.log\""),
+        "{stdout}"
+    );
 
     let zip = std::fs::read(&out).expect("bundle exists");
-    assert_eq!(&zip[0..4], &0x0403_4b50u32.to_le_bytes(), "starts with a local file header");
-    assert_eq!(&zip[zip.len() - 22..zip.len() - 18], &0x0605_4b50u32.to_le_bytes(), "EOCD present");
+    assert_eq!(
+        &zip[0..4],
+        &0x0403_4b50u32.to_le_bytes(),
+        "starts with a local file header"
+    );
+    assert_eq!(
+        &zip[zip.len() - 22..zip.len() - 18],
+        &0x0605_4b50u32.to_le_bytes(),
+        "EOCD present"
+    );
     let entries = u16::from_le_bytes([zip[zip.len() - 12], zip[zip.len() - 11]]);
     assert_eq!(entries, 3, "version, volume, decisions");
 
@@ -461,13 +588,26 @@ fn t_505_diag_bundle_redacted() {
     // The facts we want are there.
     assert!(text.contains("volume.txt"), "geometry entry present");
     assert!(text.contains("cluster:"), "geometry reported");
-    assert!(text.contains("2026-01-01 close clean"), "harmless log lines survive");
+    assert!(
+        text.contains("2026-01-01 close clean"),
+        "harmless log lines survive"
+    );
     // The facts we must never ship are not.
-    for needle in ["alice", "secret-project", "wJalrXUtnFEMI", "eyJhbGciOiJIUzI1NiJ9", "PRIVATE KEY", "Bear"] {
+    for needle in [
+        "alice",
+        "secret-project",
+        "wJalrXUtnFEMI",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "PRIVATE KEY",
+        "Bear",
+    ] {
         assert!(!text.contains(needle), "bundle leaked {needle:?}");
     }
     // And it is diagnostics, not data: the fixture's file contents never appear.
-    assert!(!text.contains("hello from ferrite"), "bundle must not carry file contents");
+    assert!(
+        !text.contains("hello from ferrite"),
+        "bundle must not carry file contents"
+    );
     assert!(zip.len() < 64 * 1024, "bundle is {} bytes", zip.len());
 
     let _ = std::fs::remove_dir_all(&tmp);

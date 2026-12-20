@@ -148,7 +148,10 @@ impl Default for ImageOptions {
 pub fn demo_tree() -> Vec<Node> {
     let mut many = Vec::new();
     for i in 0..90 {
-        many.push(Node::file(&format!("file{i:03}.txt"), format!("entry {i}\n")));
+        many.push(Node::file(
+            &format!("file{i:03}.txt"),
+            format!("entry {i}\n"),
+        ));
     }
     vec![
         Node::file("hello.txt", "hello from ferrite\n"),
@@ -159,7 +162,10 @@ pub fn demo_tree() -> Vec<Node> {
         Node::file("12:30 notes.txt", "colon in name\n"),
         Node::dir(
             "docs",
-            vec![Node::file("spec.md", "# spec\n"), Node::file("notes.txt", "notes\n")],
+            vec![
+                Node::file("spec.md", "# spec\n"),
+                Node::file("notes.txt", "notes\n"),
+            ],
         ),
         Node::dir("many", many),
         Node::dir("emptydir", Vec::new()),
@@ -189,7 +195,8 @@ struct Plan {
 pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
     let mut image = vec![0u8; opts.size_bytes as usize];
     assemble(opts, &mut |off, bytes| {
-        let start = usize::try_from(off).map_err(|_| Error::InvalidArg("offset too large".into()))?;
+        let start =
+            usize::try_from(off).map_err(|_| Error::InvalidArg("offset too large".into()))?;
         image
             .get_mut(start..start + bytes.len())
             .ok_or_else(|| Error::InvalidArg("write past the end of the image".into()))?
@@ -215,15 +222,21 @@ pub fn build_sparse(path: impl AsRef<std::path::Path>, opts: &ImageOptions) -> R
 /// Lay out one volume image and send every region to `put`.
 fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
     if opts.cluster_size < 512 || opts.cluster_size % 512 != 0 {
-        return Err(Error::InvalidArg("cluster size must be a multiple of 512".into()));
+        return Err(Error::InvalidArg(
+            "cluster size must be a multiple of 512".into(),
+        ));
     }
     if opts.size_bytes % opts.cluster_size as u64 != 0 {
-        return Err(Error::InvalidArg("image size must be a multiple of the cluster size".into()));
+        return Err(Error::InvalidArg(
+            "image size must be a multiple of the cluster size".into(),
+        ));
     }
     let cs = opts.cluster_size as u64;
     let total_clusters = opts.size_bytes / cs;
     if total_clusters < 64 {
-        return Err(Error::InvalidArg("image must be at least 64 clusters".into()));
+        return Err(Error::InvalidArg(
+            "image must be at least 64 clusters".into(),
+        ));
     }
     let sectors_per_cluster = opts.cluster_size / SECTOR_SIZE as u32;
 
@@ -258,7 +271,9 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     // 3. Data allocation.
     let alloc = |count: u64, used: &mut BTreeSet<u64>, next: &mut u64| -> Result<u64> {
         if *next + count > total_clusters {
-            return Err(Error::InvalidArg("image is too small for its contents".into()));
+            return Err(Error::InvalidArg(
+                "image is too small for its contents".into(),
+            ));
         }
         let start = *next;
         for i in 0..count {
@@ -289,16 +304,15 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         }
     }
 
-    for i in 0..plans.len() {
-        if plans[i].is_dir {
+    for (i, plan) in plans.iter_mut().enumerate() {
+        if plan.is_dir {
             if let Some((_, blocks)) = block_plan.iter().find(|(idx, _)| *idx == i) {
                 let lcn = alloc(*blocks as u64, &mut used, &mut next_free)?;
-                plans[i].index_lcn = Some(lcn);
-                plans[i].index_blocks = *blocks;
+                plan.index_lcn = Some(lcn);
+                plan.index_blocks = *blocks;
             }
             continue;
         }
-        let plan = &mut plans[i];
         let len = plan.data.len() as u64;
         plan.data_size = len;
         if len == 0 {
@@ -313,7 +327,9 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             let compressed = lznt1_encode_units(&plan.data, (unit_clusters * cs) as usize);
             let data_clusters = (compressed.len() as u64).div_ceil(cs);
             if data_clusters > unit_clusters {
-                return Err(Error::InvalidArg("fixture too large for a single compression unit".into()));
+                return Err(Error::InvalidArg(
+                    "fixture too large for a single compression unit".into(),
+                ));
             }
             let lcn = alloc(data_clusters, &mut used, &mut next_free)?;
             plan.data = compressed;
@@ -350,7 +366,6 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         None
     };
 
-
     // 4. Build records.
     let upcase = UpCase::synthesize();
     let upcase_bytes_vec = upcase.to_bytes();
@@ -371,7 +386,15 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         "$MFT",
         vec![
             std_info(FILE_ATTR_ARCHIVE),
-            file_name(5, "$MFT", mft_bytes, mft_bytes, FILE_ATTR_ARCHIVE, &[], false),
+            file_name(
+                5,
+                "$MFT",
+                mft_bytes,
+                mft_bytes,
+                FILE_ATTR_ARCHIVE,
+                &[],
+                false,
+            ),
             data_nonresident(
                 &[(Some(mft_lcn), mft_clusters)],
                 mft_clusters * cs,
@@ -387,7 +410,15 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         "$MFTMirr",
         vec![
             std_info(FILE_ATTR_ARCHIVE),
-            file_name(5, "$MFTMirr", 4 * RECORD_SIZE as u64, 4 * RECORD_SIZE as u64, 0, &[], false),
+            file_name(
+                5,
+                "$MFTMirr",
+                4 * RECORD_SIZE as u64,
+                4 * RECORD_SIZE as u64,
+                0,
+                &[],
+                false,
+            ),
             data_nonresident(
                 &[(Some(mirr_lcn), mirr_clusters)],
                 mirr_clusters * cs,
@@ -399,9 +430,19 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         ],
     )?);
 
-    let mut logfile_record = vec![std_info(FILE_ATTR_ARCHIVE), file_name(5, "$LogFile", 0, 0, 0, &[], false)];
+    let mut logfile_record = vec![
+        std_info(FILE_ATTR_ARCHIVE),
+        file_name(5, "$LogFile", 0, 0, 0, &[], false),
+    ];
     match logfile_lcn {
-        Some(lcn) => logfile_record.push(data_nonresident(&[(Some(lcn), 1)], cs, cs, cs, ATTR_DATA, false)),
+        Some(lcn) => logfile_record.push(data_nonresident(
+            &[(Some(lcn), 1)],
+            cs,
+            cs,
+            cs,
+            ATTR_DATA,
+            false,
+        )),
         None => logfile_record.push(data_resident(&[])),
     }
     records.push(system_record(2, "$LogFile", logfile_record)?);
@@ -436,7 +477,12 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     let mut root_attrs = vec![
         std_info(FILE_ATTR_DIRECTORY),
         file_name(5, ".", 0, 0, FILE_ATTR_DIRECTORY, &[], true),
-        index_root_for(&root_children_plans, root_index_lcn, opts.cluster_size, &upcase)?,
+        index_root_for(
+            &root_children_plans,
+            root_index_lcn,
+            opts.cluster_size,
+            &upcase,
+        )?,
     ];
     if let Some(lcn) = root_index_lcn {
         let bytes = root_block_count as u64 * cs;
@@ -456,7 +502,15 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         "$Bitmap",
         vec![
             std_info(0),
-            file_name(5, "$Bitmap", bitmap.len() as u64, bitmap.len() as u64, 0, &[], false),
+            file_name(
+                5,
+                "$Bitmap",
+                bitmap.len() as u64,
+                bitmap.len() as u64,
+                0,
+                &[],
+                false,
+            ),
             // Real NTFS keeps $Bitmap non-resident; a resident copy overflows any real volume.
             data_nonresident(
                 &[(Some(bitmap_lcn), bitmap_clusters)],
@@ -480,12 +534,20 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     records.push(system_record(
         8,
         "$BadClus",
-        vec![std_info(0), file_name(5, "$BadClus", 0, 0, 0, &[], false), data_resident(&[])],
+        vec![
+            std_info(0),
+            file_name(5, "$BadClus", 0, 0, 0, &[], false),
+            data_resident(&[]),
+        ],
     )?);
     records.push(system_record(
         9,
         "$Secure",
-        vec![std_info(0), file_name(5, "$Secure", 0, 0, 0, &[], false), data_resident(&[])],
+        vec![
+            std_info(0),
+            file_name(5, "$Secure", 0, 0, 0, &[], false),
+            data_resident(&[]),
+        ],
     )?);
     records.push(system_record(
         10,
@@ -520,11 +582,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
 
     // 6. User records, in plan order (number - 16).
     for plan in plans.iter() {
-        let children: Vec<&Plan> = plan
-            .children
-            .iter()
-            .map(|i| &plans[*i])
-            .collect();
+        let children: Vec<&Plan> = plan.children.iter().map(|i| &plans[*i]).collect();
         let mut attrs = vec![
             std_info(plan_flags(plan)),
             file_name(
@@ -573,7 +631,11 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         if let Some(rp) = &plan.reparse {
             attrs.push(attr_resident(ATTR_REPARSE_POINT, 0, rp));
         }
-        records.push(build_record(plan.number, if plan.is_dir { 3 } else { 1 }, &attrs)?);
+        records.push(build_record(
+            plan.number,
+            if plan.is_dir { 3 } else { 1 },
+            &attrs,
+        )?);
     }
 
     // 7. Assemble the image.
@@ -583,8 +645,8 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         put(mft_off + i as u64 * RECORD_SIZE as u64, rec)?;
     }
     let mirr_off = mirr_lcn * cs;
-    for i in 0..4 {
-        put(mirr_off + i as u64 * RECORD_SIZE as u64, &records[i])?;
+    for (i, rec) in records.iter().take(4).enumerate() {
+        put(mirr_off + i as u64 * RECORD_SIZE as u64, rec)?;
     }
     put(upcase_lcn * cs, &upcase_bytes_vec)?;
     put(bitmap_lcn * cs, &bitmap)?;
@@ -678,9 +740,7 @@ fn index_fits_inline(children: &[&Plan], cluster_size: u32, upcase: &UpCase) -> 
 
 fn build_blocks(children: &[&Plan], blocks: usize, upcase: &UpCase) -> Result<Vec<Vec<u8>>> {
     let mut sorted: Vec<&Plan> = children.to_vec();
-    sorted.sort_by(|a, b| {
-        upcase.cmp_name(&utf16_units(&a.name), &utf16_units(&b.name))
-    });
+    sorted.sort_by(|a, b| upcase.cmp_name(&utf16_units(&a.name), &utf16_units(&b.name)));
     let mut chunks = split_children(&sorted);
     let blocks = blocks.max(1);
     while chunks.len() > blocks {
@@ -695,7 +755,11 @@ fn build_blocks(children: &[&Plan], blocks: usize, upcase: &UpCase) -> Result<Ve
     }
     let mut out = Vec::new();
     for (i, chunk) in chunks.iter().enumerate() {
-        let next_vcn = if i + 1 < chunks.len() { Some((i + 1) as u64) } else { None };
+        let next_vcn = if i + 1 < chunks.len() {
+            Some((i + 1) as u64)
+        } else {
+            None
+        };
         out.push(build_indx_block(i as u64, chunk, next_vcn)?);
     }
     Ok(out)
@@ -763,7 +827,9 @@ fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
     buf[0x1C..0x20].copy_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
     for a in attrs {
         if off + a.len() > RECORD_SIZE - 8 {
-            return Err(Error::InvalidArg(format!("record {number} attributes overflow")));
+            return Err(Error::InvalidArg(format!(
+                "record {number} attributes overflow"
+            )));
         }
         buf[off..off + a.len()].copy_from_slice(a);
         off += a.len();
@@ -787,7 +853,11 @@ fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
 }
 
 fn system_record(number: u64, name: &str, attrs: Vec<Vec<u8>>) -> Result<Vec<u8>> {
-    let flags = if matches!(name, "." | "$Extend") { 3 } else { 1 };
+    let flags = if matches!(name, "." | "$Extend") {
+        3
+    } else {
+        1
+    };
     build_record(number, flags, &attrs)
 }
 
@@ -824,7 +894,14 @@ fn data_nonresident(
     a[8] = 1; // non-resident
     a[0x0A..0x0C].copy_from_slice(&0x40u16.to_le_bytes()); // name offset
     a[0x0C..0x0E].copy_from_slice(&if compressed { 1u16 } else { 0u16 }.to_le_bytes());
-    a[0x18..0x20].copy_from_slice(&runs.iter().map(|(_, l)| *l).sum::<u64>().saturating_sub(1).to_le_bytes());
+    a[0x18..0x20].copy_from_slice(
+        &runs
+            .iter()
+            .map(|(_, l)| *l)
+            .sum::<u64>()
+            .saturating_sub(1)
+            .to_le_bytes(),
+    );
     a[0x20..0x22].copy_from_slice(&0x40u16.to_le_bytes());
     if compressed {
         a[0x22..0x24].copy_from_slice(&4u16.to_le_bytes());
@@ -874,7 +951,11 @@ fn file_name(
     }
     v[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
     v[0x30..0x38].copy_from_slice(&size.to_le_bytes());
-    let flags = if is_dir { flags | FILE_ATTR_DIRECTORY } else { flags };
+    let flags = if is_dir {
+        flags | FILE_ATTR_DIRECTORY
+    } else {
+        flags
+    };
     v[0x38..0x3C].copy_from_slice(&flags.to_le_bytes());
     v[0x40] = units.len() as u8;
     v[0x41] = 3; // Win32 + DOS namespace

@@ -38,13 +38,21 @@ impl FileDevice {
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self { file, len, writable: false })
+        Ok(Self {
+            file,
+            len,
+            writable: false,
+        })
     }
 
     pub fn open_read_write(path: impl AsRef<Path>) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self { file, len, writable: true })
+        Ok(Self {
+            file,
+            len,
+            writable: true,
+        })
     }
 }
 
@@ -95,7 +103,9 @@ pub struct MemDevice {
 
 impl MemDevice {
     pub fn new(data: Vec<u8>) -> Self {
-        Self { data: std::sync::Mutex::new(data) }
+        Self {
+            data: std::sync::Mutex::new(data),
+        }
     }
 
     pub fn into_inner(self) -> Vec<u8> {
@@ -116,7 +126,9 @@ impl BlockDevice for MemDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let data = self.data.lock().expect("poisoned");
         let start = offset as usize;
-        let end = start.checked_add(buf.len()).ok_or(Error::Corrupt("offset overflow"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(Error::Corrupt("offset overflow"))?;
         if end > data.len() {
             return Err(Error::Corrupt("read past end of device"));
         }
@@ -127,7 +139,9 @@ impl BlockDevice for MemDevice {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         let mut data = self.data.lock().expect("poisoned");
         let start = offset as usize;
-        let end = start.checked_add(buf.len()).ok_or(Error::Corrupt("offset overflow"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(Error::Corrupt("offset overflow"))?;
         if end > data.len() {
             return Err(Error::InvalidArg("write past end of device".into()));
         }
@@ -204,14 +218,29 @@ mod tests {
         }
         let dev = MemDevice::new(img);
         let runs = vec![
-            DataRun { vcn: 0, lcn: Some(0), length: 1 },
-            DataRun { vcn: 1, lcn: None, length: 2 },
-            DataRun { vcn: 3, lcn: Some(10), length: 1 },
+            DataRun {
+                vcn: 0,
+                lcn: Some(0),
+                length: 1,
+            },
+            DataRun {
+                vcn: 1,
+                lcn: None,
+                length: 2,
+            },
+            DataRun {
+                vcn: 3,
+                lcn: Some(10),
+                length: 1,
+            },
         ];
         let mut buf = vec![0u8; 4096 * 4];
         read_runs(&dev, &runs, 4096, 0, &mut buf).expect("read");
         assert_eq!(buf[0], 0xAA);
-        assert!(buf[4096..3 * 4096].iter().all(|b| *b == 0), "hole must read as zeros");
+        assert!(
+            buf[4096..3 * 4096].iter().all(|b| *b == 0),
+            "hole must read as zeros"
+        );
         assert_eq!(buf[3 * 4096], 0xBB);
     }
 }

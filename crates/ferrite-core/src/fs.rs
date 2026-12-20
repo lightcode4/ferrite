@@ -3,10 +3,12 @@
 //! This is what the bridge exposes to FSKit later; keeping it here means the whole namespace
 //! behaviour is testable without an app extension.
 
-use crate::attr::{ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, Value};
+use crate::attr::{
+    ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, Value,
+};
 use crate::error::{Error, Result};
-use crate::index::{self, IndexEntry, INDX_HEADER_OFF, ROOT_HEADER_OFF};
-use crate::mft::{Record, ROOT_RECORD};
+use crate::index::{self, INDX_HEADER_OFF, IndexEntry, ROOT_HEADER_OFF};
+use crate::mft::{ROOT_RECORD, Record};
 use crate::name;
 use crate::volume::Volume;
 
@@ -31,14 +33,24 @@ pub struct MountOptions {
 
 impl Default for MountOptions {
     fn default() -> Self {
-        Self { uid: 0, gid: 0, file_mode: 0o644, dir_mode: 0o755, honor_readonly: true }
+        Self {
+            uid: 0,
+            gid: 0,
+            file_mode: 0o644,
+            dir_mode: 0o755,
+            honor_readonly: true,
+        }
     }
 }
 
 impl MountOptions {
     /// `-o owner=501:20` equivalent: report every entry as owned by this uid/gid.
     pub fn owner(uid: u32, gid: u32) -> Self {
-        Self { uid, gid, ..Self::default() }
+        Self {
+            uid,
+            gid,
+            ..Self::default()
+        }
     }
 }
 
@@ -103,15 +115,29 @@ impl Entry {
 
     /// POSIX ownership and mode for this entry under the given mount options.
     pub fn posix(&self, opts: &MountOptions) -> PosixAttrs {
-        let base = if self.is_dir { opts.dir_mode } else { opts.file_mode };
+        let base = if self.is_dir {
+            opts.dir_mode
+        } else {
+            opts.file_mode
+        };
         let readonly = self.flags & crate::mft::FILE_ATTR_READONLY != 0;
-        let mode = if opts.honor_readonly && readonly { base & !0o222 } else { base };
-        PosixAttrs { uid: opts.uid, gid: opts.gid, mode }
+        let mode = if opts.honor_readonly && readonly {
+            base & !0o222
+        } else {
+            base
+        };
+        PosixAttrs {
+            uid: opts.uid,
+            gid: opts.gid,
+            mode,
+        }
     }
 
     /// Entry for a record we reached without an index hit (root itself).
     pub fn from_record(rec: &Record) -> Result<Self> {
-        let fname = rec.file_name()?.ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
+        let fname = rec
+            .file_name()?
+            .ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
         Ok(Self {
             record: rec.number,
             parent: fname.parent,
@@ -143,9 +169,7 @@ impl Volume {
             return Entry::from_record(&self.record(ROOT_RECORD)?);
         }
         for (i, part) in parts.iter().enumerate() {
-            let entry = self
-                .dir_lookup(current, part)?
-                .ok_or(Error::NotFound)?;
+            let entry = self.dir_lookup(current, part)?.ok_or(Error::NotFound)?;
             if i + 1 == parts.len() {
                 return Ok(entry);
             }
@@ -290,7 +314,11 @@ impl Volume {
                 accessed: e.accessed,
             })
             .collect();
-        Ok(DirCursor { vol: self, keys, pos: 0 })
+        Ok(DirCursor {
+            vol: self,
+            keys,
+            pos: 0,
+        })
     }
 
     /// How many names point at this record — `st_nlink` (F-205).
@@ -325,7 +353,9 @@ impl Volume {
     fn reparse_link(&self, path: &str) -> Result<Option<String>> {
         let entry = self.lookup(path)?;
         let rec = self.record(entry.record)?;
-        let Some(attr) = rec.attr(ATTR_REPARSE_POINT)? else { return Ok(None) };
+        let Some(attr) = rec.attr(ATTR_REPARSE_POINT)? else {
+            return Ok(None);
+        };
         let value = self.attr_bytes(&attr)?;
         Ok(parse_reparse_target(&value))
     }
@@ -402,7 +432,11 @@ impl Volume {
             Value::NonResident(_) => return Err(Error::Corrupt("$INDEX_ROOT must be resident")),
         };
         let entries = index::parse_block(value, ROOT_HEADER_OFF)?;
-        Ok(DirIter { vol: self, dir, stack: vec![Frame { entries, pos: 0 }] })
+        Ok(DirIter {
+            vol: self,
+            dir,
+            stack: vec![Frame { entries, pos: 0 }],
+        })
     }
 
     pub fn dir_entries(&self, dir: u64) -> Result<Vec<Entry>> {
@@ -412,12 +446,14 @@ impl Volume {
     /// Raw bytes of one INDX block, for the write path as well as the iterator.
     pub fn read_indx(&self, dir: u64, vcn: u64) -> Result<Vec<u8>> {
         let rec = self.record(dir)?;
-        let alloc = rec
-            .attr(ATTR_INDEX_ALLOCATION)?
-            .ok_or(Error::Corrupt("index root points at missing $INDEX_ALLOCATION"))?;
+        let alloc = rec.attr(ATTR_INDEX_ALLOCATION)?.ok_or(Error::Corrupt(
+            "index root points at missing $INDEX_ALLOCATION",
+        ))?;
         let nr = match &alloc.value {
             Value::NonResident(nr) => nr.clone(),
-            Value::Resident(_) => return Err(Error::Corrupt("$INDEX_ALLOCATION must be non-resident")),
+            Value::Resident(_) => {
+                return Err(Error::Corrupt("$INDEX_ALLOCATION must be non-resident"));
+            }
         };
         let block_size = self.index_block_size();
         let mut block = vec![0u8; block_size as usize];
@@ -467,7 +503,7 @@ impl Iterator for DirIter<'_> {
     fn next(&mut self) -> Option<Result<Entry>> {
         loop {
             let next = {
-                let Some(frame) = self.stack.last_mut() else { return None };
+                let frame = self.stack.last_mut()?;
                 if frame.pos >= frame.entries.len() {
                     None
                 } else {

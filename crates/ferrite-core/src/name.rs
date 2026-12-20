@@ -53,11 +53,49 @@ pub fn split_path(path: &str) -> Result<Vec<Vec<u16>>> {
             continue;
         }
         if part == ".." {
-            return Err(Error::InvalidArg("'..' must be resolved by the caller".into()));
+            return Err(Error::InvalidArg(
+                "'..' must be resolved by the caller".into(),
+            ));
         }
         out.push(to_storage(part)?);
     }
     Ok(out)
+}
+
+/// Validate an extended-attribute / stream name (F-209).
+///
+/// Stream names live in a namespace Windows users can see, so we are strict about what may enter
+/// it: printable, no path separators, no NTFS-illegal characters, and nothing beginning with `$`,
+/// which is reserved for the metadata streams the volume manages itself.
+pub fn validate_stream(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArg("empty stream name".into()));
+    }
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() > MAX_NAME_UNITS {
+        return Err(Error::InvalidArg(format!(
+            "stream name longer than {MAX_NAME_UNITS} units"
+        )));
+    }
+    if name.starts_with('$') {
+        return Err(Error::InvalidArg(
+            "stream names beginning with '$' are reserved".into(),
+        ));
+    }
+    for ch in name.chars() {
+        match ch {
+            '\0' | '/' | '\\' | ':' => {
+                return Err(Error::InvalidArg(format!(
+                    "illegal character {ch:?} in stream name"
+                )));
+            }
+            c if (c as u32) < 0x20 => {
+                return Err(Error::InvalidArg("control character in stream name".into()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -67,7 +105,10 @@ mod tests {
     #[test]
     fn t_203_name_length_limit_is_utf16_units() {
         assert!(to_storage(&"a".repeat(255)).is_ok());
-        assert!(matches!(to_storage(&"a".repeat(256)), Err(Error::InvalidArg(_))));
+        assert!(matches!(
+            to_storage(&"a".repeat(256)),
+            Err(Error::InvalidArg(_))
+        ));
         // 128 emoji = 256 UTF-16 units, i.e. too long even though it is 128 chars.
         let emoji = "\u{1F600}".repeat(128);
         assert_eq!(emoji.chars().count(), 128);
@@ -96,34 +137,4 @@ mod tests {
         assert_eq!(nfc.len(), 4);
         assert_eq!(nfd.len(), 5);
     }
-}
-
-/// Validate an extended-attribute / stream name (F-209).
-///
-/// Stream names live in a namespace Windows users can see, so we are strict about what may enter
-/// it: printable, no path separators, no NTFS-illegal characters, and nothing beginning with `$`,
-/// which is reserved for the metadata streams the volume manages itself.
-pub fn validate_stream(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(Error::InvalidArg("empty stream name".into()));
-    }
-    let units: Vec<u16> = name.encode_utf16().collect();
-    if units.len() > MAX_NAME_UNITS {
-        return Err(Error::InvalidArg(format!("stream name longer than {MAX_NAME_UNITS} units")));
-    }
-    if name.starts_with('$') {
-        return Err(Error::InvalidArg("stream names beginning with '$' are reserved".into()));
-    }
-    for ch in name.chars() {
-        match ch {
-            '\0' | '/' | '\\' | ':' => {
-                return Err(Error::InvalidArg(format!("illegal character {ch:?} in stream name")));
-            }
-            c if (c as u32) < 0x20 => {
-                return Err(Error::InvalidArg("control character in stream name".into()));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }

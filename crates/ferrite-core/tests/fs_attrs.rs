@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
-use ferrite_core::blockdev::MemDevice;
-use ferrite_core::mkfs::{self, ImageOptions, FIXTURE_FILETIME};
-use ferrite_core::txn::Wal;
 use ferrite_core::Volume;
+use ferrite_core::blockdev::MemDevice;
+use ferrite_core::mkfs::{self, FIXTURE_FILETIME, ImageOptions};
+use ferrite_core::txn::Wal;
 
 mod support;
 
@@ -41,9 +41,14 @@ fn t_207_timestamps_full_fidelity() {
     // The fixture stamps every record with a known creation time.
     {
         let vol = Volume::open(Arc::new(MemDevice::new(original.clone()))).expect("open ro");
-        let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+        let rec = vol
+            .record(vol.lookup("hello.txt").expect("lookup").record)
+            .expect("record");
         let times = vol.times(&rec).expect("times");
-        assert_eq!(times.created, FIXTURE_FILETIME, "birthtime comes from $STANDARD_INFORMATION");
+        assert_eq!(
+            times.created, FIXTURE_FILETIME,
+            "birthtime comes from $STANDARD_INFORMATION"
+        );
         assert_eq!(times.modified, FIXTURE_FILETIME);
         assert_eq!(times.accessed, FIXTURE_FILETIME);
     }
@@ -52,7 +57,9 @@ fn t_207_timestamps_full_fidelity() {
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
-        let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+        let rec = vol
+            .record(vol.lookup("hello.txt").expect("lookup").record)
+            .expect("record");
         let before = vol.times(&rec).expect("times");
 
         // A value that only survives if nothing truncates to seconds or milliseconds.
@@ -60,11 +67,16 @@ fn t_207_timestamps_full_fidelity() {
         let touched = before.patched_with(Some(precise), Some(precise + 7));
         vol.set_times("hello.txt", touched).expect("utimensat");
 
-        let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+        let rec = vol
+            .record(vol.lookup("hello.txt").expect("lookup").record)
+            .expect("record");
         let after = vol.times(&rec).expect("times");
         assert_eq!(after.modified, precise, "mtime keeps 100 ns precision");
         assert_eq!(after.accessed, precise + 7);
-        assert_eq!(after.created, before.created, "utimensat must not rewrite birthtime");
+        assert_eq!(
+            after.created, before.created,
+            "utimensat must not rewrite birthtime"
+        );
 
         // Reads must not bump atime on disk: ten of them, then compare the raw record.
         let raw_before = vol.mft_record_raw(rec.number).expect("raw");
@@ -82,14 +94,22 @@ fn t_207_timestamps_full_fidelity() {
 
     // Remount cold: the stamps are on disk, in both the record and its directory entry.
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
-    let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+    let rec = vol
+        .record(vol.lookup("hello.txt").expect("lookup").record)
+        .expect("record");
     let times = vol.times(&rec).expect("times");
     assert_eq!(times.modified, 133_000_000_000_000_001);
     assert_eq!(times.created, FIXTURE_FILETIME);
-    let fn_attr = rec.attr(ferrite_core::attr::ATTR_FILE_NAME).expect("attr").expect("some");
+    let fn_attr = rec
+        .attr(ferrite_core::attr::ATTR_FILE_NAME)
+        .expect("attr")
+        .expect("some");
     let fn_value = vol.attr_bytes(&fn_attr).expect("value");
     let listed = u64::from_le_bytes(fn_value[0x10..0x18].try_into().expect("mtime"));
-    assert_eq!(listed, times.modified, "the directory entry shows the same mtime");
+    assert_eq!(
+        listed, times.modified,
+        "the directory entry shows the same mtime"
+    );
     assert!(
         ferrite_core::verify::verify_deep(&vol).is_empty(),
         "a volume with edited times must still verify clean"
@@ -114,31 +134,64 @@ fn t_209_xattr_stream_mapping() {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
 
         // Small values live inside the record: no clusters, nothing to free.
-        vol.set_xattr("hello.txt", "user.comment", b"first").expect("set xattr");
-        assert_eq!(vol.get_xattr("hello.txt", "user.comment").expect("get"), b"first");
-        assert_eq!(vol.list_xattrs("hello.txt").expect("list"), vec!["user.comment".to_string()]);
-        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+        vol.set_xattr("hello.txt", "user.comment", b"first")
+            .expect("set xattr");
+        assert_eq!(
+            vol.get_xattr("hello.txt", "user.comment").expect("get"),
+            b"first"
+        );
+        assert_eq!(
+            vol.list_xattrs("hello.txt").expect("list"),
+            vec!["user.comment".to_string()]
+        );
+        assert_eq!(
+            vol.read_file("hello.txt").expect("contents").as_slice(),
+            b"hello from ferrite\n"
+        );
 
         // A second one coexists, and the unnamed `$DATA` never shows up as a stream.
-        vol.set_xattr("hello.txt", "com.apple.quarantine", b"0081;0000;Safari;").expect("set 2");
+        vol.set_xattr("hello.txt", "com.apple.quarantine", b"0081;0000;Safari;")
+            .expect("set 2");
         let mut listed = vol.list_xattrs("hello.txt").expect("list");
         listed.sort();
-        assert_eq!(listed, vec!["com.apple.quarantine".to_string(), "user.comment".to_string()]);
+        assert_eq!(
+            listed,
+            vec![
+                "com.apple.quarantine".to_string(),
+                "user.comment".to_string()
+            ]
+        );
 
         // 64 KiB forces the non-resident form; every byte has to come back.
         let big: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
-        vol.set_xattr("hello.txt", "user.blob", &big).expect("set big");
-        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get big"), big);
-        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+        vol.set_xattr("hello.txt", "user.blob", &big)
+            .expect("set big");
+        assert_eq!(
+            vol.get_xattr("hello.txt", "user.blob").expect("get big"),
+            big
+        );
+        assert_eq!(
+            vol.read_file("hello.txt").expect("contents").as_slice(),
+            b"hello from ferrite\n"
+        );
 
         // Overwriting a non-resident stream with a tiny value gives its clusters back: the bitmap
         // must not leak the ones the big value held.
-        vol.set_xattr("hello.txt", "user.blob", b"shrunk").expect("shrink");
-        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get"), b"shrunk");
+        vol.set_xattr("hello.txt", "user.blob", b"shrunk")
+            .expect("shrink");
+        assert_eq!(
+            vol.get_xattr("hello.txt", "user.blob").expect("get"),
+            b"shrunk"
+        );
 
         // And back up again, into a different allocation.
-        vol.set_xattr("hello.txt", "user.blob", &big).expect("regrow");
-        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get regrown"), big);
+        vol.set_xattr("hello.txt", "user.blob", &big)
+            .expect("regrow");
+        assert_eq!(
+            vol.get_xattr("hello.txt", "user.blob")
+                .expect("get regrown"),
+            big
+        );
 
         // Deleting returns everything.
         vol.remove_xattr("hello.txt", "user.blob").expect("rm");
@@ -154,7 +207,14 @@ fn t_209_xattr_stream_mapping() {
         // Names macOS can send that we must refuse — cleanly, without touching the record.
         let entry = vol.lookup("hello.txt").expect("lookup");
         let raw_before = vol.mft_record_raw(entry.record).expect("raw");
-        for name in ["", "with/slash", "with\\backslash", "with:colon", "$MFT", "a\u{0}b"] {
+        for name in [
+            "",
+            "with/slash",
+            "with\\backslash",
+            "with:colon",
+            "$MFT",
+            "a\u{0}b",
+        ] {
             match vol.set_xattr("hello.txt", name, b"x") {
                 Err(ferrite_core::Error::InvalidArg(_)) => {}
                 other => panic!("{name:?} should be InvalidArg, got {other:?}"),
@@ -177,7 +237,11 @@ fn t_209_xattr_stream_mapping() {
             vol.set_xattr("nope.txt", "user.comment", b"x"),
             Err(ferrite_core::Error::NotFound)
         ));
-        assert_eq!(vol.list_xattrs("hello.txt").expect("list").len(), 2, "none of those landed");
+        assert_eq!(
+            vol.list_xattrs("hello.txt").expect("list").len(),
+            2,
+            "none of those landed"
+        );
         let raw_after = vol.mft_record_raw(entry.record).expect("raw");
         assert_eq!(
             support::sha256(&raw_before),
@@ -194,11 +258,23 @@ fn t_209_xattr_stream_mapping() {
 
     // Cold remount: the surviving stream is on disk, and the deleted one is gone.
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
-    assert_eq!(vol.get_xattr("hello.txt", "user.comment").expect("get"), b"first");
+    assert_eq!(
+        vol.get_xattr("hello.txt", "user.comment").expect("get"),
+        b"first"
+    );
     let mut listed = vol.list_xattrs("hello.txt").expect("list");
     listed.sort();
-    assert_eq!(listed, vec!["com.apple.quarantine".to_string(), "user.comment".to_string()]);
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    assert_eq!(
+        listed,
+        vec![
+            "com.apple.quarantine".to_string(),
+            "user.comment".to_string()
+        ]
+    );
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "remounted volume verifies"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -221,8 +297,10 @@ fn t_208_finder_metadata_roundtrip() {
 
     {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
-        vol.set_xattr("hello.txt", "com.apple.FinderInfo", &finder_info).expect("finderinfo");
-        vol.set_xattr("hello.txt", "com.apple.ResourceFork", &resource).expect("rsrc");
+        vol.set_xattr("hello.txt", "com.apple.FinderInfo", &finder_info)
+            .expect("finderinfo");
+        vol.set_xattr("hello.txt", "com.apple.ResourceFork", &resource)
+            .expect("rsrc");
         vol.set_xattr(
             "hello.txt",
             "com.apple.quarantine",
@@ -231,34 +309,53 @@ fn t_208_finder_metadata_roundtrip() {
         .expect("quarantine");
 
         // Writing the metadata did not disturb the file's contents or its timestamps.
-        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
-        let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+        assert_eq!(
+            vol.read_file("hello.txt").expect("contents").as_slice(),
+            b"hello from ferrite\n"
+        );
+        let rec = vol
+            .record(vol.lookup("hello.txt").expect("lookup").record)
+            .expect("record");
         assert_eq!(vol.times(&rec).expect("times").created, FIXTURE_FILETIME);
-        assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+        assert!(
+            ferrite_core::verify::verify_deep(&vol).is_empty(),
+            "volume verifies"
+        );
         vol.set_dirty(false).expect("clean unmount");
     }
 
     // What a Finder window does next: mount cold and read the metadata back.
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
     assert_eq!(
-        vol.get_xattr("hello.txt", "com.apple.FinderInfo").expect("finderinfo"),
+        vol.get_xattr("hello.txt", "com.apple.FinderInfo")
+            .expect("finderinfo"),
         finder_info
     );
     assert_eq!(
-        vol.get_xattr("hello.txt", "com.apple.ResourceFork").expect("rsrc"),
+        vol.get_xattr("hello.txt", "com.apple.ResourceFork")
+            .expect("rsrc"),
         resource
     );
     assert_eq!(
-        vol.get_xattr("hello.txt", "com.apple.quarantine").expect("quarantine"),
+        vol.get_xattr("hello.txt", "com.apple.quarantine")
+            .expect("quarantine"),
         b"0081;65a1f0c2;Safari;F5A1B2C3-0000-4000-8000-000000000001"
     );
-    assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+    assert_eq!(
+        vol.read_file("hello.txt").expect("contents").as_slice(),
+        b"hello from ferrite\n"
+    );
 
     // The same attributes listed on another file must not leak across records.
     assert!(vol.list_xattrs("hello.txt").expect("list").len() == 3);
-    assert!(vol.list_xattrs("dir").is_err() || vol.list_xattrs("dir").expect("list dir").is_empty());
+    assert!(
+        vol.list_xattrs("dir").is_err() || vol.list_xattrs("dir").expect("list dir").is_empty()
+    );
 
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "metadata survives verify");
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "metadata survives verify"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -289,7 +386,10 @@ fn t_205_links_and_junctions() {
         // Symlink: readlink returns exactly what the reparse point recorded.
         assert!(vol.is_symlink("link.txt").expect("lstat"));
         assert_eq!(vol.read_link("link.txt").expect("readlink"), "hello.txt");
-        assert_eq!(vol.read_link("deep.txt").expect("readlink"), "dir/nested.txt");
+        assert_eq!(
+            vol.read_link("deep.txt").expect("readlink"),
+            "dir/nested.txt"
+        );
         assert!(!vol.is_symlink("hello.txt").expect("lstat"));
         assert!(matches!(
             vol.read_link("hello.txt"),
@@ -298,7 +398,10 @@ fn t_205_links_and_junctions() {
 
         // Junction: also a symlink, with its target shown as a POSIX path.
         assert!(vol.is_symlink("junction").expect("lstat junction"));
-        assert_eq!(vol.read_link("junction").expect("readlink"), "C:/Users/Public");
+        assert_eq!(
+            vol.read_link("junction").expect("readlink"),
+            "C:/Users/Public"
+        );
 
         // A reparse tag we do not model is an opaque file, not a dangling link.
         assert!(!vol.is_symlink("cloud.placeholder").expect("lstat cloud"));
@@ -307,7 +410,12 @@ fn t_205_links_and_junctions() {
             Err(ferrite_core::Error::Unsupported(_))
         ));
         // ...and it is still a normal, listable entry with its own size.
-        assert!(vol.list("/").expect("list").iter().any(|e| e.name == "cloud.placeholder"));
+        assert!(
+            vol.list("/")
+                .expect("list")
+                .iter()
+                .any(|e| e.name == "cloud.placeholder")
+        );
     }
 
     // Hard links are created, so this half needs a writable volume.
@@ -320,18 +428,33 @@ fn t_205_links_and_junctions() {
         let inode = vol.lookup("hello.txt").expect("lookup").record;
         vol.link("hello.txt", "/hard.txt").expect("ln");
         assert_eq!(vol.nlink("hello.txt").expect("nlink"), 2);
-        assert_eq!(vol.nlink("hard.txt").expect("nlink"), 2, "both names report the same count");
+        assert_eq!(
+            vol.nlink("hard.txt").expect("nlink"),
+            2,
+            "both names report the same count"
+        );
 
         // One record, one inode number, one set of contents.
-        assert_eq!(vol.lookup("hard.txt").expect("lookup").record, inode, "same MFT record");
-        assert_eq!(vol.read_file("hard.txt").expect("read"), b"hello from ferrite\n");
+        assert_eq!(
+            vol.lookup("hard.txt").expect("lookup").record,
+            inode,
+            "same MFT record"
+        );
+        assert_eq!(
+            vol.read_file("hard.txt").expect("read"),
+            b"hello from ferrite\n"
+        );
 
         // Writing through one name is visible through the other.
         {
             let w = ferrite_core::write::Writer::new(&vol);
-            w.overwrite_at("hard.txt", 0, b"HELLO").expect("write through link");
+            w.overwrite_at("hard.txt", 0, b"HELLO")
+                .expect("write through link");
         }
-        assert_eq!(vol.read_file("hello.txt").expect("read"), b"HELLO from ferrite\n");
+        assert_eq!(
+            vol.read_file("hello.txt").expect("read"),
+            b"HELLO from ferrite\n"
+        );
 
         // A third link, then remove the first two: the data must outlive them.
         vol.link("hello.txt", "/dir/third.txt").expect("ln 2");
@@ -339,7 +462,10 @@ fn t_205_links_and_junctions() {
         vol.unlink("hello.txt").expect("rm 1");
         vol.unlink("hard.txt").expect("rm 2");
         assert_eq!(vol.nlink("dir/third.txt").expect("nlink"), 1);
-        assert_eq!(vol.read_file("dir/third.txt").expect("read"), b"HELLO from ferrite\n");
+        assert_eq!(
+            vol.read_file("dir/third.txt").expect("read"),
+            b"HELLO from ferrite\n"
+        );
         assert!(matches!(
             vol.read_file("hello.txt"),
             Err(ferrite_core::Error::NotFound)
@@ -364,10 +490,16 @@ fn t_205_links_and_junctions() {
 
     // Cold remount: the surviving name is on disk, the removed ones are gone, links still resolve.
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
-    assert_eq!(vol.read_file("dir/third.txt").expect("read"), b"HELLO from ferrite\n");
+    assert_eq!(
+        vol.read_file("dir/third.txt").expect("read"),
+        b"HELLO from ferrite\n"
+    );
     assert_eq!(vol.nlink("dir/third.txt").expect("nlink"), 1);
     assert_eq!(vol.read_link("link.txt").expect("readlink"), "hello.txt");
     assert!(vol.is_symlink("junction").expect("lstat"));
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "remounted volume verifies"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

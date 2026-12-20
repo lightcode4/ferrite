@@ -86,6 +86,9 @@ the tools at the Command Line Tools instead:
 export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 ```
 
+`make` itself is an Xcode shim too, so the `Makefile` targets only run once the licence is
+accepted; on a Command-Line-Tools-only box call `cargo`/`cargo xtask` directly.
+
 ```bash
 cargo run -p ferrite-cli -- info    <image>
 cargo run -p ferrite-cli -- ls      <image> [dir]
@@ -99,9 +102,9 @@ cargo test -p ferrite-core            # unit + image-based integration tests, no
 cargo test -p ferrite-core --test fs_names
 cargo run -p xtask -- spec-lint       # INV-7: every F-xxx ↔ one T-xxx, and the test exists
 cargo run -p xtask -- spec-lint --strict   # same, but pending platform-bound tests fail too
+cargo run --release -p xtask -- bench  # create/read/enumerate/unlink timing, `--files N --kb K`
 # Planned, not yet in the tree:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
-cargo xtask bench                     # throughput/latency harness, writes results to output/
 make app                              # build + codesign app, extension, helper (needs Xcode)
 make gate-e2e                         # real-volume E2E: mount, write, unmount, verify (needs admin)
 ```

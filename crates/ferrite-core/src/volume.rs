@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use crate::attr::{self, Attribute, Value, ATTR_DATA, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME};
-use crate::blockdev::{read_runs, BlockDevice};
+use crate::attr::{self, ATTR_DATA, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME, Attribute, Value};
+use crate::blockdev::{BlockDevice, read_runs};
 use crate::boot::BootSector;
 use crate::error::{Error, Result};
 use crate::lznt1;
-use crate::mft::{Mft, Record, ROOT_RECORD, UPCASE_RECORD};
+use crate::mft::{Mft, ROOT_RECORD, Record, UPCASE_RECORD};
 use crate::upcase::UpCase;
 
 #[derive(Debug, Clone)]
@@ -77,7 +77,10 @@ struct GateState {
 
 impl Gate {
     fn new() -> Self {
-        Self { state: std::sync::Mutex::new(GateState::default()), cv: std::sync::Condvar::new() }
+        Self {
+            state: std::sync::Mutex::new(GateState::default()),
+            cv: std::sync::Condvar::new(),
+        }
     }
 
     fn lock(&self) -> GateGuard<'_> {
@@ -192,7 +195,9 @@ impl Volume {
         if !rec0.in_use() {
             return Err(Error::Corrupt("$MFT record 0 is not in use"));
         }
-        let data = rec0.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$MFT has no $DATA"))?;
+        let data = rec0
+            .attr(ATTR_DATA)?
+            .ok_or(Error::Corrupt("$MFT has no $DATA"))?;
         let runs = match &data.value {
             Value::NonResident(nr) => nr.runs.clone(),
             Value::Resident(_) => return Err(Error::Corrupt("$MFT $DATA must be non-resident")),
@@ -202,7 +207,9 @@ impl Volume {
 
         // $UpCase is the case-folding authority for this volume (INV-6).
         let up_rec = mft.record(UPCASE_RECORD)?;
-        let up_data = up_rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$UpCase has no $DATA"))?;
+        let up_data = up_rec
+            .attr(ATTR_DATA)?
+            .ok_or(Error::Corrupt("$UpCase has no $DATA"))?;
         let table = read_attribute_stream(dev.as_ref(), &up_data, cluster_size)?;
         let upcase = UpCase::from_bytes(&table)?;
 
@@ -258,7 +265,10 @@ impl Volume {
 
     /// Whether this handle has been fail-stopped.
     pub fn is_fail_stopped(&self) -> bool {
-        self.fault.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Flush the device (F-306): what a caller expects `fsync` to mean. Commits sync on their
@@ -316,7 +326,11 @@ impl Volume {
             return Err(Error::Corrupt("$VOLUME_INFORMATION value truncated"));
         }
         let mut flags = u16::from_le_bytes([raw[value_off + 4], raw[value_off + 5]]);
-        let want = if dirty { flags | 0x0001 } else { flags & !0x0001 };
+        let want = if dirty {
+            flags | 0x0001
+        } else {
+            flags & !0x0001
+        };
         if want == flags {
             return Ok(());
         }
@@ -364,13 +378,18 @@ impl Volume {
     /// Read access to the `$MFT` geometry. Wrapped so `$MFT` can grow (F-302) while readers
     /// keep holding `&Volume`.
     pub fn mft(&self) -> std::sync::RwLockReadGuard<'_, Mft> {
-        self.mft.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.mft
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Adopt a longer `$MFT` run list after a growth transaction commits. Callers must have
     /// already written the new `$DATA` value for record 0.
     pub fn set_mft_runs(&self, runs: Vec<crate::runlist::DataRun>) {
-        let mut guard = self.mft.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self
+            .mft
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = Mft::new(
             self.dev.clone(),
             runs,
@@ -397,20 +416,19 @@ impl Volume {
     /// `$Volume` information: label, and the dirty flag Windows uses (F-402/F-107).
     pub fn info(&self) -> Result<VolumeInfo> {
         let vol = self.mft().record(3)?;
-        let label = vol
-            .attr(ATTR_VOLUME_NAME)?
-            .and_then(|a| match a.value {
-                Value::Resident(v) => Some(String::from_utf16_lossy(
-                    &v.chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect::<Vec<u16>>(),
-                )),
-                _ => None,
-            });
+        let label = vol.attr(ATTR_VOLUME_NAME)?.and_then(|a| match a.value {
+            Value::Resident(v) => Some(String::from_utf16_lossy(
+                &v.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect::<Vec<u16>>(),
+            )),
+            _ => None,
+        });
         let dirty = match vol.attr(ATTR_VOLUME_INFORMATION)? {
-            Some(Attribute { value: Value::Resident(v), .. }) if v.len() >= 6 => {
-                u16::from_le_bytes([v[4], v[5]]) & 0x0001 != 0
-            }
+            Some(Attribute {
+                value: Value::Resident(v),
+                ..
+            }) if v.len() >= 6 => u16::from_le_bytes([v[4], v[5]]) & 0x0001 != 0,
             _ => false,
         };
         let logfile_size = match self.mft().record(2) {
@@ -456,13 +474,17 @@ impl Volume {
     /// The `$Bitmap` attribute of record 6, as a stream.
     pub fn bitmap_stream(&self) -> Result<Vec<u8>> {
         let rec = self.mft().record(6)?;
-        let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
+        let attr = rec
+            .attr(ATTR_DATA)?
+            .ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
         read_attribute_stream(self.dev.as_ref(), &attr, self.cluster_size)
     }
 
     pub fn bitmap_runs(&self) -> Result<Vec<crate::runlist::DataRun>> {
         let rec = self.mft().record(6)?;
-        let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
+        let attr = rec
+            .attr(ATTR_DATA)?
+            .ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
         match &attr.value {
             Value::NonResident(nr) => Ok(nr.runs.clone()),
             Value::Resident(_) => Ok(Vec::new()),
@@ -514,7 +536,13 @@ impl Volume {
                     let init = nr.init_size.min(nr.data_size) as usize;
                     let mut buf = vec![0u8; size];
                     if init > 0 {
-                        read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, 0, &mut buf[..init])?;
+                        read_runs(
+                            self.dev.as_ref(),
+                            &nr.runs,
+                            self.cluster_size,
+                            0,
+                            &mut buf[..init],
+                        )?;
                     }
                     Ok(buf)
                 }
@@ -543,7 +571,13 @@ impl Volume {
                 let end = offset + len as u64;
                 if offset < init {
                     let n = (init.min(end) - offset) as usize;
-                    read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, offset, &mut buf[..n])?;
+                    read_runs(
+                        self.dev.as_ref(),
+                        &nr.runs,
+                        self.cluster_size,
+                        offset,
+                        &mut buf[..n],
+                    )?;
                 }
             }
         }
@@ -558,17 +592,26 @@ impl Volume {
             match self.mft().record(n) {
                 Ok(r) => {
                     if !r.in_use() {
-                        findings.push((0x1000 + n as u32, format!("system record {n} is not in use")));
+                        findings.push((
+                            0x1000 + n as u32,
+                            format!("system record {n} is not in use"),
+                        ));
                     }
                 }
-                Err(e) => findings.push((0x2000 + n as u32, format!("system record {n} unreadable: {e}"))),
+                Err(e) => findings.push((
+                    0x2000 + n as u32,
+                    format!("system record {n} unreadable: {e}"),
+                )),
             }
         }
         let info = self.info();
         match info {
             Ok(i) if i.logfile_size > 0 => findings.push((
                 0x3001,
-                format!("$LogFile is non-empty ({} bytes): volume needs Windows to finish", i.logfile_size),
+                format!(
+                    "$LogFile is non-empty ({} bytes): volume needs Windows to finish",
+                    i.logfile_size
+                ),
             )),
             Ok(i) if i.dirty => findings.push((0x3002, "volume dirty flag is set".to_string())),
             Err(e) => findings.push((0x3003, format!("$Volume unreadable: {e}"))),
@@ -596,7 +639,9 @@ pub fn read_attribute_stream(
         Value::Resident(v) => Ok(v.to_vec()),
         Value::NonResident(nr) => {
             if nr.compressed {
-                return Err(Error::Unsupported("compressed attribute needs record context"));
+                return Err(Error::Unsupported(
+                    "compressed attribute needs record context",
+                ));
             }
             let mut buf = vec![0u8; nr.data_size as usize];
             read_runs(dev, &nr.runs, cluster_size, 0, &mut buf)?;

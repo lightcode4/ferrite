@@ -1,11 +1,19 @@
 //! Repository chores that are not part of the shipped product.
 //!
-//! `cargo xtask spec-lint` is INV-7 with teeth: every `F-xxx` in `SPEC.md` maps to exactly one
-//! `T-xxx`, and that test actually exists in a suite. It reads the tables in §4, so the SPEC
-//! remains the single source of truth.
+//! * `cargo xtask spec-lint` is INV-7 with teeth: every `F-xxx` in `SPEC.md` maps to exactly one
+//!   `T-xxx`, and that test actually exists in a suite. It reads the tables in §4, so the SPEC
+//!   remains the single source of truth.
+//! * `cargo xtask bench` prices the engine on the paths §3 budgets: create, read, enumerate and
+//!   unlink, over an in-memory volume, so a regression shows up as a number rather than a feeling.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use ferrite_core::Volume;
+use ferrite_core::blockdev::MemDevice;
+use ferrite_core::mkfs::{ImageOptions, Node};
+use ferrite_core::write::Writer;
 
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
@@ -24,12 +32,46 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        Some("bench") => {
+            let mut files = 1000usize;
+            let mut kib = 64usize;
+            let rest: Vec<String> = args.collect();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--files" => {
+                        files = rest
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(files);
+                        i += 2;
+                    }
+                    "--kb" => {
+                        kib = rest.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(kib);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("xtask bench: unknown flag {other:?}");
+                        return std::process::ExitCode::from(2);
+                    }
+                }
+            }
+            match bench(files, kib * 1024) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("bench: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         Some(other) => {
-            eprintln!("xtask: unknown task {other:?}\\n  spec-lint   check every F-xxx has one T-xxx and a test");
+            eprintln!(
+                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K]   create/read/list/unlink timing on an in-memory volume"
+            );
             std::process::ExitCode::from(2)
         }
         None => {
-            eprintln!("usage: cargo xtask spec-lint");
+            eprintln!("usage: cargo xtask <spec-lint|bench>");
             std::process::ExitCode::from(2)
         }
     }
@@ -37,9 +79,125 @@ fn main() -> std::process::ExitCode {
 
 fn repo_root() -> PathBuf {
     // xtask lives one directory under the root; cargo runs it from the workspace root anyway.
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
 }
 
+/// Time the four paths that matter, on one in-memory volume big enough not to run out of space.
+fn bench(files: usize, size: usize) -> Result<(), String> {
+    if files == 0 || size == 0 {
+        return Err("--files and --kb must be positive".into());
+    }
+    // Four times the payload, plus the metadata floor, so allocation never becomes the story.
+    let total = (files * size * 4).max(64 << 20) as u64;
+    let opts = ImageOptions {
+        size_bytes: total,
+        mft_records: (files as u64 + 64).max(512),
+        tree: vec![Node::file("seed.txt", b"seed".to_vec())],
+        ..Default::default()
+    };
+
+    let t = Instant::now();
+    let image = ferrite_core::mkfs::build(&opts).map_err(|e| format!("build image: {e}"))?;
+    println!(
+        "mkfs      {:>7} MiB image      {:>8.3}s",
+        total >> 20,
+        t.elapsed().as_secs_f64()
+    );
+
+    // The bench writes, so it mounts the same way the product does: through a sidecar log.
+    let wal_dir = std::env::temp_dir().join(format!("ferrite-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&wal_dir).map_err(|e| format!("wal dir: {e}"))?;
+    let wal = std::sync::Arc::new(
+        ferrite_core::txn::Wal::open(&wal_dir).map_err(|e| format!("wal: {e}"))?,
+    );
+    let vol = Volume::open_rw(std::sync::Arc::new(MemDevice::new(image)), wal)
+        .map_err(|e| format!("mount: {e}"))?;
+    let w = Writer::new(&vol);
+
+    let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let t = Instant::now();
+    for n in 0..files {
+        w.create_file("/", &format!("f{n:06}.bin"), &payload)
+            .map_err(|e| format!("create f{n}: {e}"))?;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "create    {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+        files,
+        (files * size) as f64 / (1 << 20) as f64,
+        secs,
+        files as f64 / secs,
+        (files * size) as f64 / (1 << 20) as f64 / secs
+    );
+
+    let t = Instant::now();
+    let mut got = 0usize;
+    for n in 0..files {
+        let data = vol
+            .read_file(&format!("/f{n:06}.bin"))
+            .map_err(|e| format!("read f{n}: {e}"))?;
+        got += data.len();
+    }
+    if got != files * size {
+        return Err(format!("read back {got} bytes, expected {}", files * size));
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "read      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+        files,
+        got as f64 / (1 << 20) as f64,
+        secs,
+        files as f64 / secs,
+        got as f64 / (1 << 20) as f64 / secs
+    );
+
+    let t = Instant::now();
+    let mut walked = 0usize;
+    let mut cursor = vol.open_dir("/").map_err(|e| format!("open_dir: {e}"))?;
+    loop {
+        let batch = cursor.next_batch(256);
+        if batch.is_empty() {
+            break;
+        }
+        walked += batch.len();
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "enumerate {:>7} entries         {:>8.3}s  {:>8.0} entries/s",
+        walked,
+        secs,
+        walked as f64 / secs
+    );
+    if walked != files + 1 {
+        return Err(format!("walked {walked} entries, expected {}", files + 1));
+    }
+
+    let t = Instant::now();
+    for n in 0..files {
+        vol.unlink(&format!("/f{n:06}.bin"))
+            .map_err(|e| format!("unlink f{n}: {e}"))?;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "unlink    {:>7} files           {:>8.3}s  {:>8.0} files/s",
+        files,
+        secs,
+        files as f64 / secs
+    );
+
+    let left = vol.list("/").map_err(|e| format!("list: {e}"))?.len();
+    if left != 1 {
+        return Err(format!(
+            "{left} entries left after unlinking everything, expected 1"
+        ));
+    }
+    println!("ok        volume still consistent: {left} entries left");
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    Ok(())
+}
 fn spec_lint(strict: bool) -> Result<usize, String> {
     let root = repo_root();
     let spec = std::fs::read_to_string(root.join("SPEC.md"))
@@ -63,8 +221,12 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
     let mut covered: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut problems = 0usize;
     for line in spec.lines() {
-        let Some(cells) = row_cells(line) else { continue };
-        let Some(feature) = cells.iter().find(|c| c.starts_with("F-")) else { continue };
+        let Some(cells) = row_cells(line) else {
+            continue;
+        };
+        let Some(feature) = cells.iter().find(|c| c.starts_with("F-")) else {
+            continue;
+        };
         if cells.len() < 4 {
             println!("{feature}: row has {} columns, expected 4", cells.len());
             problems += 1;
@@ -76,12 +238,19 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
         let suites = backticked(cells[cells.len() - 1]);
 
         if test_ids.len() != 1 || fns.len() != 1 {
-            println!("{feature}: test column names {} ids and {} functions, expected one each", test_ids.len(), fns.len());
+            println!(
+                "{feature}: test column names {} ids and {} functions, expected one each",
+                test_ids.len(),
+                fns.len()
+            );
             problems += 1;
             continue;
         }
         if suites.len() != 1 {
-            println!("{feature}: suite column names {} suites, expected one", suites.len());
+            println!(
+                "{feature}: suite column names {} suites, expected one",
+                suites.len()
+            );
             problems += 1;
             continue;
         }
@@ -167,7 +336,9 @@ fn backticked(cell: &str) -> Vec<String> {
 }
 
 fn collect_rs(dir: &Path, out: &mut String) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let path = e.path();
         if path.is_dir() {

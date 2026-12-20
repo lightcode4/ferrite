@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use ferrite_core::Volume;
 use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::txn::Wal;
 use ferrite_core::write::Writer;
-use ferrite_core::Volume;
 
 fn wal_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -61,8 +61,12 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
         let w = Writer::new(&vol);
 
         // Small file: resident data.
-        w.create_file("", "notes.txt", b"hello ferrite").expect("create small");
-        assert_eq!(vol.read_file("notes.txt").expect("read small"), b"hello ferrite");
+        w.create_file("", "notes.txt", b"hello ferrite")
+            .expect("create small");
+        assert_eq!(
+            vol.read_file("notes.txt").expect("read small"),
+            b"hello ferrite"
+        );
 
         // Large file: clusters, and a name that sorts after the first.
         let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
@@ -70,7 +74,12 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
         assert_eq!(vol.read_file("big.bin").expect("read big"), big);
 
         // Names resolve through the directory index, not just through our own cache.
-        let names: Vec<String> = vol.list("").expect("list").into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = vol
+            .list("")
+            .expect("list")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         assert!(names.contains(&"notes.txt".to_string()));
         assert!(names.contains(&"big.bin".to_string()));
 
@@ -83,7 +92,11 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
         // Unlink releases the clusters it owned.
         w.unlink("big.bin").expect("unlink big");
         assert!(vol.lookup("big.bin").is_err(), "the name must be gone");
-        assert_eq!(vol.list("").expect("list").len(), 2, "filler plus notes.txt");
+        assert_eq!(
+            vol.list("").expect("list").len(),
+            2,
+            "filler plus notes.txt"
+        );
 
         vol.close_clean().expect("clean unmount");
     }
@@ -91,11 +104,18 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
     // Everything above is on disk: a fresh read-only mount agrees.
     let after = dev.snapshot();
     let ro = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
-    assert_eq!(ro.read_file("notes.txt").expect("read after remount"), b"hello");
+    assert_eq!(
+        ro.read_file("notes.txt").expect("read after remount"),
+        b"hello"
+    );
     assert!(ro.lookup("big.bin").is_err());
 
     // The small file is resident, so the cluster count returns to where it started.
-    assert_eq!(used_clusters(&after), baseline, "freed clusters must return to $Bitmap");
+    assert_eq!(
+        used_clusters(&after),
+        baseline,
+        "freed clusters must return to $Bitmap"
+    );
 }
 
 /// A directory that outgrows its inline index spills into `$INDEX_ALLOCATION`, still resolves
@@ -134,7 +154,10 @@ fn t_302_index_split_and_shrink() {
         for i in (0..created).step_by(7) {
             let name = format!("entry-{i:04}.txt");
             vol.lookup(&name).expect("lookup");
-            assert_eq!(vol.read_file(&name).expect("read"), format!("body of {i}").as_bytes());
+            assert_eq!(
+                vol.read_file(&name).expect("read"),
+                format!("body of {i}").as_bytes()
+            );
         }
 
         // A lookup that has to descend into the INDX chain, not just the root.
@@ -143,7 +166,8 @@ fn t_302_index_split_and_shrink() {
         // Now take them all away again: the index must fold back to inline and free clusters.
         for i in 0..created {
             let name = format!("entry-{i:04}.txt");
-            w.unlink(&name).unwrap_or_else(|e| panic!("unlink {name} failed: {e}"));
+            w.unlink(&name)
+                .unwrap_or_else(|e| panic!("unlink {name} failed: {e}"));
         }
         assert_eq!(vol.list("").expect("list after shrink").len(), 1);
         vol.close_clean().expect("clean unmount");
@@ -152,7 +176,11 @@ fn t_302_index_split_and_shrink() {
     let after = dev.snapshot();
     let ro = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
     assert_eq!(ro.list("").expect("list").len(), 1);
-    assert_eq!(used_clusters(&after), baseline, "index clusters must return to $Bitmap");
+    assert_eq!(
+        used_clusters(&after),
+        baseline,
+        "index clusters must return to $Bitmap"
+    );
 }
 /// Refusals are refusals: they leave the volume untouched instead of half-applying.
 #[test]
@@ -165,19 +193,35 @@ fn t_204_refusals_do_not_write() {
     let w = Writer::new(&vol);
 
     let before = dev.snapshot();
-    let err = w.unlink("filler").err().expect("non-empty unlink must fail");
-    assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "got {err:?}");
-    assert_eq!(dev.snapshot(), before, "a refused unlink must not touch the disk");
+    let err = w.unlink("filler").expect_err("non-empty unlink must fail");
+    assert!(
+        matches!(err, ferrite_core::Error::InvalidArg(_)),
+        "got {err:?}"
+    );
+    assert_eq!(
+        dev.snapshot(),
+        before,
+        "a refused unlink must not touch the disk"
+    );
 
-    let err = w.unlink("nope.txt").err().expect("missing unlink must fail");
+    let err = w.unlink("nope.txt").expect_err("missing unlink must fail");
     assert!(matches!(err, ferrite_core::Error::NotFound), "got {err:?}");
     assert_eq!(dev.snapshot(), before);
 
     w.create_file("", "dup.txt", b"first").expect("create");
     let after_first = dev.snapshot();
-    let err = w.create_file("", "dup.txt", b"second").err().expect("duplicate must fail");
-    assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "got {err:?}");
-    assert_eq!(dev.snapshot(), after_first, "a refused create must not touch the disk");
+    let err = w
+        .create_file("", "dup.txt", b"second")
+        .expect_err("duplicate must fail");
+    assert!(
+        matches!(err, ferrite_core::Error::InvalidArg(_)),
+        "got {err:?}"
+    );
+    assert_eq!(
+        dev.snapshot(),
+        after_first,
+        "a refused create must not touch the disk"
+    );
     assert_eq!(vol.read_file("dup.txt").expect("read"), b"first");
 }
 
@@ -209,20 +253,26 @@ fn t_302_alloc_extend_overwrite() {
             r[8..40].fill((i % 251) as u8);
             r
         };
-        w.create_file("", "log.bin", &record(0)).expect("create log");
+        w.create_file("", "log.bin", &record(0))
+            .expect("create log");
         model.extend_from_slice(&record(0));
         for i in 1..10_000u64 {
             let r = record(i);
-            w.append("log.bin", &r).unwrap_or_else(|e| panic!("append {i} failed: {e}"));
+            w.append("log.bin", &r)
+                .unwrap_or_else(|e| panic!("append {i} failed: {e}"));
             model.extend_from_slice(&r);
         }
-        assert_eq!(vol.lookup("log.bin").expect("lookup").size, model.len() as u64);
+        assert_eq!(
+            vol.lookup("log.bin").expect("lookup").size,
+            model.len() as u64
+        );
         assert_eq!(vol.read_file("log.bin").expect("read all"), model);
 
         // Overwrite the middle in place: existing clusters, no reallocation.
         let patch: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8 ^ 0x5A).collect();
         let at = 200_000usize;
-        w.overwrite_at("log.bin", at as u64, &patch).expect("overwrite middle");
+        w.overwrite_at("log.bin", at as u64, &patch)
+            .expect("overwrite middle");
         model[at..at + patch.len()].copy_from_slice(&patch);
         assert_eq!(vol.read_file("log.bin").expect("read after patch"), model);
 
@@ -234,7 +284,10 @@ fn t_302_alloc_extend_overwrite() {
                 .unwrap_or_else(|e| panic!("create {name} failed: {e}"));
         }
         let after = vol.info().expect("info").record_capacity;
-        assert!(after > before, "$MFT should have grown: {before} -> {after}");
+        assert!(
+            after > before,
+            "$MFT should have grown: {before} -> {after}"
+        );
         for i in 0..40 {
             let name = format!("f{i:03}.bin");
             assert_eq!(
@@ -248,7 +301,8 @@ fn t_302_alloc_extend_overwrite() {
         for n in 0..4u64 {
             let raw = vol.mft_record_raw(n).expect("record raw");
             let mut on_disk = vec![0u8; raw.len()];
-            dev.read_at(mirror + n * raw.len() as u64, &mut on_disk).expect("read mirror");
+            dev.read_at(mirror + n * raw.len() as u64, &mut on_disk)
+                .expect("read mirror");
             assert_eq!(on_disk, raw, "$MFTMirr record {n} must match $MFT");
         }
         vol.close_clean().expect("clean unmount");
@@ -275,7 +329,10 @@ fn t_302_alloc_extend_overwrite() {
             }
         }
     }
-    assert_eq!(counted, recounted, "$Bitmap must match a recount from the records");
+    assert_eq!(
+        counted, recounted,
+        "$Bitmap must match a recount from the records"
+    );
     assert_eq!(vol.read_file("log.bin").expect("read after remount"), model);
     assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
 }
@@ -306,36 +363,64 @@ fn t_305_size_vs_vdl() {
 
         let body: Vec<u8> = (0..3 * cs as u32).map(|i| (i % 251) as u8).collect();
         w.create_file("", "sparse.bin", &body).expect("create");
-        assert_eq!(used(&dev.snapshot()), baseline + 3, "three clusters of content");
+        assert_eq!(
+            used(&dev.snapshot()),
+            baseline + 3,
+            "three clusters of content"
+        );
 
         // Grow by 1 GiB: size moves, nothing is allocated, the gap reads as zeros.
         w.truncate("sparse.bin", 1 << 30).expect("grow sparse");
         assert_eq!(vol.lookup("sparse.bin").expect("lookup").size, 1 << 30);
-        assert_eq!(used(&dev.snapshot()), baseline + 3, "sparse growth must not allocate");
-        let rec = vol.record(vol.lookup("sparse.bin").expect("lookup").record).expect("record");
-        let hole = vol.read_record_range(&rec, 512 << 20, 4096).expect("read hole");
+        assert_eq!(
+            used(&dev.snapshot()),
+            baseline + 3,
+            "sparse growth must not allocate"
+        );
+        let rec = vol
+            .record(vol.lookup("sparse.bin").expect("lookup").record)
+            .expect("record");
+        let hole = vol
+            .read_record_range(&rec, 512 << 20, 4096)
+            .expect("read hole");
         assert!(hole.iter().all(|b| *b == 0), "the hole reads as zeros");
-        assert_eq!(vol.read_record_range(&rec, 0, 4096).expect("head"), &body[..4096]);
+        assert_eq!(
+            vol.read_record_range(&rec, 0, 4096).expect("head"),
+            &body[..4096]
+        );
 
         // Shrink below the allocated extent: the tail's clusters go back to `$Bitmap`.
         w.truncate("sparse.bin", 5000).expect("shrink");
         assert_eq!(vol.lookup("sparse.bin").expect("lookup").size, 5000);
         assert_eq!(used(&dev.snapshot()), baseline + 2, "one cluster returned");
-        assert_eq!(vol.read_file("sparse.bin").expect("read shrunk"), &body[..5000]);
+        assert_eq!(
+            vol.read_file("sparse.bin").expect("read shrunk"),
+            &body[..5000]
+        );
 
         // Grow again without writing: the second cluster still holds the old bytes, but they are
         // past valid-data-length, so they must read as zeros.
         w.truncate("sparse.bin", 3 * cs).expect("grow again");
         let mut expected = body[..5000].to_vec();
         expected.resize(3 * cs as usize, 0);
-        assert_eq!(vol.read_file("sparse.bin").expect("read past VDL"), expected);
-        assert_eq!(used(&dev.snapshot()), baseline + 2, "growing again allocates nothing");
+        assert_eq!(
+            vol.read_file("sparse.bin").expect("read past VDL"),
+            expected
+        );
+        assert_eq!(
+            used(&dev.snapshot()),
+            baseline + 2,
+            "growing again allocates nothing"
+        );
         vol.close_clean().expect("clean unmount");
     }
 
     let after = dev.snapshot();
     let vol = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
-    assert_eq!(vol.lookup("sparse.bin").expect("lookup after remount").size, 3 * 4096);
+    assert_eq!(
+        vol.lookup("sparse.bin").expect("lookup after remount").size,
+        3 * 4096
+    );
     assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
 }
 
@@ -358,23 +443,37 @@ fn t_304_compressed_write_policy() {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
         let w = Writer::new(&vol);
         let before = dev.snapshot();
-        let err = w.append("packed.bin", b"x").err().expect("append must be refused");
+        let err = w
+            .append("packed.bin", b"x")
+            .expect_err("append must be refused");
         assert!(
             matches!(err, ferrite_core::Error::Unsupported(_)),
             "expected EOPNOTSUPP, got {err:?}"
         );
-        let err = w.truncate("packed.bin", 10).err().expect("truncate must be refused");
-        assert!(matches!(err, ferrite_core::Error::Unsupported(_)), "got {err:?}");
-        assert_eq!(dev.snapshot(), before, "a refused write must not touch the disk");
+        let err = w
+            .truncate("packed.bin", 10)
+            .expect_err("truncate must be refused");
+        assert!(
+            matches!(err, ferrite_core::Error::Unsupported(_)),
+            "got {err:?}"
+        );
+        assert_eq!(
+            dev.snapshot(),
+            before,
+            "a refused write must not touch the disk"
+        );
     }
 
     // Opt in: the write lands, and the file is no longer compressed.
     let dev = Arc::new(MemDevice::new(original.clone()));
-    let wal = Arc::new(Wal::open(&wal_dir("compressed-allow")).expect("wal"));
+    let wal = Arc::new(Wal::open(wal_dir("compressed-allow")).expect("wal"));
     let vol = Volume::open_rw_with_policy(
         dev.clone(),
         wal.clone(),
-        ferrite_core::volume::WritePolicy { decompress_on_write: true, ..Default::default() },
+        ferrite_core::volume::WritePolicy {
+            decompress_on_write: true,
+            ..Default::default()
+        },
     )
     .expect("open rw with policy");
     let w = Writer::new(&vol);
@@ -382,9 +481,14 @@ fn t_304_compressed_write_policy() {
     let mut expected = payload.clone().into_bytes();
     expected.push(b'x');
     assert_eq!(vol.read_file("packed.bin").expect("read"), expected);
-    let rec = vol.record(vol.lookup("packed.bin").expect("lookup").record).expect("record");
+    let rec = vol
+        .record(vol.lookup("packed.bin").expect("lookup").record)
+        .expect("record");
     assert!(
-        !rec.data_attr().expect("data").expect("some").is_compressed(),
+        !rec.data_attr()
+            .expect("data")
+            .expect("some")
+            .is_compressed(),
         "the stream must be plain after a decompress-on-write"
     );
     vol.set_dirty(false).expect("clean unmount");
@@ -414,7 +518,8 @@ fn t_307_preallocate() {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
         let w = Writer::new(&vol);
         // Start resident so the reservation has to materialise the stream as well.
-        w.create_file("", "reserve.bin", &vec![0x41u8; 200]).expect("create");
+        w.create_file("", "reserve.bin", &[0x41u8; 200])
+            .expect("create");
         assert_eq!(vol.lookup("reserve.bin").expect("lookup").size, 200);
 
         // Reserve 64 KiB beyond the current size: allocation grows, size does not.
@@ -428,25 +533,46 @@ fn t_307_preallocate() {
             other => panic!("a reservation must be non-resident, got {other:?}"),
         };
         let want_alloc = (200 + reserve).div_ceil(cs) * cs;
-        assert_eq!(nr.alloc_size, want_alloc, "alloc_size covers size + reservation");
-        assert_eq!(nr.data_size, 200, "data_size is the file, not the reservation");
+        assert_eq!(
+            nr.alloc_size, want_alloc,
+            "alloc_size covers size + reservation"
+        );
+        assert_eq!(
+            nr.data_size, 200,
+            "data_size is the file, not the reservation"
+        );
         assert_eq!(nr.init_size, 200, "valid data length is untouched");
-        assert_eq!(nr.runs.len(), 1, "the reserve should be contiguous here: {:?}", nr.runs);
+        assert_eq!(
+            nr.runs.len(),
+            1,
+            "the reserve should be contiguous here: {:?}",
+            nr.runs
+        );
         assert_eq!(
             used_clusters(&dev.snapshot()),
             baseline + want_alloc / cs,
             "the reservation is charged to $Bitmap"
         );
-        assert_eq!(vol.read_file("reserve.bin").expect("read").len(), 200, "no readable bytes appear");
+        assert_eq!(
+            vol.read_file("reserve.bin").expect("read").len(),
+            200,
+            "no readable bytes appear"
+        );
 
         // Asking for less than we already hold is a no-op, not a second allocation.
         let before = dev.snapshot();
-        w.preallocate("reserve.bin", 4096).expect("smaller reservation");
-        assert_eq!(dev.snapshot(), before, "a smaller reservation must change nothing");
+        w.preallocate("reserve.bin", 4096)
+            .expect("smaller reservation");
+        assert_eq!(
+            dev.snapshot(),
+            before,
+            "a smaller reservation must change nothing"
+        );
 
         // Fill the reservation: one call, and the stream must not fragment past two extents.
         let payload: Vec<u8> = (0..reserve as usize).map(|i| (i % 251) as u8).collect();
-        w.overwrite_at("reserve.bin", 0, &payload).expect("fill reservation");
+        w.overwrite_at("reserve.bin", 0, &payload)
+            .expect("fill reservation");
         let entry = vol.lookup("reserve.bin").expect("lookup");
         assert_eq!(entry.size, reserve);
         let rec = vol.record(entry.record).expect("record");
@@ -456,19 +582,30 @@ fn t_307_preallocate() {
         };
         assert_eq!(nr.data_size, reserve);
         assert_eq!(nr.alloc_size, want_alloc, "filling must not allocate again");
-        assert!(nr.runs.len() <= 2, "sequential write into a reservation: {:?}", nr.runs);
+        assert!(
+            nr.runs.len() <= 2,
+            "sequential write into a reservation: {:?}",
+            nr.runs
+        );
         assert_eq!(vol.read_file("reserve.bin").expect("read"), payload);
 
         // Unlink returns the whole reservation to free space.
         w.unlink("reserve.bin").expect("unlink");
-        assert_eq!(used_clusters(&dev.snapshot()), baseline, "the reservation is fully released");
+        assert_eq!(
+            used_clusters(&dev.snapshot()),
+            baseline,
+            "the reservation is fully released"
+        );
 
         // And the volume still verifies clean after all of it.
         let report = ferrite_core::verify::verify_deep(&vol);
         assert!(
             report.is_empty(),
             "{:?}",
-            report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+            report
+                .iter()
+                .map(|f| (&f.code, &f.detail))
+                .collect::<Vec<_>>()
         );
         vol.close_clean().expect("clean unmount");
     }
@@ -516,7 +653,8 @@ fn t_308_concurrent_io_stress() {
         let w = Writer::new(&vol);
         for t in 0..THREADS {
             for k in 0..FILES {
-                w.create_file("", &format!("s{t:02}-{k}.bin"), b"seed").expect("create");
+                w.create_file("", &format!("s{t:02}-{k}.bin"), b"seed")
+                    .expect("create");
             }
         }
     }
@@ -548,19 +686,22 @@ fn t_308_concurrent_io_stress() {
                         0 => {
                             let got = vol.read_file(&name)?;
                             if got != models[k] {
-                                return Err(ferrite_core::Error::Corrupt("read does not match the model"));
+                                return Err(ferrite_core::Error::Corrupt(
+                                    "read does not match the model",
+                                ));
                             }
                         }
                         1 => {
                             let n = 64 + (rng.next() % 448) as usize;
                             let b = (rng.next() % 251) as u8;
                             w.append(&name, &vec![b; n])?;
-                            models[k].extend(std::iter::repeat(b).take(n));
+                            models[k].extend(std::iter::repeat_n(b, n));
                         }
                         2 => {
                             if !models[k].is_empty() {
                                 let off = (rng.next() as usize) % models[k].len();
-                                let n = 1 + ((rng.next() as usize) % 32).min(models[k].len() - off - 1);
+                                let n =
+                                    1 + ((rng.next() as usize) % 32).min(models[k].len() - off - 1);
                                 let b = (rng.next() % 251) as u8;
                                 w.overwrite_at(&name, off as u64, &vec![b; n])?;
                                 models[k][off..off + n].fill(b);
@@ -634,13 +775,20 @@ fn t_308_concurrent_io_stress() {
 
     // Cross-check from a clean handle: everything the model says must be on disk.
     for (name, model) in finals {
-        assert_eq!(vol.read_file(&name).expect("read"), model, "{name} disagrees with its model");
+        assert_eq!(
+            vol.read_file(&name).expect("read"),
+            model,
+            "{name} disagrees with its model"
+        );
     }
     let report = ferrite_core::verify::verify_deep(&vol);
     assert!(
         report.is_empty(),
         "metadata is inconsistent after the stress run: {:?}",
-        report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+        report
+            .iter()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
     );
     vol.set_dirty(false).expect("clean unmount");
 }
@@ -680,13 +828,20 @@ fn t_309_geometry_matrix() {
             assert!(
                 report.is_empty(),
                 "cluster {cluster}: {:?}",
-                report.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>()
+                report
+                    .iter()
+                    .map(|f| (&f.code, &f.detail))
+                    .collect::<Vec<_>>()
             );
             vol.set_dirty(false).expect("clean unmount");
         }
         // Remount from the image and read it back: the geometry has to survive a cold open.
         let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
-        assert_eq!(vol.read_file("sub/big.bin").expect("read"), payload, "cluster {cluster}");
+        assert_eq!(
+            vol.read_file("sub/big.bin").expect("read"),
+            payload,
+            "cluster {cluster}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     };
 
@@ -697,9 +852,11 @@ fn t_309_geometry_matrix() {
 
     // A volume whose boot sector claims 4096-byte sectors cannot hold 1024-byte FILE records:
     // refused by name, never parsed as if it made sense.
-    let mut four_kn =
-        mkfs::build(&ImageOptions { size_bytes: 8 * 1024 * 1024, ..ImageOptions::default() })
-            .expect("image builds");
+    let mut four_kn = mkfs::build(&ImageOptions {
+        size_bytes: 8 * 1024 * 1024,
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
     four_kn[0x0B..0x0D].copy_from_slice(&4096u16.to_le_bytes());
     four_kn[0x0D] = 1; // one 4 KiB sector per cluster
     let err = match Volume::open(Arc::new(MemDevice::new(four_kn))) {
@@ -707,12 +864,17 @@ fn t_309_geometry_matrix() {
         Err(e) => e,
     };
     assert!(matches!(err, ferrite_core::Error::Corrupt(_)), "{err}");
-    assert!(format!("{err}").contains("4Kn"), "the diagnostic must name the reason: {err}");
+    assert!(
+        format!("{err}").contains("4Kn"),
+        "the diagnostic must name the reason: {err}"
+    );
 
     // Nonsense sectors-per-cluster is a boot-sector contradiction too.
-    let mut bad =
-        mkfs::build(&ImageOptions { size_bytes: 8 * 1024 * 1024, ..ImageOptions::default() })
-            .expect("image builds");
+    let mut bad = mkfs::build(&ImageOptions {
+        size_bytes: 8 * 1024 * 1024,
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
     bad[0x0D] = 200;
     let err = match Volume::open(Arc::new(MemDevice::new(bad))) {
         Ok(_) => panic!("bad geometry must be refused"),
@@ -736,14 +898,25 @@ fn t_309_geometry_matrix() {
         let w = Writer::new(&vol);
         let before = vol.bitmap_stream().expect("bitmap");
         let five_gib = 5u64 * 1024 * 1024 * 1024;
-        w.truncate("seed.txt", five_gib).expect("sparse grow to 5 GiB");
+        w.truncate("seed.txt", five_gib)
+            .expect("sparse grow to 5 GiB");
         assert_eq!(vol.lookup("seed.txt").expect("lookup").size, five_gib);
-        assert_eq!(vol.bitmap_stream().expect("bitmap"), before, "a sparse grow allocates nothing");
-        let rec = vol.record(vol.lookup("seed.txt").expect("l").record).expect("r");
+        assert_eq!(
+            vol.bitmap_stream().expect("bitmap"),
+            before,
+            "a sparse grow allocates nothing"
+        );
+        let rec = vol
+            .record(vol.lookup("seed.txt").expect("l").record)
+            .expect("r");
         let hole = vol
             .read_record_range(&rec, 3 * 1024 * 1024 * 1024, 32)
             .expect("range read");
-        assert_eq!(hole, vec![0u8; 32], "past the valid data length reads as zeros");
+        assert_eq!(
+            hole,
+            vec![0u8; 32],
+            "past the valid data length reads as zeros"
+        );
         w.truncate("seed.txt", 0).expect("shrink");
         vol.set_dirty(false).expect("clean unmount");
         let _ = std::fs::remove_dir_all(&dir);
@@ -777,16 +950,24 @@ fn t_309_geometry_matrix() {
                 Arc::new(FileDevice::open_read_write(&path).expect("open image rw"));
             let wal = Arc::new(Wal::open(&dir).expect("wal"));
             let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
-            assert_eq!(vol.info().expect("info").cluster_count, opts.size_bytes / 65536);
+            assert_eq!(
+                vol.info().expect("info").cluster_count,
+                opts.size_bytes / 65536
+            );
             let w = Writer::new(&vol);
-            w.create_file("", "huge-vol.bin", &payload).expect("create on 3 TiB");
-            assert!(vol.verify_basic().is_empty(), "the 3 TiB volume must verify");
+            w.create_file("", "huge-vol.bin", &payload)
+                .expect("create on 3 TiB");
+            assert!(
+                vol.verify_basic().is_empty(),
+                "the 3 TiB volume must verify"
+            );
             vol.set_dirty(false).expect("clean unmount");
         }
         {
-            let vol =
-                Volume::open(Arc::new(FileDevice::open_read_only(&path).expect("reopen image")))
-                    .expect("remount");
+            let vol = Volume::open(Arc::new(
+                FileDevice::open_read_only(&path).expect("reopen image"),
+            ))
+            .expect("remount");
             assert_eq!(vol.read_file("huge-vol.bin").expect("read"), payload);
         }
         let _ = std::fs::remove_file(&path);

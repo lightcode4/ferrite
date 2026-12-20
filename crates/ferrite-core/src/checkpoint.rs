@@ -101,7 +101,9 @@ impl Checkpoint {
         let mut boot_len = 0u64;
         let mut cluster = 0u64;
         for line in lines {
-            let (key, value) = line.split_once(' ').ok_or(Error::Corrupt("checkpoint manifest line"))?;
+            let (key, value) = line
+                .split_once(' ')
+                .ok_or(Error::Corrupt("checkpoint manifest line"))?;
             match key {
                 "cluster" => cluster = parse_u64(value)?,
                 "boot_len" => boot_len = parse_u64(value)?,
@@ -189,9 +191,15 @@ fn parse_runs(text: &str) -> Result<Vec<DataRun>> {
         return Ok(out);
     }
     for part in text.split(',') {
-        let (lcn, len) = part.split_once(':').ok_or(Error::Corrupt("checkpoint run syntax"))?;
+        let (lcn, len) = part
+            .split_once(':')
+            .ok_or(Error::Corrupt("checkpoint run syntax"))?;
         let length = parse_u64(len)?;
-        let lcn = if lcn == "-" { None } else { Some(parse_u64(lcn)?) };
+        let lcn = if lcn == "-" {
+            None
+        } else {
+            Some(parse_u64(lcn)?)
+        };
         out.push(DataRun { vcn, lcn, length });
         vcn += length;
     }

@@ -5,9 +5,9 @@
 //! list already gives us "compressed data followed by nothing", which is exactly what the
 //! decompressor expects: it stops at the first empty chunk header.
 
-use crate::blockdev::{read_runs, BlockDevice};
+use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
-use crate::runlist::{total_clusters, DataRun};
+use crate::runlist::{DataRun, total_clusters};
 
 pub const CHUNK_SIZE: usize = 4096;
 const CHUNK_COMPRESSED: u16 = 0x8000;
@@ -28,7 +28,9 @@ pub fn decompress_unit(src: &[u8]) -> Result<Vec<u8>> {
         }
         let size = (header & 0x0FFF) as usize + 1;
         let body_start = pos + 2;
-        let body_end = body_start.checked_add(size).ok_or(Error::Corrupt("LZNT1 chunk overflow"))?;
+        let body_end = body_start
+            .checked_add(size)
+            .ok_or(Error::Corrupt("LZNT1 chunk overflow"))?;
         if body_end > src.len() {
             return Err(Error::Corrupt("LZNT1 chunk past end of unit"));
         }

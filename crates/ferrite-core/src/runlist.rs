@@ -48,7 +48,9 @@ pub fn parse(buf: &[u8]) -> Result<Vec<DataRun>> {
     let mut lcn = 0i64;
 
     loop {
-        let header = *buf.get(pos).ok_or(Error::Corrupt("runlist not terminated"))?;
+        let header = *buf
+            .get(pos)
+            .ok_or(Error::Corrupt("runlist not terminated"))?;
         pos += 1;
         if header == 0 {
             break;
@@ -78,8 +80,14 @@ pub fn parse(buf: &[u8]) -> Result<Vec<DataRun>> {
             }
             Some(lcn as u64)
         };
-        runs.push(DataRun { vcn: vcn as u64, lcn: run_lcn, length });
-        vcn = vcn.checked_add(length as i64).ok_or(Error::Corrupt("vcn overflow"))?;
+        runs.push(DataRun {
+            vcn: vcn as u64,
+            lcn: run_lcn,
+            length,
+        });
+        vcn = vcn
+            .checked_add(length as i64)
+            .ok_or(Error::Corrupt("vcn overflow"))?;
     }
 
     Ok(runs)
@@ -139,14 +147,12 @@ fn min_signed_bytes(value: i64, signed: bool) -> usize {
     let mut n = 1;
     while n < 8 {
         let bits = n * 8;
-        let fits_pos = if bits >= 64 { true } else { value < (1i64 << (bits - 1)) };
-        let fits_neg = if !signed {
-            true
-        } else if bits >= 64 {
+        let fits_pos = if bits >= 64 {
             true
         } else {
-            value >= -(1i64 << (bits - 1))
+            value < (1i64 << (bits - 1))
         };
+        let fits_neg = !signed || bits >= 64 || value >= -(1i64 << (bits - 1));
         if fits_pos && fits_neg {
             break;
         }
@@ -165,9 +171,30 @@ mod tests {
         let encoded = encode(&segments);
         let runs = parse(&encoded).expect("parse");
         assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0], DataRun { vcn: 0, lcn: Some(4), length: 2 });
-        assert_eq!(runs[1], DataRun { vcn: 2, lcn: None, length: 3 });
-        assert_eq!(runs[2], DataRun { vcn: 5, lcn: Some(20), length: 5 });
+        assert_eq!(
+            runs[0],
+            DataRun {
+                vcn: 0,
+                lcn: Some(4),
+                length: 2
+            }
+        );
+        assert_eq!(
+            runs[1],
+            DataRun {
+                vcn: 2,
+                lcn: None,
+                length: 3
+            }
+        );
+        assert_eq!(
+            runs[2],
+            DataRun {
+                vcn: 5,
+                lcn: Some(20),
+                length: 5
+            }
+        );
         assert_eq!(total_clusters(&runs), 10);
     }
 

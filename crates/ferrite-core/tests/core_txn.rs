@@ -4,14 +4,14 @@
 //! says so (INV-2/INV-3). These tests interrupt the transaction at the only place that matters —
 //! between "log prepared" and "log committed" — and check that the volume is still the old one.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::txn::{ReplayReport, Wal};
 use ferrite_core::volume::WritePolicy;
-use ferrite_core::{verify, Error, Result, Volume};
+use ferrite_core::{Error, Result, Volume, verify};
 
 mod support;
 
@@ -25,7 +25,11 @@ struct FailingDevice {
 
 impl FailingDevice {
     fn new(bytes: Vec<u8>, fail_after: usize) -> Self {
-        Self { inner: MemDevice::new(bytes), writes: AtomicUsize::new(0), fail_after }
+        Self {
+            inner: MemDevice::new(bytes),
+            writes: AtomicUsize::new(0),
+            fail_after,
+        }
     }
 }
 
@@ -81,15 +85,25 @@ fn t_401_all_metadata_goes_through_wal() {
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     {
         let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
-        let err = vol.set_dirty(true).err().expect("apply must fail");
-        assert!(matches!(err, Error::Io(_)), "expected I/O failure, got {err:?}");
+        let err = vol.set_dirty(true).expect_err("apply must fail");
+        assert!(
+            matches!(err, Error::Io(_)),
+            "expected I/O failure, got {err:?}"
+        );
     }
     // Reopen: the log still holds the before-image, so the volume is the old one again.
     let dev = Arc::new(MemDevice::new(original.clone()));
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
-    assert!(!vol.info().expect("info").dirty, "interrupted mutation must leave the old state");
-    assert_eq!(dev.snapshot(), original, "the volume must be byte-identical to its before-state");
+    assert!(
+        !vol.info().expect("info").dirty,
+        "interrupted mutation must leave the old state"
+    );
+    assert_eq!(
+        dev.snapshot(),
+        original,
+        "the volume must be byte-identical to its before-state"
+    );
 
     // (b) committed: the after-image is on disk and the log is empty.
     let dir = wal_dir("t401-commit");
@@ -100,7 +114,10 @@ fn t_401_all_metadata_goes_through_wal() {
     assert!(vol.info().expect("info").dirty);
     drop(vol);
     let after = dev.snapshot();
-    assert_ne!(after, original, "commit must change exactly the record it staged");
+    assert_ne!(
+        after, original,
+        "commit must change exactly the record it staged"
+    );
     assert_eq!(
         std::fs::read_dir(&dir).expect("list wal").count(),
         0,
@@ -142,7 +159,14 @@ fn t_402_dirty_flag_lifecycle() {
 
     // Clean volume to begin with.
     let dev = Arc::new(MemDevice::new(original.clone()));
-    assert!(!Volume::open(dev.clone()).expect("open ro").info().expect("info").dirty, "fixture starts clean");
+    assert!(
+        !Volume::open(dev.clone())
+            .expect("open ro")
+            .info()
+            .expect("info")
+            .dirty,
+        "fixture starts clean"
+    );
 
     // First write sets it.
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
@@ -153,7 +177,10 @@ fn t_402_dirty_flag_lifecycle() {
 
     // A reader that never saw our handle still sees it: the bit is on disk.
     let reader = Volume::open(dev.clone()).expect("reopen ro");
-    assert!(reader.info().expect("info").dirty, "crash must leave the dirty flag set");
+    assert!(
+        reader.info().expect("info").dirty,
+        "crash must leave the dirty flag set"
+    );
     assert!(!reader.is_clean());
     drop(reader);
 
@@ -162,7 +189,10 @@ fn t_402_dirty_flag_lifecycle() {
     let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
     vol.close_clean().expect("clean unmount");
     let reader = Volume::open(dev.clone()).expect("reopen ro");
-    assert!(!reader.info().expect("info").dirty, "clean unmount must clear the flag");
+    assert!(
+        !reader.info().expect("info").dirty,
+        "clean unmount must clear the flag"
+    );
     drop(reader);
 
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
@@ -194,41 +224,70 @@ fn t_407_checkpoint_and_rollback() {
     let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
 
     let ckpt = Checkpoint::open(dir.join("checkpoint"));
-    assert!(ckpt.ensure(&vol).expect("checkpoint"), "first session must write one");
-    assert!(!ckpt.ensure(&vol).expect("checkpoint"), "a second call must not rewrite it");
+    assert!(
+        ckpt.ensure(&vol).expect("checkpoint"),
+        "first session must write one"
+    );
+    assert!(
+        !ckpt.ensure(&vol).expect("checkpoint"),
+        "a second call must not rewrite it"
+    );
 
     vol.set_dirty(true).expect("first write");
 
     // Damage that bypasses the log entirely: a boot sector full of 0xFF.
     dev.write_at(0, &[0xFFu8; 512]).expect("smash");
     drop(vol);
-    assert!(Volume::open(dev.clone()).is_err(), "a smashed boot sector must not mount");
+    assert!(
+        Volume::open(dev.clone()).is_err(),
+        "a smashed boot sector must not mount"
+    );
 
     let report = ckpt.restore(dev.as_ref()).expect("rollback");
     assert!(report.boot_bytes > 0 && report.mft_bytes > 0 && report.bitmap_bytes > 0);
-    assert_eq!(dev.snapshot(), original, "rollback must reproduce the pre-session metadata");
+    assert_eq!(
+        dev.snapshot(),
+        original,
+        "rollback must reproduce the pre-session metadata"
+    );
 
     let vol = Volume::open(dev.clone()).expect("mount after rollback");
-    assert!(vol.verify_basic().is_empty(), "a rolled-back volume must verify clean: {:?}", vol.verify_basic());
-    assert!(!vol.info().expect("info").dirty, "rollback also reverts the dirty flag");
+    assert!(
+        vol.verify_basic().is_empty(),
+        "a rolled-back volume must verify clean: {:?}",
+        vol.verify_basic()
+    );
+    assert!(
+        !vol.info().expect("info").dirty,
+        "rollback also reverts the dirty flag"
+    );
 }
 
 /// T-403: content in `$LogFile` means Windows owes us a replay. We refuse to write, the override
 /// is recorded in the session log, and not one byte of `$LogFile` is ever touched.
 #[test]
 fn t_403_logfile_guard_never_truncates() {
-    use ferrite_core::attr::{Value, ATTR_DATA};
+    use ferrite_core::attr::{ATTR_DATA, Value};
 
-    let img = mkfs::build(&ImageOptions { busy_logfile: true, ..ImageOptions::default() })
-        .expect("busy fixture builds");
+    let img = mkfs::build(&ImageOptions {
+        busy_logfile: true,
+        ..ImageOptions::default()
+    })
+    .expect("busy fixture builds");
 
     // Locate the logfile's extents from the read-only view so we can hash exactly them.
     let ro = Volume::open(Arc::new(MemDevice::new(img.clone()))).expect("open ro");
     let info = ro.info().expect("info");
-    assert!(info.logfile_size > 0, "fixture must have a non-empty $LogFile");
+    assert!(
+        info.logfile_size > 0,
+        "fixture must have a non-empty $LogFile"
+    );
     let cs = info.cluster_size as u64;
     let rec = ro.record(2).expect("$LogFile record");
-    let data = rec.attr(ATTR_DATA).expect("attr").expect("$LogFile has $DATA");
+    let data = rec
+        .attr(ATTR_DATA)
+        .expect("attr")
+        .expect("$LogFile has $DATA");
     let runs = match &data.value {
         Value::NonResident(nr) => nr.runs.clone(),
         Value::Resident(_) => panic!("fixture logfile must be non-resident"),
@@ -257,7 +316,10 @@ fn t_403_logfile_guard_never_truncates() {
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     match Volume::open_rw(dev.clone(), wal) {
         Err(Error::Refused(reason)) => {
-            assert!(reason.contains("$LogFile"), "reason must name the logfile: {reason}");
+            assert!(
+                reason.contains("$LogFile"),
+                "reason must name the logfile: {reason}"
+            );
         }
         Ok(_) => panic!("expected a refusal, got a mounted volume"),
         Err(e) => panic!("expected Error::Refused, got {e:?}"),
@@ -269,7 +331,10 @@ fn t_403_logfile_guard_never_truncates() {
     let vol = Volume::open_rw_with_policy(
         dev.clone(),
         wal.clone(),
-        WritePolicy { allow_busy_logfile: true, ..WritePolicy::default() },
+        WritePolicy {
+            allow_busy_logfile: true,
+            ..WritePolicy::default()
+        },
     )
     .expect("override mounts");
     vol.set_dirty(true).expect("first write");
@@ -282,7 +347,11 @@ fn t_403_logfile_guard_never_truncates() {
     );
 
     let after = dev.snapshot();
-    assert_eq!(logfile_bytes(&after), before, "$LogFile bytes must be untouched");
+    assert_eq!(
+        logfile_bytes(&after),
+        before,
+        "$LogFile bytes must be untouched"
+    );
 
     // The only bytes that changed are inside one record (the dirty flag).
     let changed = after.iter().zip(img.iter()).filter(|(a, b)| a != b).count();
@@ -340,9 +409,14 @@ fn signature(vol: &Volume) -> (Vec<(String, Vec<u8>)>, u64) {
 /// An image whose root index is still inline (v1 insert path) with enough `$MFT` records free.
 fn mutable_image() -> Vec<u8> {
     use ferrite_core::mkfs::Node;
-    let filler: Vec<Node> = (0..40).map(|i| Node::file(&format!("f{i:03}.dat"), "x")).collect();
-    mkfs::build(&ImageOptions { tree: vec![Node::dir("filler", filler)], ..ImageOptions::default() })
-        .expect("image builds")
+    let filler: Vec<Node> = (0..40)
+        .map(|i| Node::file(&format!("f{i:03}.dat"), "x"))
+        .collect();
+    mkfs::build(&ImageOptions {
+        tree: vec![Node::dir("filler", filler)],
+        ..ImageOptions::default()
+    })
+    .expect("image builds")
 }
 
 /// T-404: cut the power at every write barrier of a create/append/truncate/unlink workload.
@@ -383,7 +457,10 @@ fn t_404_crash_replay_three_state() {
         drop(vol);
         counting.writes.load(Ordering::SeqCst)
     };
-    assert!(total_writes >= 5, "the workload must cross several barriers, got {total_writes}");
+    assert!(
+        total_writes >= 5,
+        "the workload must cross several barriers, got {total_writes}"
+    );
 
     for crash_at in 0..=total_writes {
         // Fresh volume, fresh log, power cut after `crash_at` device writes.
@@ -391,7 +468,9 @@ fn t_404_crash_replay_three_state() {
         let dev = Arc::new(FailingDevice::new(original.clone(), crash_at));
         {
             let wal = Arc::new(Wal::open(&dir).expect("wal"));
-            let Ok(vol) = Volume::open_rw(dev.clone(), wal) else { continue };
+            let Ok(vol) = Volume::open_rw(dev.clone(), wal) else {
+                continue;
+            };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 workload(&vol);
             }));
@@ -440,7 +519,10 @@ impl VolatileDevice {
 
     /// The bytes that would survive a power cut right now.
     fn powered_off(&self) -> Vec<u8> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.disk.snapshot()
     }
 }
@@ -509,15 +591,22 @@ fn t_306_durability_barriers() {
     let w = Writer::new(&vol);
 
     // Write, then ask for the barrier the way a client's fsync does.
-    w.create_file("", "durable.bin", b"first version").expect("create");
+    w.create_file("", "durable.bin", b"first version")
+        .expect("create");
     vol.sync().expect("explicit fsync");
 
     // Power cut: the buffer is gone.
     let after_fsync = dev.powered_off();
     {
         let vol = Volume::open(Arc::new(MemDevice::new(after_fsync.clone()))).expect("remount");
-        assert_eq!(vol.read_file("durable.bin").expect("read"), b"first version");
-        assert!(verify::verify_deep(&vol).is_empty(), "a synced volume must verify clean");
+        assert_eq!(
+            vol.read_file("durable.bin").expect("read"),
+            b"first version"
+        );
+        assert!(
+            verify::verify_deep(&vol).is_empty(),
+            "a synced volume must verify clean"
+        );
     }
 
     // A device that drops flushes must leave the old bytes — not half of them — and must still
@@ -527,12 +616,16 @@ fn t_306_durability_barriers() {
     let wal2 = Arc::new(Wal::open(wal_dir("durable-3")).expect("wal"));
     let vol2 = Volume::open_rw(dev2.clone(), wal2.clone()).expect("open rw");
     let w3 = Writer::new(&vol2);
-    w3.append("durable.bin", b" lost update").expect("append onto volatile cache");
+    w3.append("durable.bin", b" lost update")
+        .expect("append onto volatile cache");
     vol2.sync().expect("fsync that the hardware ignored");
     let survived = dev2.powered_off();
     let vol3 = Volume::open(Arc::new(MemDevice::new(survived))).expect("remount after loss");
     let content = vol3.read_file("durable.bin").expect("read");
-    assert_eq!(content, b"first version", "an unsynced write must not appear");
+    assert_eq!(
+        content, b"first version",
+        "an unsynced write must not appear"
+    );
     assert!(
         verify::verify_deep(&vol3).is_empty(),
         "a volume that lost an unflushed write must still be structurally sound"
@@ -550,8 +643,10 @@ fn t_408_fail_stop_readonly() {
     let wal = Arc::new(Wal::open(wal_dir("failstop")).expect("wal"));
     let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
     let w = Writer::new(&vol);
-    w.create_file("", "target.bin", b"hello fail-stop").expect("create");
-    w.append("target.bin", b"!").expect("append before the fault");
+    w.create_file("", "target.bin", b"hello fail-stop")
+        .expect("create");
+    w.append("target.bin", b"!")
+        .expect("append before the fault");
     assert!(!vol.is_fail_stopped());
 
     // Corrupt the file's own record behind the handle's back: its signature is gone, so the next
@@ -565,20 +660,43 @@ fn t_408_fail_stop_readonly() {
     let err = w.append("target.bin", b"more").expect_err("must refuse");
     assert_eq!(err.errno(), 5, "fail-stop is EIO: {err}");
     assert!(matches!(err, Error::Fault { .. }), "{err}");
-    assert!(vol.is_fail_stopped(), "a corruption seen by a write must stop the handle");
+    assert!(
+        vol.is_fail_stopped(),
+        "a corruption seen by a write must stop the handle"
+    );
     let (code, detail) = vol.fault().expect("fault recorded");
-    assert_eq!(code, "record magic is not FILE", "the surfaced code names the defect: {detail}");
+    assert_eq!(
+        code, "record magic is not FILE",
+        "the surfaced code names the defect: {detail}"
+    );
 
     // Every later write is refused up front, and writes nothing.
     let after_fault = dev.snapshot();
-    for attempt in [w.create_file("", "other.bin", b"x").map(|_| ()), w.unlink("target.bin"), w.truncate("target.bin", 0)] {
+    for attempt in [
+        w.create_file("", "other.bin", b"x").map(|_| ()),
+        w.unlink("target.bin"),
+        w.truncate("target.bin", 0),
+    ] {
         let e = attempt.expect_err("fail-stopped handle must refuse writes");
-        assert!(matches!(e, Error::Fault { .. }), "sticky fault, not a fresh error: {e}");
+        assert!(
+            matches!(e, Error::Fault { .. }),
+            "sticky fault, not a fresh error: {e}"
+        );
         assert_eq!(e.errno(), 5);
     }
-    assert_eq!(dev.snapshot(), after_fault, "a fail-stopped handle must not touch the disk");
+    assert_eq!(
+        dev.snapshot(),
+        after_fault,
+        "a fail-stopped handle must not touch the disk"
+    );
 
     // Reads still serve what is still trustworthy: the directory index and volume metadata.
-    assert!(vol.lookup("target.bin").is_ok(), "lookup is a read and keeps working");
-    assert_eq!(vol.info().expect("info").label.as_deref(), Some("FerriteTest"));
+    assert!(
+        vol.lookup("target.bin").is_ok(),
+        "lookup is a read and keeps working"
+    );
+    assert_eq!(
+        vol.info().expect("info").label.as_deref(),
+        Some("FerriteTest")
+    );
 }

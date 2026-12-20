@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use ferrite_core::Volume;
 use ferrite_core::blockdev::MemDevice;
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::name;
 use ferrite_core::txn::Wal;
-use ferrite_core::Volume;
 
 fn wal_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -53,9 +53,17 @@ fn t_506_nonlatin_names_roundtrip() {
     // Read-only: the names come back exactly as written, in both string and code-unit form.
     {
         let vol = Volume::open(Arc::new(MemDevice::new(original.clone()))).expect("open ro");
-        let listed: Vec<String> = vol.list("/").expect("list").into_iter().map(|e| e.name).collect();
+        let listed: Vec<String> = vol
+            .list("/")
+            .expect("list")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         for (name, _) in NAMES {
-            assert!(listed.iter().any(|n| n == name), "{name:?} missing from {listed:?}");
+            assert!(
+                listed.iter().any(|n| n == name),
+                "{name:?} missing from {listed:?}"
+            );
             let entry = vol.lookup(name).expect("lookup");
             assert_eq!(
                 entry.name_units,
@@ -63,7 +71,11 @@ fn t_506_nonlatin_names_roundtrip() {
                 "{name:?} changed shape through the index"
             );
             let body = NAMES.iter().find(|(n, _)| n == name).expect("body").1;
-            assert_eq!(vol.read_file(name).expect("read"), body.as_bytes(), "{name:?} contents");
+            assert_eq!(
+                vol.read_file(name).expect("read"),
+                body.as_bytes(),
+                "{name:?} contents"
+            );
         }
     }
 
@@ -84,31 +96,51 @@ fn t_506_nonlatin_names_roundtrip() {
         }
 
         // Rename a Cyrillic name to a CJK one: both sides are non-ASCII.
-        vol.rename("/sub/кириллица.txt", "/sub/改名.txt").expect("rename across scripts");
-        assert_eq!(vol.read_file("/sub/改名.txt").expect("read renamed"), b"cyrillic-0");
-        assert!(matches!(vol.lookup("/sub/кириллица.txt"), Err(ferrite_core::Error::NotFound)));
+        vol.rename("/sub/кириллица.txt", "/sub/改名.txt")
+            .expect("rename across scripts");
+        assert_eq!(
+            vol.read_file("/sub/改名.txt").expect("read renamed"),
+            b"cyrillic-0"
+        );
+        assert!(matches!(
+            vol.lookup("/sub/кириллица.txt"),
+            Err(ferrite_core::Error::NotFound)
+        ));
 
         // Case-insensitive lookup works within a script, and never confuses scripts.
         assert!(vol.lookup("/sub/МАЛФА").is_err());
         assert!(vol.lookup(&format!("/sub/{}", NAMES[4].0)).is_ok());
 
-        assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+        assert!(
+            ferrite_core::verify::verify_deep(&vol).is_empty(),
+            "volume verifies"
+        );
         vol.set_dirty(false).expect("clean unmount");
     }
 
     // Cold remount: the same code units, not a lossy re-encoding.
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
     let listed = vol.list("/sub").expect("list sub");
-    assert_eq!(listed.len(), NAMES.len(), "one entry per script, nothing split or merged");
+    assert_eq!(
+        listed.len(),
+        NAMES.len(),
+        "one entry per script, nothing split or merged"
+    );
     for (name, _) in NAMES.iter().skip(1) {
         let entry = listed
             .iter()
             .find(|e| &e.name == name)
             .unwrap_or_else(|| panic!("{name:?} lost through remount: {listed:?}"));
-        assert_eq!(entry.name_units, name::to_storage(name).expect("storage form"));
+        assert_eq!(
+            entry.name_units,
+            name::to_storage(name).expect("storage form")
+        );
     }
     assert!(listed.iter().any(|e| e.name == "改名.txt"));
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "remounted volume verifies"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -130,58 +162,89 @@ fn t_204_namespace_ops_leave_no_leaks() {
     {
         let wal = Arc::new(Wal::open(&dir).expect("wal"));
         let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
-        let records_before = {
-            let used = (16..vol.info().expect("info").record_capacity)
-                .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
-                .count();
-            used
-        };
+        let records_before = (16..vol.info().expect("info").record_capacity)
+            .filter(|n| {
+                vol.mft_record_raw(*n)
+                    .map(|r| r[0x16] & 1 == 1)
+                    .unwrap_or(false)
+            })
+            .count();
 
         // 1. Same directory.
-        vol.rename("/keep.txt", "/kept.txt").expect("same-dir rename");
+        vol.rename("/keep.txt", "/kept.txt")
+            .expect("same-dir rename");
         assert_eq!(vol.read_file("/kept.txt").expect("read"), b"keep");
         assert!(vol.lookup("/keep.txt").is_err(), "old name must be gone");
 
         // 2. Case only — the stored name changes, the data does not.
-        vol.rename("/kept.txt", "/KEPT.TXT").expect("case-only rename");
+        vol.rename("/kept.txt", "/KEPT.TXT")
+            .expect("case-only rename");
         let stored = vol.lookup("/KEPT.TXT").expect("lookup");
         assert_eq!(stored.name, "KEPT.TXT", "stored case is the new one");
-        assert_eq!(vol.read_file("/kept.txt").expect("case-insensitive lookup"), b"keep");
+        assert_eq!(
+            vol.read_file("/kept.txt").expect("case-insensitive lookup"),
+            b"keep"
+        );
 
         // 3. Across directories, twice, and back.
-        vol.rename("/move.txt", "/left/moved.txt").expect("move into left");
-        assert_eq!(vol.read_file("/left/moved.txt").expect("read"), b"movable body");
+        vol.rename("/move.txt", "/left/moved.txt")
+            .expect("move into left");
+        assert_eq!(
+            vol.read_file("/left/moved.txt").expect("read"),
+            b"movable body"
+        );
         assert!(vol.lookup("/move.txt").is_err());
-        vol.rename("/left/moved.txt", "/right/moved.txt").expect("move into right");
-        assert_eq!(vol.read_file("/right/moved.txt").expect("read"), b"movable body");
+        vol.rename("/left/moved.txt", "/right/moved.txt")
+            .expect("move into right");
+        assert_eq!(
+            vol.read_file("/right/moved.txt").expect("read"),
+            b"movable body"
+        );
         assert!(vol.list("/left").expect("list left").is_empty());
-        vol.rename("/right/moved.txt", "/moved.txt").expect("move back to root");
+        vol.rename("/right/moved.txt", "/moved.txt")
+            .expect("move back to root");
 
         // 4. Onto an existing file: the destination is replaced, its clusters come back, and its
         //    record is freed — one atomic step, no window where both names exist (F-204).
-        vol.create_file("/", "victim.txt", b"doomed content").expect("victim");
+        vol.create_file("/", "victim.txt", b"doomed content")
+            .expect("victim");
         let victim_record = vol.lookup("/victim.txt").expect("lookup victim").record;
         let used_before = (16..vol.info().expect("info").record_capacity)
-            .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
+            .filter(|n| {
+                vol.mft_record_raw(*n)
+                    .map(|r| r[0x16] & 1 == 1)
+                    .unwrap_or(false)
+            })
             .count();
         vol.rename("/moved.txt", "/victim.txt").expect("replace");
         assert_eq!(vol.read_file("/victim.txt").expect("read"), b"movable body");
         assert!(vol.lookup("/moved.txt").is_err(), "the source name is gone");
-        assert_eq!(
+        assert!(
             vol.lookup("/victim.txt").expect("lookup").record != victim_record,
-            true,
             "the surviving name belongs to the renamed record, not the replaced one"
         );
         let used_after = (16..vol.info().expect("info").record_capacity)
-            .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
+            .filter(|n| {
+                vol.mft_record_raw(*n)
+                    .map(|r| r[0x16] & 1 == 1)
+                    .unwrap_or(false)
+            })
             .count();
-        assert!(used_after < used_before, "replacing a file must give its record back");
+        assert!(
+            used_after < used_before,
+            "replacing a file must give its record back"
+        );
 
         // Replace across directories, the harder shape: the entry leaves one index and lands in
         // another while the old occupant's entry disappears.
-        vol.create_file("/left", "occupied.txt", b"left side victim").expect("create");
-        vol.rename("/victim.txt", "/left/occupied.txt").expect("replace across dirs");
-        assert_eq!(vol.read_file("/left/occupied.txt").expect("read"), b"movable body");
+        vol.create_file("/left", "occupied.txt", b"left side victim")
+            .expect("create");
+        vol.rename("/victim.txt", "/left/occupied.txt")
+            .expect("replace across dirs");
+        assert_eq!(
+            vol.read_file("/left/occupied.txt").expect("read"),
+            b"movable body"
+        );
         assert!(vol.lookup("/victim.txt").is_err());
 
         // 5. Refusals: onto a directory, into a missing directory, and moving a directory into
@@ -198,22 +261,53 @@ fn t_204_namespace_ops_leave_no_leaks() {
             vol.rename("/left", "/left/inner"),
             Err(ferrite_core::Error::InvalidArg(_))
         ));
-        assert_eq!(vol.read_file("/left/occupied.txt").expect("still there"), b"movable body");
+        assert_eq!(
+            vol.read_file("/left/occupied.txt").expect("still there"),
+            b"movable body"
+        );
 
         // 5. No record or cluster drift: renames must not leak `$MFT` slots.
         let records_after = (16..vol.info().expect("info").record_capacity)
-            .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
+            .filter(|n| {
+                vol.mft_record_raw(*n)
+                    .map(|r| r[0x16] & 1 == 1)
+                    .unwrap_or(false)
+            })
             .count();
-        assert_eq!(records_after, records_before, "renames must not allocate records");
-        assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+        assert_eq!(
+            records_after, records_before,
+            "renames must not allocate records"
+        );
+        assert!(
+            ferrite_core::verify::verify_deep(&vol).is_empty(),
+            "volume verifies"
+        );
         vol.set_dirty(false).expect("clean unmount");
     }
 
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
-    let names: Vec<String> = vol.list("/").expect("list").into_iter().map(|e| e.name).collect();
-    assert_eq!(names, vec!["KEPT.TXT".to_string(), "left".to_string(), "right".to_string()]);
-    assert_eq!(vol.read_file("/left/occupied.txt").expect("read"), b"movable body");
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    let names: Vec<String> = vol
+        .list("/")
+        .expect("list")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "KEPT.TXT".to_string(),
+            "left".to_string(),
+            "right".to_string()
+        ]
+    );
+    assert_eq!(
+        vol.read_file("/left/occupied.txt").expect("read"),
+        b"movable body"
+    );
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "remounted volume verifies"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -225,7 +319,10 @@ fn rss_kib() -> u64 {
         .args(["-o", "rss=", "-p", &pid])
         .output()
         .expect("ps");
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
 }
 
 /// T-210 / F-210: a large directory enumerates in batches — every name exactly once across
@@ -310,5 +407,8 @@ fn t_210_large_dir_streaming_enum() {
         after.saturating_sub(baseline)
     );
 
-    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies"
+    );
 }

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::attr::{Value, ATTR_DATA, ATTR_FILE_NAME};
+use crate::attr::{ATTR_DATA, ATTR_FILE_NAME, Value};
 use crate::error::Result;
 use crate::runlist::{self, DataRun};
 use crate::volume::Volume;
@@ -45,7 +45,11 @@ pub struct Finding {
 
 impl Finding {
     fn new(code: u32, class: Class, detail: impl Into<String>) -> Self {
-        Self { code, class, detail: detail.into() }
+        Self {
+            code,
+            class,
+            detail: detail.into(),
+        }
     }
 }
 
@@ -92,7 +96,10 @@ pub fn check_runs(
             out.push(Finding::new(
                 RUNS_NOT_DENSE,
                 Class::Runlist,
-                format!("run starts at VCN {} but {} was expected", r.vcn, expect_vcn),
+                format!(
+                    "run starts at VCN {} but {} was expected",
+                    r.vcn, expect_vcn
+                ),
             ));
         }
         expect_vcn = r.vcn + r.length;
@@ -101,7 +108,10 @@ pub fn check_runs(
                 out.push(Finding::new(
                     RUNS_OUT_OF_RANGE,
                     Class::Runlist,
-                    format!("run covers clusters {lcn}..{} past the volume end ({cluster_count})", lcn + r.length),
+                    format!(
+                        "run covers clusters {lcn}..{} past the volume end ({cluster_count})",
+                        lcn + r.length
+                    ),
                 ));
             }
         }
@@ -163,7 +173,9 @@ fn reachable(vol: &Volume) -> HashSet<u64> {
     let mut stack = vec![vol.root_record()];
     seen.insert(vol.root_record());
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = vol.list_entries(dir) else { continue };
+        let Ok(entries) = vol.list_entries(dir) else {
+            continue;
+        };
         for e in entries {
             if seen.insert(e.record) && e.is_dir {
                 stack.push(e.record);
@@ -179,7 +191,11 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
     let info = match vol.info() {
         Ok(i) => i,
         Err(e) => {
-            out.push(Finding::new(BOOT_GEOMETRY, Class::Boot, format!("$Volume unreadable: {e}")));
+            out.push(Finding::new(
+                BOOT_GEOMETRY,
+                Class::Boot,
+                format!("$Volume unreadable: {e}"),
+            ));
             return out;
         }
     };
@@ -191,17 +207,28 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         out.push(Finding::new(
             BOOT_GEOMETRY,
             Class::Boot,
-            format!("sector size {} is not a valid power of two", info.bytes_per_sector),
+            format!(
+                "sector size {} is not a valid power of two",
+                info.bytes_per_sector
+            ),
         ));
     }
     if cluster_count == 0 || info.mft_record_size == 0 {
-        out.push(Finding::new(BOOT_GEOMETRY, Class::Boot, "volume geometry is degenerate"));
+        out.push(Finding::new(
+            BOOT_GEOMETRY,
+            Class::Boot,
+            "volume geometry is degenerate",
+        ));
     }
-    if cluster_count != 0 && (info.mft_lcn >= cluster_count || info.mft_mirror_lcn >= cluster_count) {
+    if cluster_count != 0 && (info.mft_lcn >= cluster_count || info.mft_mirror_lcn >= cluster_count)
+    {
         out.push(Finding::new(
             BOOT_MFT_POINTER,
             Class::Boot,
-            format!("$MFT at {} or $MFTMirr at {} lies past the volume", info.mft_lcn, info.mft_mirror_lcn),
+            format!(
+                "$MFT at {} or $MFTMirr at {} lies past the volume",
+                info.mft_lcn, info.mft_mirror_lcn
+            ),
         ));
     }
 
@@ -267,7 +294,11 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
                     claim(&mut owner, &nr.runs, n, cluster_count, &mut out);
                     continue;
                 }
-                let alloc = if nr.alloc_size == 0 { nr.data_size } else { nr.alloc_size };
+                let alloc = if nr.alloc_size == 0 {
+                    nr.data_size
+                } else {
+                    nr.alloc_size
+                };
                 out.extend(check_runs(&nr.runs, cluster_count, alloc, nr.data_size, cs));
                 claim(&mut owner, &nr.runs, n, cluster_count, &mut out);
             }
@@ -299,21 +330,34 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
                 }
             }
         }
-        Err(e) => out.push(Finding::new(BITMAP_LEAK, Class::Bitmap, format!("$Bitmap unreadable: {e}"))),
+        Err(e) => out.push(Finding::new(
+            BITMAP_LEAK,
+            Class::Bitmap,
+            format!("$Bitmap unreadable: {e}"),
+        )),
     }
 
     // `$UpCase` must be the full 64 KiB table and must fold ASCII.
     let up = vol.upcase();
-    match vol.record(10).map(|r| r.attr(ATTR_DATA).map(|a| a.map(|a| a.stream_size()))) {
+    match vol
+        .record(10)
+        .map(|r| r.attr(ATTR_DATA).map(|a| a.map(|a| a.stream_size())))
+    {
         Ok(Ok(Some(size))) if size != 0x20_000 => out.push(Finding::new(
             UPCASE_SIZE,
             Class::Upcase,
             format!("$UpCase holds {size} bytes, expected 65536"),
         )),
-        Ok(Ok(None)) => out.push(Finding::new(UPCASE_SIZE, Class::Upcase, "$UpCase has no $DATA")),
-        Ok(Err(e)) | Err(e) => {
-            out.push(Finding::new(UPCASE_SIZE, Class::Upcase, format!("$UpCase unreadable: {e}")))
-        }
+        Ok(Ok(None)) => out.push(Finding::new(
+            UPCASE_SIZE,
+            Class::Upcase,
+            "$UpCase has no $DATA",
+        )),
+        Ok(Err(e)) | Err(e) => out.push(Finding::new(
+            UPCASE_SIZE,
+            Class::Upcase,
+            format!("$UpCase unreadable: {e}"),
+        )),
         _ => {}
     }
     if up.fold(b'a' as u16) != b'A' as u16 || up.fold(b'Z' as u16) != b'Z' as u16 {
@@ -351,7 +395,11 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         ));
     }
     if info.dirty {
-        out.push(Finding::new(JOURNAL_DIRTY, Class::Journal, "volume dirty flag is set"));
+        out.push(Finding::new(
+            JOURNAL_DIRTY,
+            Class::Journal,
+            "volume dirty flag is set",
+        ));
     }
 
     out
@@ -364,11 +412,18 @@ pub fn verify_device(dev: std::sync::Arc<dyn crate::blockdev::BlockDevice>) -> V
         Ok(vol) => verify_deep(&vol),
         Err(e) => {
             let mut head = [0u8; crate::boot::BOOT_SECTOR_SIZE];
-            let signature_ok = dev.read_at(0, &mut head).is_ok()
-                && head[510] == 0x55
-                && head[511] == 0xAA;
-            let code = if signature_ok { BOOT_GEOMETRY } else { BOOT_SIGNATURE };
-            vec![Finding::new(code, Class::Boot, format!("volume cannot be opened: {e}"))]
+            let signature_ok =
+                dev.read_at(0, &mut head).is_ok() && head[510] == 0x55 && head[511] == 0xAA;
+            let code = if signature_ok {
+                BOOT_GEOMETRY
+            } else {
+                BOOT_SIGNATURE
+            };
+            vec![Finding::new(
+                code,
+                Class::Boot,
+                format!("volume cannot be opened: {e}"),
+            )]
         }
     }
 }
@@ -381,8 +436,12 @@ pub fn is_blocking(f: &Finding) -> bool {
 /// A record's `$FILE_NAME` must point at a record that exists.
 pub fn check_file_name_parent(vol: &Volume, record: u64) -> Result<Option<Finding>> {
     let rec = vol.record(record)?;
-    let Some(attr) = rec.attr(ATTR_FILE_NAME)? else { return Ok(None) };
-    let Value::Resident(v) = attr.value else { return Ok(None) };
+    let Some(attr) = rec.attr(ATTR_FILE_NAME)? else {
+        return Ok(None);
+    };
+    let Value::Resident(v) = attr.value else {
+        return Ok(None);
+    };
     if v.len() < 8 {
         return Ok(Some(Finding::new(
             RECORD_UNREADABLE,
@@ -390,7 +449,8 @@ pub fn check_file_name_parent(vol: &Volume, record: u64) -> Result<Option<Findin
             format!("record {record} has a truncated $FILE_NAME"),
         )));
     }
-    let parent = u64::from_le_bytes(v[0..8].try_into().expect("parent ref")) & 0x0000_FFFF_FFFF_FFFF;
+    let parent =
+        u64::from_le_bytes(v[0..8].try_into().expect("parent ref")) & 0x0000_FFFF_FFFF_FFFF;
     if parent >= vol.info()?.record_capacity {
         return Ok(Some(Finding::new(
             RECORD_UNREADABLE,

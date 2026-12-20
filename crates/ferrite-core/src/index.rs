@@ -24,7 +24,10 @@ pub struct IndexEntry {
 /// `header_off` is where the index header starts (0x10 for root, 0x18 for INDX).
 pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
     let get_u16 = |o: usize| -> Result<u16> {
-        block.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or(Error::Corrupt("index header truncated"))
+        block
+            .get(o..o + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .ok_or(Error::Corrupt("index header truncated"))
     };
     let get_u32 = |o: usize| -> Result<u32> {
         block
@@ -50,7 +53,9 @@ pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
             return Err(Error::Corrupt("index entry truncated"));
         }
         let file_ref = u64::from_le_bytes(
-            block[pos..pos + 8].try_into().map_err(|_| Error::Corrupt("index entry"))?,
+            block[pos..pos + 8]
+                .try_into()
+                .map_err(|_| Error::Corrupt("index entry"))?,
         ) & 0x0000_FFFF_FFFF_FFFF;
         let entry_len = get_u16(pos + 8)? as usize;
         let key_len = get_u16(pos + 10)? as usize;
@@ -68,12 +73,19 @@ pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
         if is_last {
             let child_vcn = if has_child && pos + 16 + 8 <= end {
                 Some(u64::from_le_bytes(
-                    block[pos + 16..pos + 24].try_into().map_err(|_| Error::Corrupt("child vcn"))?,
+                    block[pos + 16..pos + 24]
+                        .try_into()
+                        .map_err(|_| Error::Corrupt("child vcn"))?,
                 ))
             } else {
                 None
             };
-            out.push(IndexEntry { file_ref, name: zero_name(), child_vcn, is_last: true });
+            out.push(IndexEntry {
+                file_ref,
+                name: zero_name(),
+                child_vcn,
+                is_last: true,
+            });
             break;
         }
 
@@ -85,12 +97,19 @@ pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
                 return Err(Error::Corrupt("child vcn out of bounds"));
             }
             Some(u64::from_le_bytes(
-                block[at..at + 8].try_into().map_err(|_| Error::Corrupt("child vcn"))?,
+                block[at..at + 8]
+                    .try_into()
+                    .map_err(|_| Error::Corrupt("child vcn"))?,
             ))
         } else {
             None
         };
-        out.push(IndexEntry { file_ref, name, child_vcn, is_last: false });
+        out.push(IndexEntry {
+            file_ref,
+            name,
+            child_vcn,
+            is_last: false,
+        });
         pos += entry_len;
     }
 
@@ -152,7 +171,10 @@ mod tests {
     #[test]
     fn rejects_bogus_indx_magic() {
         let mut block = vec![0u8; 4096];
-        assert!(matches!(fixup_indx(&mut block, 512), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            fixup_indx(&mut block, 512),
+            Err(Error::Corrupt(_))
+        ));
     }
 
     #[test]

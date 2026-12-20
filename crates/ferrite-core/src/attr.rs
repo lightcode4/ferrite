@@ -114,9 +114,13 @@ pub fn parse_all(buf: &[u8]) -> Result<Vec<Attribute<'_>>> {
         let name = if name_len == 0 {
             None
         } else {
-            let start = off.checked_add(name_off).ok_or(Error::Corrupt("attr name offset"))?;
+            let start = off
+                .checked_add(name_off)
+                .ok_or(Error::Corrupt("attr name offset"))?;
             let end = start + name_len * 2;
-            let raw = buf.get(start..end).ok_or(Error::Corrupt("attr name out of bounds"))?;
+            let raw = buf
+                .get(start..end)
+                .ok_or(Error::Corrupt("attr name out of bounds"))?;
             Some(String::from_utf16_lossy(&utf16_units(raw)))
         };
 
@@ -148,14 +152,22 @@ pub fn parse_all(buf: &[u8]) -> Result<Vec<Attribute<'_>>> {
             let value_len = u32_at(buf, off + 0x10)? as usize;
             let value_off = u16_at(buf, off + 0x14)? as usize;
             let start = off + value_off;
-            let end = start.checked_add(value_len).ok_or(Error::Corrupt("attr value overflow"))?;
+            let end = start
+                .checked_add(value_len)
+                .ok_or(Error::Corrupt("attr value overflow"))?;
             if value_off < 0x18 || end > off + length {
                 return Err(Error::Corrupt("resident value out of bounds"));
             }
             Value::Resident(&buf[start..end])
         };
 
-        out.push(Attribute { type_code, id, flags, name, value });
+        out.push(Attribute {
+            type_code,
+            id,
+            flags,
+            name,
+            value,
+        });
         off += length;
     }
 

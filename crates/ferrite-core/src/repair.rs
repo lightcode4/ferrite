@@ -36,7 +36,11 @@ impl RepairReport {
 /// Reconcile `$Bitmap` with record ownership. Refuses when anything besides the bitmap is wrong.
 pub fn repair_bitmap(vol: &Volume) -> Result<RepairReport> {
     let findings = verify::verify_deep(vol);
-    let mut report = RepairReport { refused: None, changes: Vec::new(), findings_before: findings.len() };
+    let mut report = RepairReport {
+        refused: None,
+        changes: Vec::new(),
+        findings_before: findings.len(),
+    };
 
     // Only bitmap-class findings are ours to fix. Anything structural means "do not touch".
     if let Some(blocking) = findings.iter().find(|f| f.class != Class::Bitmap) {
@@ -62,7 +66,9 @@ pub fn repair_bitmap(vol: &Volume) -> Result<RepairReport> {
             continue;
         }
         for a in rec.attributes()? {
-            let Value::NonResident(nr) = &a.value else { continue };
+            let Value::NonResident(nr) = &a.value else {
+                continue;
+            };
             for r in &nr.runs {
                 let Some(lcn) = r.lcn else { continue };
                 for l in lcn..lcn + r.length {
@@ -129,7 +135,9 @@ pub fn repair_bitmap(vol: &Volume) -> Result<RepairReport> {
 /// Stage the whole `$Bitmap` stream.
 fn write_bitmap(vol: &Volume, bits: &[u8], txn: &mut crate::txn::Txn<'_>) -> Result<()> {
     let rec = vol.record(6)?;
-    let attr = rec.data_attr()?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
+    let attr = rec
+        .data_attr()?
+        .ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
     let cs = vol.cluster_size() as u64;
 
     match &attr.value {

@@ -95,14 +95,19 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
 
     match args[0].as_str() {
         "info" => {
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             let vol = open(path)?;
             let info = vol.info()?;
             if json {
                 println!(
                     "{{\"schema\":{},\"command\":\"info\",\"label\":{},\"serial\":{},\"bytes_per_sector\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"record_capacity\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{}}}",
                     JSON_SCHEMA,
-                    info.label.as_ref().map(|l| json_string(l)).unwrap_or_else(|| "null".to_string()),
+                    info.label
+                        .as_ref()
+                        .map(|l| json_string(l))
+                        .unwrap_or_else(|| "null".to_string()),
                     info.serial,
                     info.bytes_per_sector,
                     info.cluster_size,
@@ -116,21 +121,39 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     info.read_only
                 );
             } else {
-                println!("label:            {}", info.label.unwrap_or_else(|| "(none)".into()));
+                println!(
+                    "label:            {}",
+                    info.label.unwrap_or_else(|| "(none)".into())
+                );
                 println!("serial:           {:#018x}", info.serial);
-                println!("geometry:         {} B sectors, {} B clusters", info.bytes_per_sector, info.cluster_size);
-                println!("size:             {} bytes ({} clusters)", info.size_bytes, info.cluster_count);
+                println!(
+                    "geometry:         {} B sectors, {} B clusters",
+                    info.bytes_per_sector, info.cluster_size
+                );
+                println!(
+                    "size:             {} bytes ({} clusters)",
+                    info.size_bytes, info.cluster_count
+                );
                 println!("$MFT record:      {} bytes", info.mft_record_size);
                 println!("index block:      {} bytes", info.index_block_size);
                 println!("records:          {}", info.record_capacity);
                 println!("dirty:            {}", info.dirty);
                 println!("$LogFile:         {} bytes", info.logfile_size);
-                println!("mode:             {}", if info.read_only { "read-only" } else { "read-write" });
+                println!(
+                    "mode:             {}",
+                    if info.read_only {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    }
+                );
             }
             Ok(EXIT_OK)
         }
         "ls" => {
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             let vol = open(path)?;
             let dir = positional.get(2).map(|s| s.as_str()).unwrap_or("");
             let entries = vol.list(dir)?;
@@ -197,7 +220,9 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         }
         "rollback" => {
             // `ferrite rollback <image> [--wal DIR]` — restore the session checkpoint (F-407).
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             let wal_dir = args
                 .iter()
                 .position(|a| a == "--wal")
@@ -227,12 +252,13 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             Ok(EXIT_OK)
         }
         "verify" => {
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             if deep {
                 // A volume too broken to open is still a finding, not an error: the boot sector
                 // is the first thing a deep verify looks at (F-405).
-                let dev: Arc<dyn BlockDevice> =
-                    Arc::new(FileDevice::open_read_only(path)?);
+                let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
                 let findings = ferrite_core::verify::verify_device(dev);
                 if json {
                     let items: Vec<String> = findings
@@ -256,17 +282,28 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     println!("{path}: clean (deep)");
                 } else {
                     for f in &findings {
-                        println!("{path}: {:#06x} [{}] {}", f.code, f.class.as_str(), f.detail);
+                        println!(
+                            "{path}: {:#06x} [{}] {}",
+                            f.code,
+                            f.class.as_str(),
+                            f.detail
+                        );
                     }
                 }
-                return Ok(if findings.is_empty() { EXIT_OK } else { EXIT_REFUSED });
+                return Ok(if findings.is_empty() {
+                    EXIT_OK
+                } else {
+                    EXIT_REFUSED
+                });
             }
             let vol = open(path)?;
             let findings = vol.verify_basic();
             if json {
                 let items: Vec<String> = findings
                     .iter()
-                    .map(|(code, msg)| format!("{{\"code\":{},\"message\":{}}}", code, json_string(msg)))
+                    .map(|(code, msg)| {
+                        format!("{{\"code\":{},\"message\":{}}}", code, json_string(msg))
+                    })
                     .collect();
                 println!(
                     "{{\"schema\":{},\"command\":\"verify\",\"deep\":false,\"clean\":{},\"findings\":[{}]}}",
@@ -281,11 +318,17 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     println!("{path}: {code:#06x} {msg}");
                 }
             }
-            Ok(if findings.is_empty() { EXIT_OK } else { EXIT_REFUSED })
+            Ok(if findings.is_empty() {
+                EXIT_OK
+            } else {
+                EXIT_REFUSED
+            })
         }
         "repair" => {
             // `ferrite repair <image> [--wal DIR]` — reconcile $Bitmap, refuse anything else (F-406).
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             let wal_dir = args
                 .iter()
                 .position(|a| a == "--wal")
@@ -348,7 +391,9 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         }
         "diag" => {
             // `ferrite diag <image> [-o bundle.zip]` — a support bundle safe to send us (F-505).
-            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
             let wal_dir = args
                 .iter()
                 .position(|a| a == "--wal")
@@ -408,10 +453,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let bytes = ferrite_core::diag::bundle(&entries)?;
             std::fs::write(&out, &bytes)?;
             if json {
-                let names: Vec<String> = entries
-                    .iter()
-                    .map(|e| json_string(&e.name))
-                    .collect();
+                let names: Vec<String> = entries.iter().map(|e| json_string(&e.name)).collect();
                 println!(
                     "{{\"schema\":{},\"command\":\"diag\",\"path\":{},\"bytes\":{},\"entries\":[{}]}}",
                     JSON_SCHEMA,
@@ -420,7 +462,11 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     names.join(",")
                 );
             } else {
-                println!("wrote {out} ({} bytes, {} entries)", bytes.len(), entries.len());
+                println!(
+                    "wrote {out} ({} bytes, {} entries)",
+                    bytes.len(),
+                    entries.len()
+                );
             }
             Ok(EXIT_OK)
         }
@@ -428,7 +474,9 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             if positional.get(1).map(|s| s.as_str()) != Some("create") {
                 return Ok(usage());
             }
-            let Some(out) = positional.get(2) else { return Ok(usage()) };
+            let Some(out) = positional.get(2) else {
+                return Ok(usage());
+            };
             let mut opts = ImageOptions::default();
             let mut i = 0;
             while i < args.len() {
@@ -467,7 +515,10 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     json_string(&opts.label)
                 );
             } else {
-                println!("wrote sparse image {out} ({} bytes declared)", opts.size_bytes);
+                println!(
+                    "wrote sparse image {out} ({} bytes declared)",
+                    opts.size_bytes
+                );
             }
             Ok(EXIT_OK)
         }

@@ -78,7 +78,11 @@ impl UpCase {
                 }
                 None => c,
             };
-            table.push(if folded <= 0xFFFF { folded as u16 } else { c as u16 });
+            table.push(if folded <= 0xFFFF {
+                folded as u16
+            } else {
+                c as u16
+            });
         }
         Self { table }
     }
@@ -115,6 +119,9 @@ mod tests {
 
     #[test]
     fn rejects_short_table() {
-        assert!(matches!(UpCase::from_bytes(&[0u8; 100]), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            UpCase::from_bytes(&[0u8; 100]),
+            Err(Error::Corrupt(_))
+        ));
     }
 }

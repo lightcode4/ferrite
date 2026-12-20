@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use ferrite_core::Volume;
 use ferrite_core::blockdev::{BlockDevice, FileDevice};
 use ferrite_core::mkfs::{self, ImageOptions, Node};
-use ferrite_core::Volume;
 
 struct Fixture {
     path: std::path::PathBuf,
@@ -66,12 +66,21 @@ fn t_101_ro_mount_lists_and_reads_fixture() {
     let root = vol.list("").expect("list root");
     let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
     for expected in ["hello.txt", "readme.TXT", "docs", "many", "emptydir"] {
-        assert!(names.contains(&expected), "root listing missing {expected}: {names:?}");
+        assert!(
+            names.contains(&expected),
+            "root listing missing {expected}: {names:?}"
+        );
     }
 
-    assert_eq!(vol.read_file("hello.txt").expect("read hello"), b"hello from ferrite\n");
+    assert_eq!(
+        vol.read_file("hello.txt").expect("read hello"),
+        b"hello from ferrite\n"
+    );
     assert_eq!(vol.read_file("empty.bin").expect("read empty"), b"");
-    assert_eq!(vol.read_file("docs/spec.md").expect("read nested"), b"# spec\n");
+    assert_eq!(
+        vol.read_file("docs/spec.md").expect("read nested"),
+        b"# spec\n"
+    );
     assert_eq!(
         vol.read_file("12:30 notes.txt").expect("colon name"),
         b"colon in name\n",
@@ -91,7 +100,10 @@ fn t_201_case_fold_uses_volume_upcase() {
     let upper = vol.lookup("README.TXT").expect("uppercase lookup");
     assert_eq!(lower.record, upper.record, "one file, two spellings");
     assert_eq!(lower.name, "readme.TXT", "stored case is preserved");
-    assert_eq!(vol.read_file("ReAdMe.TxT").expect("mixed"), b"case is storage-only\n");
+    assert_eq!(
+        vol.read_file("ReAdMe.TxT").expect("mixed"),
+        b"case is storage-only\n"
+    );
 }
 
 /// T-202: NFC and NFD spellings are distinct files, and neither is rewritten.
@@ -101,11 +113,25 @@ fn t_202_no_unicode_normalization() {
     let vol = fx.open();
 
     let root = vol.list("").expect("list");
-    let nfc = root.iter().find(|e| e.name_units == "caf\u{00E9}.txt".encode_utf16().collect::<Vec<_>>());
-    let nfd = root.iter().find(|e| e.name_units == "cafe\u{0301}.txt".encode_utf16().collect::<Vec<_>>());
-    assert!(nfc.is_some(), "NFC entry must exist with its exact code units");
-    assert!(nfd.is_some(), "NFD entry must exist with its exact code units");
-    assert_ne!(nfc.map(|e| e.record), nfd.map(|e| e.record), "must not be merged");
+    let nfc = root
+        .iter()
+        .find(|e| e.name_units == "caf\u{00E9}.txt".encode_utf16().collect::<Vec<_>>());
+    let nfd = root
+        .iter()
+        .find(|e| e.name_units == "cafe\u{0301}.txt".encode_utf16().collect::<Vec<_>>());
+    assert!(
+        nfc.is_some(),
+        "NFC entry must exist with its exact code units"
+    );
+    assert!(
+        nfd.is_some(),
+        "NFD entry must exist with its exact code units"
+    );
+    assert_ne!(
+        nfc.map(|e| e.record),
+        nfd.map(|e| e.record),
+        "must not be merged"
+    );
 }
 
 /// T-203: 255 UTF-16 units is the ceiling; 256 and illegal characters are refused by the name
@@ -118,7 +144,10 @@ fn t_203_name_limits_and_illegals() {
         Node::file(&long, "long name body"),
         Node::file("12:30 notes.txt", "colon"),
     ];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
     let vol = fx.open();
 
     let entry = vol.lookup(&long).expect("255-unit name must resolve");
@@ -128,7 +157,9 @@ fn t_203_name_limits_and_illegals() {
     // 256 units is rejected by the name policy, not by the builder or the disk.
     let too_long = format!("{}.txt", "n".repeat(252));
     assert_eq!(too_long.encode_utf16().count(), 256);
-    let err = vol.lookup(&too_long).err().expect("256 units must be refused");
+    let err = vol
+        .lookup(&too_long)
+        .expect_err("256 units must be refused");
     assert!(
         matches!(err, ferrite_core::Error::InvalidArg(_)),
         "expected InvalidArg, got {err:?}",
@@ -138,10 +169,16 @@ fn t_203_name_limits_and_illegals() {
     // separator ("a/b" is a traversal, not a name), so the policy is what must reject it.
     use ferrite_core::name;
     for bad in ["a/b", "a\0b", ""] {
-        let err = name::to_storage(bad).err().expect("name policy must refuse");
-        assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "{bad:?} -> {err:?}");
+        let err = name::to_storage(bad).expect_err("name policy must refuse");
+        assert!(
+            matches!(err, ferrite_core::Error::InvalidArg(_)),
+            "{bad:?} -> {err:?}"
+        );
     }
-    assert!(matches!(vol.lookup("a\0b"), Err(ferrite_core::Error::InvalidArg(_))));
+    assert!(matches!(
+        vol.lookup("a\0b"),
+        Err(ferrite_core::Error::InvalidArg(_))
+    ));
 
     // `:` is escaped in storage and decoded on the way out (see also T-101).
     let colon = vol.lookup("12:30 notes.txt").expect("colon name");
@@ -169,7 +206,10 @@ fn t_506_nonlatin_names_roundtrip() {
         .iter()
         .map(|n| Node::file(n, format!("body of {n}\n")))
         .collect();
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
 
     let vol = fx.open();
     for n in names {
@@ -187,9 +227,17 @@ fn t_506_nonlatin_names_roundtrip() {
         );
     }
 
-    let listed: Vec<String> = vol.list("").expect("list").into_iter().map(|e| e.name).collect();
+    let listed: Vec<String> = vol
+        .list("")
+        .expect("list")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
     for n in names {
-        assert!(listed.iter().any(|l| l == n), "listing must include {n}: {listed:?}");
+        assert!(
+            listed.iter().any(|l| l == n),
+            "listing must include {n}: {listed:?}"
+        );
     }
 
     // A remount must show the same bytes: nothing was normalized in between.
@@ -210,25 +258,47 @@ fn t_206_ownership_and_mode_mapping() {
         Node::file("ro.txt", "ro").readonly(),
         Node::dir("sub", vec![Node::file("inner.txt", "inner")]),
     ];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
     let vol = fx.open();
 
     let default = MountOptions::default();
-    assert_eq!(vol.lookup("rw.txt").expect("rw").posix(&default).mode, 0o644);
-    assert_eq!(vol.lookup("ro.txt").expect("ro").posix(&default).mode, 0o444);
+    assert_eq!(
+        vol.lookup("rw.txt").expect("rw").posix(&default).mode,
+        0o644
+    );
+    assert_eq!(
+        vol.lookup("ro.txt").expect("ro").posix(&default).mode,
+        0o444
+    );
     assert_eq!(vol.lookup("sub").expect("sub").posix(&default).mode, 0o755);
-    assert_eq!(vol.lookup("sub/inner.txt").expect("inner").posix(&default).mode, 0o644);
+    assert_eq!(
+        vol.lookup("sub/inner.txt")
+            .expect("inner")
+            .posix(&default)
+            .mode,
+        0o644
+    );
 
     // `-o owner=501:20` changes what is reported, not what is on disk.
     let owner = MountOptions::owner(501, 20);
     let entry = vol.lookup("rw.txt").expect("rw");
     assert_eq!(
         entry.posix(&owner),
-        PosixAttrs { uid: 501, gid: 20, mode: 0o644 },
+        PosixAttrs {
+            uid: 501,
+            gid: 20,
+            mode: 0o644
+        },
     );
 
     // A mode override does not resurrect write permission on a read-only file.
-    let wide = MountOptions { file_mode: 0o666, ..MountOptions::owner(501, 20) };
+    let wide = MountOptions {
+        file_mode: 0o666,
+        ..MountOptions::owner(501, 20)
+    };
     assert_eq!(vol.lookup("rw.txt").expect("rw").posix(&wide).mode, 0o666);
     assert_eq!(vol.lookup("ro.txt").expect("ro").posix(&wide).mode, 0o444);
 }
@@ -242,7 +312,10 @@ fn t_210_large_dir_walk_reads_every_entry() {
         "big",
         names.iter().map(|n| Node::file(n, "x")).collect(),
     )];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
 
     let vol = fx.open();
     let big = vol.lookup("big").expect("big dir");
@@ -258,7 +331,10 @@ fn t_210_large_dir_walk_reads_every_entry() {
         seen += 1;
     }
     assert_eq!(seen, 2000, "every entry must be enumerated");
-    assert!(first.is_some_and(|n| names.contains(&n)), "first entry must be a real name");
+    assert!(
+        first.is_some_and(|n| names.contains(&n)),
+        "first entry must be a real name"
+    );
 
     // Same tree through the eager API, for cross-checking.
     let listed = vol.list("big").expect("list big");
@@ -275,7 +351,10 @@ fn t_210_large_dir_walk_reads_every_entry() {
         .filter(|(_, w)| *w == b"INDX")
         .map(|(i, _)| i)
         .collect();
-    assert!(magics.len() > 3, "2000 entries must span several INDX blocks");
+    assert!(
+        magics.len() > 3,
+        "2000 entries must span several INDX blocks"
+    );
     let last = *magics.last().expect("indx block");
     for b in &mut bytes[last..last + 16] {
         *b ^= 0xFF;
@@ -298,7 +377,10 @@ fn t_210_large_dir_walk_reads_every_entry() {
         }
     }
     let _ = std::fs::remove_file(&broken_path);
-    assert!(oks > 0, "entries before the damaged block must still be delivered");
+    assert!(
+        oks > 0,
+        "entries before the damaged block must still be delivered"
+    );
     assert_eq!(errs, 1, "the walk must stop on the damaged block");
 }
 
@@ -306,12 +388,18 @@ fn t_210_large_dir_walk_reads_every_entry() {
 #[test]
 fn t_301_extents_and_sparse_read() {
     let tree = vec![Node::file("sparse.bin", "TAIL").sparse()];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
     let vol = fx.open();
 
     let data = vol.read_file("sparse.bin").expect("read sparse");
     assert_eq!(data.len(), 2 * 4096 + 4, "2-cluster hole then the data");
-    assert!(data[..2 * 4096].iter().all(|b| *b == 0), "hole must be zeros");
+    assert!(
+        data[..2 * 4096].iter().all(|b| *b == 0),
+        "hole must be zeros"
+    );
     assert_eq!(&data[2 * 4096..], b"TAIL");
 }
 
@@ -320,7 +408,10 @@ fn t_301_extents_and_sparse_read() {
 fn t_302_fragmented_file_reads_in_order() {
     let payload = "abcdefghij".repeat(1000); // 10 KB, split across two runs
     let tree = vec![Node::file("frag.bin", payload.clone()).fragmented()];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
     let vol = fx.open();
 
     let data = vol.read_file("frag.bin").expect("read fragmented");
@@ -332,7 +423,10 @@ fn t_302_fragmented_file_reads_in_order() {
 fn t_303_lznt1_read() {
     let payload = "compressed payload;".repeat(100);
     let tree = vec![Node::file("packed.bin", payload.clone()).compressed()];
-    let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
+    let fx = Fixture::build(ImageOptions {
+        tree,
+        ..ImageOptions::default()
+    });
     let vol = fx.open();
 
     let data = vol.read_file("packed.bin").expect("read compressed");
@@ -352,7 +446,10 @@ fn t_107_busy_volume_is_reported_as_unclean() {
     let vol = fx.open();
 
     let info = vol.info().expect("info");
-    assert!(info.dirty, "dirty flag must be read from $VOLUME_INFORMATION");
+    assert!(
+        info.dirty,
+        "dirty flag must be read from $VOLUME_INFORMATION"
+    );
     assert!(info.logfile_size > 0, "$LogFile size must be visible");
     assert!(!vol.is_clean());
     let findings = vol.verify_basic();
@@ -360,7 +457,11 @@ fn t_107_busy_volume_is_reported_as_unclean() {
         findings.iter().any(|(code, _)| *code == 0x3001),
         "verify must flag a non-empty $LogFile: {findings:?}",
     );
-    assert_eq!(fx.on_disk(), before, "verification must not modify the image");
+    assert_eq!(
+        fx.on_disk(),
+        before,
+        "verification must not modify the image"
+    );
 }
 
 /// T-405 groundwork: a corrupted boot signature is refused, not guessed at.
@@ -373,7 +474,10 @@ fn t_405_corrupt_boot_signature_is_refused() {
     std::fs::write(&path, &bytes).expect("write corrupt");
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(&path).expect("open"));
     let err = Volume::open(dev).err().expect("must not mount");
-    assert!(matches!(err, ferrite_core::Error::Corrupt(_)), "got {err:?}");
+    assert!(
+        matches!(err, ferrite_core::Error::Corrupt(_)),
+        "got {err:?}"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -384,7 +488,13 @@ fn mkfs_reports_geometry_it_wrote() {
     let vol = fx.open();
     let info = vol.info().expect("info");
     assert_eq!(info.size_bytes, fx.bytes.len() as u64);
-    assert_eq!(info.cluster_count * info.cluster_size as u64, info.size_bytes);
+    assert_eq!(
+        info.cluster_count * info.cluster_size as u64,
+        info.size_bytes
+    );
     assert!(info.record_capacity >= 16);
-    assert!(vol.verify_basic().iter().all(|(code, _)| *code < 0x2000), "system records must all be readable");
+    assert!(
+        vol.verify_basic().iter().all(|(code, _)| *code < 0x2000),
+        "system records must all be readable"
+    );
 }

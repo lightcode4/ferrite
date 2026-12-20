@@ -32,13 +32,33 @@ impl BootSector {
 
         let bytes_per_sector = u16::from_le_bytes([buf[0x0B], buf[0x0C]]);
         let sectors_per_cluster = buf[0x0D];
-        let total_sectors = u64::from_le_bytes(buf[0x28..0x30].try_into().map_err(|_| Error::Corrupt("bpb"))?);
-        let mft_lcn = u64::from_le_bytes(buf[0x30..0x38].try_into().map_err(|_| Error::Corrupt("bpb"))?);
-        let mftmirr_lcn = u64::from_le_bytes(buf[0x38..0x40].try_into().map_err(|_| Error::Corrupt("bpb"))?);
+        let total_sectors = u64::from_le_bytes(
+            buf[0x28..0x30]
+                .try_into()
+                .map_err(|_| Error::Corrupt("bpb"))?,
+        );
+        let mft_lcn = u64::from_le_bytes(
+            buf[0x30..0x38]
+                .try_into()
+                .map_err(|_| Error::Corrupt("bpb"))?,
+        );
+        let mftmirr_lcn = u64::from_le_bytes(
+            buf[0x38..0x40]
+                .try_into()
+                .map_err(|_| Error::Corrupt("bpb"))?,
+        );
         let clusters_per_mft_record = buf[0x40] as i8;
         let clusters_per_index_buffer = buf[0x44] as i8;
-        let serial = u64::from_le_bytes(buf[0x48..0x50].try_into().map_err(|_| Error::Corrupt("bpb"))?);
-        let checksum = u32::from_le_bytes(buf[0x50..0x54].try_into().map_err(|_| Error::Corrupt("bpb"))?);
+        let serial = u64::from_le_bytes(
+            buf[0x48..0x50]
+                .try_into()
+                .map_err(|_| Error::Corrupt("bpb"))?,
+        );
+        let checksum = u32::from_le_bytes(
+            buf[0x50..0x54]
+                .try_into()
+                .map_err(|_| Error::Corrupt("bpb"))?,
+        );
 
         // Geometry validation: reject anything a real NTFS volume cannot be (T-309 groundwork).
         if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
@@ -94,14 +114,18 @@ impl BootSector {
         } else {
             1u32 << (-(clusters as i32))
         };
-        if size < 128 || size > 2 * 1024 * 1024 || !size.is_power_of_two() {
+        if !(128..=2 * 1024 * 1024).contains(&size) || !size.is_power_of_two() {
             return Err(Error::Corrupt(what));
         }
         Ok(size)
     }
 
     pub fn mft_record_size(&self) -> Result<u32> {
-        Self::decode_size(self.clusters_per_mft_record, self.cluster_size(), "illegal $MFT record size")
+        Self::decode_size(
+            self.clusters_per_mft_record,
+            self.cluster_size(),
+            "illegal $MFT record size",
+        )
     }
 
     pub fn index_block_size(&self) -> Result<u32> {
