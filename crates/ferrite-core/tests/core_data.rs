@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ferrite_core::blockdev::MemDevice;
+use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions};
 use ferrite_core::txn::Wal;
 use ferrite_core::write::Writer;
@@ -179,4 +179,103 @@ fn t_204_refusals_do_not_write() {
     assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "got {err:?}");
     assert_eq!(dev.snapshot(), after_first, "a refused create must not touch the disk");
     assert_eq!(vol.read_file("dup.txt").expect("read"), b"first");
+}
+
+/// Appending extends the run list in place, overwriting changes only its own region, `$MFT` grows
+/// past its first extent when records run out, and `$Bitmap` still agrees with an independent
+/// recount (T-302 / F-302).
+#[test]
+fn t_302_alloc_extend_overwrite() {
+    let original = mkfs::build(&ImageOptions {
+        mft_records: 32,
+        tree: Vec::new(),
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
+
+    let dir = wal_dir("extend");
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let mut model: Vec<u8> = Vec::new();
+
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+
+        // 10,000 records appended one at a time; each append may only touch its own clusters.
+        let record = |i: u64| -> Vec<u8> {
+            let mut r = vec![0u8; 40];
+            r[0..8].copy_from_slice(&i.to_le_bytes());
+            r[8..40].fill((i % 251) as u8);
+            r
+        };
+        w.create_file("", "log.bin", &record(0)).expect("create log");
+        model.extend_from_slice(&record(0));
+        for i in 1..10_000u64 {
+            let r = record(i);
+            w.append("log.bin", &r).unwrap_or_else(|e| panic!("append {i} failed: {e}"));
+            model.extend_from_slice(&r);
+        }
+        assert_eq!(vol.lookup("log.bin").expect("lookup").size, model.len() as u64);
+        assert_eq!(vol.read_file("log.bin").expect("read all"), model);
+
+        // Overwrite the middle in place: existing clusters, no reallocation.
+        let patch: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8 ^ 0x5A).collect();
+        let at = 200_000usize;
+        w.overwrite_at("log.bin", at as u64, &patch).expect("overwrite middle");
+        model[at..at + patch.len()].copy_from_slice(&patch);
+        assert_eq!(vol.read_file("log.bin").expect("read after patch"), model);
+
+        // Fill `$MFT` past its first extent: 32 slots, then growth.
+        let before = vol.info().expect("info").record_capacity;
+        for i in 0..40 {
+            let name = format!("f{i:03}.bin");
+            w.create_file("", &name, format!("payload {i}").as_bytes())
+                .unwrap_or_else(|e| panic!("create {name} failed: {e}"));
+        }
+        let after = vol.info().expect("info").record_capacity;
+        assert!(after > before, "$MFT should have grown: {before} -> {after}");
+        for i in 0..40 {
+            let name = format!("f{i:03}.bin");
+            assert_eq!(
+                vol.read_file(&name).expect("read grown file"),
+                format!("payload {i}").as_bytes()
+            );
+        }
+
+        // `$MFTMirr` holds records 0–3 verbatim.
+        let mirror = vol.mft_mirror_offset();
+        for n in 0..4u64 {
+            let raw = vol.mft_record_raw(n).expect("record raw");
+            let mut on_disk = vec![0u8; raw.len()];
+            dev.read_at(mirror + n * raw.len() as u64, &mut on_disk).expect("read mirror");
+            assert_eq!(on_disk, raw, "$MFTMirr record {n} must match $MFT");
+        }
+        vol.close_clean().expect("clean unmount");
+    }
+
+    // Remount read-only and recount `$Bitmap` independently from the records themselves.
+    let after = dev.snapshot();
+    let vol = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
+    let bm = vol.bitmap_stream().expect("bitmap");
+    let info = vol.info().expect("info");
+    let counted = (0..info.cluster_count)
+        .filter(|l| bm[(*l / 8) as usize] & (1 << (*l % 8)) != 0)
+        .count() as u64;
+
+    let mut recounted = 0u64;
+    for n in 0..info.record_capacity {
+        let Ok(rec) = vol.record(n) else { continue };
+        if !rec.in_use() {
+            continue;
+        }
+        for a in rec.attributes().expect("attributes") {
+            if let ferrite_core::attr::Value::NonResident(nr) = &a.value {
+                recounted += ferrite_core::runlist::total_clusters(&nr.runs);
+            }
+        }
+    }
+    assert_eq!(counted, recounted, "$Bitmap must match a recount from the records");
+    assert_eq!(vol.read_file("log.bin").expect("read after remount"), model);
+    assert!(vol.verify_basic().is_empty(), "{:?}", vol.verify_basic());
 }

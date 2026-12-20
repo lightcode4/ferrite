@@ -40,7 +40,7 @@ pub struct WritePolicy {
 pub struct Volume {
     dev: Arc<dyn BlockDevice>,
     boot: BootSector,
-    mft: Mft,
+    mft: std::sync::RwLock<Mft>,
     upcase: UpCase,
     record_size: u32,
     cluster_size: u32,
@@ -140,7 +140,7 @@ impl Volume {
         Ok(Self {
             dev,
             boot,
-            mft,
+            mft: std::sync::RwLock::new(mft),
             upcase,
             record_size,
             cluster_size,
@@ -157,12 +157,12 @@ impl Volume {
     }
 
     pub fn mft_record_offset(&self, number: u64) -> Result<u64> {
-        self.mft.record_offset(number)
+        self.mft().record_offset(number)
     }
 
     /// Raw record bytes, still update-sequence protected — what the write path patches.
     pub fn mft_record_raw(&self, number: u64) -> Result<Vec<u8>> {
-        Ok(self.mft.read_record_raw(number)?.1)
+        Ok(self.mft().read_record_raw(number)?.1)
     }
 
     /// The sidecar log, when this handle is writable.
@@ -176,7 +176,7 @@ impl Volume {
     /// leaves it set makes the next reader refuse to write without a check.
     pub fn set_dirty(&self, dirty: bool) -> Result<()> {
         let wal = self.wal.as_ref().ok_or(Error::ReadOnly)?;
-        let (dev_off, mut raw) = self.mft.read_record_raw(3)?;
+        let (dev_off, mut raw) = self.mft().read_record_raw(3)?;
         crate::mft::Record::unfix(&mut raw, self.sector_size)?;
 
         let value_off = resident_value_offset(&raw, ATTR_VOLUME_INFORMATION)
@@ -230,13 +230,37 @@ impl Volume {
         self.dev.as_ref()
     }
 
+    /// Read access to the `$MFT` geometry. Wrapped so `$MFT` can grow (F-302) while readers
+    /// keep holding `&Volume`.
+    pub fn mft(&self) -> std::sync::RwLockReadGuard<'_, Mft> {
+        self.mft.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Adopt a longer `$MFT` run list after a growth transaction commits. Callers must have
+    /// already written the new `$DATA` value for record 0.
+    pub fn set_mft_runs(&self, runs: Vec<crate::runlist::DataRun>) {
+        let mut guard = self.mft.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Mft::new(
+            self.dev.clone(),
+            runs,
+            self.record_size,
+            self.sector_size,
+            self.cluster_size,
+        );
+    }
+
+    /// Device offset of `$MFTMirr`, the copy of records 0–3 Windows checks first.
+    pub fn mft_mirror_offset(&self) -> u64 {
+        self.boot.mftmirr_lcn * self.cluster_size as u64
+    }
+
     pub fn record(&self, number: u64) -> Result<Record> {
-        self.mft.record(number)
+        self.mft().record(number)
     }
 
     /// `$Volume` information: label, and the dirty flag Windows uses (F-402/F-107).
     pub fn info(&self) -> Result<VolumeInfo> {
-        let vol = self.mft.record(3)?;
+        let vol = self.mft().record(3)?;
         let label = vol
             .attr(ATTR_VOLUME_NAME)?
             .and_then(|a| match a.value {
@@ -253,7 +277,7 @@ impl Volume {
             }
             _ => false,
         };
-        let logfile_size = match self.mft.record(2) {
+        let logfile_size = match self.mft().record(2) {
             Ok(rec) => match rec.attr(ATTR_DATA) {
                 Ok(Some(a)) => a.stream_size(),
                 _ => 0,
@@ -270,7 +294,7 @@ impl Volume {
             size_bytes: self.boot.size_bytes(),
             mft_record_size: self.record_size,
             index_block_size: self.index_block_size,
-            record_capacity: self.mft.record_capacity(),
+            record_capacity: self.mft().record_capacity(),
             dirty,
             logfile_size,
             read_only: !self.dev.is_writable(),
@@ -279,27 +303,27 @@ impl Volume {
 
     /// The `$MFT` run list, for the checkpoint and for diagnostics.
     pub fn mft_runs(&self) -> Vec<crate::runlist::DataRun> {
-        self.mft.runs().to_vec()
+        self.mft().runs().to_vec()
     }
 
     /// The whole `$MFT` stream as bytes (used by the session checkpoint, F-407).
     pub fn mft_stream(&self) -> Result<Vec<u8>> {
-        let runs = self.mft.runs();
-        let len = crate::runlist::total_clusters(runs) * self.cluster_size as u64;
+        let runs = self.mft().runs().to_vec();
+        let len = crate::runlist::total_clusters(&runs) * self.cluster_size as u64;
         let mut buf = vec![0u8; len as usize];
-        read_runs(self.dev.as_ref(), runs, self.cluster_size, 0, &mut buf)?;
+        read_runs(self.dev.as_ref(), &runs, self.cluster_size, 0, &mut buf)?;
         Ok(buf)
     }
 
     /// The `$Bitmap` attribute of record 6, as a stream.
     pub fn bitmap_stream(&self) -> Result<Vec<u8>> {
-        let rec = self.mft.record(6)?;
+        let rec = self.mft().record(6)?;
         let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
         read_attribute_stream(self.dev.as_ref(), &attr, self.cluster_size)
     }
 
     pub fn bitmap_runs(&self) -> Result<Vec<crate::runlist::DataRun>> {
-        let rec = self.mft.record(6)?;
+        let rec = self.mft().record(6)?;
         let attr = rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$Bitmap has no $DATA"))?;
         match &attr.value {
             Value::NonResident(nr) => Ok(nr.runs.clone()),
@@ -342,7 +366,7 @@ impl Volume {
         // Records 0-11 are the system records we expect to be present and in use;
         // 12-15 are reserved by NTFS and carry no name on a real volume either.
         for n in 0..12u64 {
-            match self.mft.record(n) {
+            match self.mft().record(n) {
                 Ok(r) => {
                     if !r.in_use() {
                         findings.push((0x1000 + n as u32, format!("system record {n} is not in use")));

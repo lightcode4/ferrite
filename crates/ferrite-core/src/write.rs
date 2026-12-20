@@ -4,13 +4,16 @@
 //! before-images, and the commit applies them in order. A crash therefore lands on the old state
 //! or the new one, never in between (F-404).
 //!
+//! What it does now: appends and overwrites extend a file's run list in place, `$MFT` grows by
+//! new extents when its record slots run out, and a directory whose `$INDEX_ROOT` overflows packs
+//! its keys into `$INDEX_ALLOCATION` blocks and folds them back when entries go away.
+//!
 //! Deliberate v1 limits, so the code stays honest instead of pretending:
-//! - a file's content is rebuilt rather than extended in place (correct, simple; F-302's
-//!   in-place extent growth replaces this);
-//! - an insert into a directory whose `$INDEX_ROOT` has spilled to INDX blocks is refused, since
-//!   the B-tree split is not implemented yet;
+//! - a directory index is re-packed from scratch on every mutation, and splits into a flat
+//!   same-level chain rather than a real B-tree; the cost is F-308's problem;
 //! - `$MFT` record allocation scans record headers for a free slot; the `$MFT::$BITMAP` stream is
-//!   not maintained yet (noted in AGENTS.md as a Part 2 gap).
+//!   not maintained yet (noted in AGENTS.md as a Part 2 gap);
+//! - `truncate` still rebuilds a file's content instead of trimming its run list (F-305).
 
 use crate::attr::{ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION};
 use crate::blockdev::{read_runs, BlockDevice};
@@ -24,6 +27,9 @@ use crate::volume::Volume;
 /// Resident data above this size goes to clusters. A record is 1 KiB and the other attributes
 /// need room, so anything close to a full record must be non-resident.
 const RESIDENT_LIMIT: usize = 600;
+
+/// How much to extend `$MFT` by when it fills up. Larger chunks keep growth transactions rare.
+const MFT_GROW_CLUSTERS: u64 = 64;
 
 const MASK48: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -125,6 +131,8 @@ pub struct Writer<'a> {
 struct Plan {
     writes: Vec<(u64, Vec<u8>)>,
     freed: Vec<DataRun>,
+    /// Set when this transaction grew `$MFT`; published to the volume after the commit lands.
+    mft_runs: Option<Vec<DataRun>>,
 }
 
 impl<'a> Writer<'a> {
@@ -143,9 +151,9 @@ impl<'a> Writer<'a> {
             return Err(Error::InvalidArg(format!("{file_name} already exists")));
         }
 
-        let number = self.free_record()?;
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan { writes: Vec::new(), freed: Vec::new() };
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+        let number = self.free_record(&mut alloc, &mut plan)?;
         let data_attr = self.build_data_attr(data, &mut alloc, &mut plan)?;
         let alloc_size = if data.len() <= RESIDENT_LIMIT { 0 } else { alloc_bytes(data.len(), alloc.cluster_size()) };
 
@@ -202,7 +210,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan { writes: Vec::new(), freed: Vec::new() };
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
@@ -236,11 +244,10 @@ impl<'a> Writer<'a> {
         self.commit(entry.record, &cleared, Some((entry.parent, &parent_raw)), &alloc, plan)
     }
 
-    /// Append bytes to a file.
+    /// Append bytes to a file, extending its run list in place (F-302).
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-        let mut content = self.vol.read_file(path)?;
-        content.extend_from_slice(data);
-        self.rewrite(path, &content)
+        let size = self.vol.lookup(path)?.size;
+        self.overwrite_at(path, size, data)
     }
 
     /// Resize a file. Growing writes zeros (sparse growth arrives with F-305).
@@ -258,7 +265,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan { writes: Vec::new(), freed: Vec::new() };
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
@@ -333,17 +340,41 @@ impl<'a> Writer<'a> {
             }
         }
 
-        // 2. The record itself.
-        let off = self.vol.mft_record_offset(record_no)?;
+        // 2. The record itself. A growth in this same transaction moves the record's home, so
+        // the offset comes from the new run list when there is one.
+        let off = match &plan.mft_runs {
+            Some(runs) => runlist::map_offset(
+                runs,
+                self.vol.cluster_size(),
+                record_no * self.vol.record_size() as u64,
+            )
+            .ok_or(Error::Corrupt("record outside the extended $MFT"))?,
+            None => self.vol.mft_record_offset(record_no)?,
+        };
         txn.write(off, record_bytes)?;
 
         // 3. The parent's index, so the name resolves.
         if let Some((parent_no, parent_bytes)) = parent {
             let poff = self.vol.mft_record_offset(parent_no)?;
             txn.write(poff, parent_bytes)?;
+            if parent_no < 4 {
+                let moff = self.vol.mft_mirror_offset() + parent_no * self.vol.record_size() as u64;
+                txn.write(moff, parent_bytes)?;
+            }
         }
 
-        txn.commit()
+        // 4. `$MFTMirr` holds records 0–3 verbatim; keep the copy true or Windows will not trust us.
+        if record_no < 4 {
+            let moff = self.vol.mft_mirror_offset() + record_no * self.vol.record_size() as u64;
+            txn.write(moff, record_bytes)?;
+        }
+
+        let grown = plan.mft_runs.clone();
+        txn.commit()?;
+        if let Some(runs) = grown {
+            self.vol.set_mft_runs(runs);
+        }
+        Ok(())
     }
 
     fn build_data_attr(
@@ -505,12 +536,14 @@ impl<'a> Writer<'a> {
             let vcn = i as u64;
             let next_vcn = (i + 1 < chunks.len()).then_some(vcn + 1);
             let block = build_indx_block(vcn, chunk, next_vcn, self.vol.sector_size())?;
-            let lcn = runs
+            // The block's device offset is where its VCN actually maps — a run list split by
+            // fragmentation does not start every run at VCN 0.
+            let off = runs
                 .iter()
                 .find(|r| vcn >= r.vcn && vcn < r.vcn + r.length)
-                .and_then(|r| r.lcn)
+                .and_then(|r| r.lcn.map(|lcn| (lcn + (vcn - r.vcn)) * cs as u64))
                 .ok_or(Error::Corrupt("index blocks were not allocated contiguously"))?;
-            plan.writes.push(((lcn + (vcn - 0)) * cs as u64, block));
+            plan.writes.push((off, block));
         }
 
         let spilled_value = rebuild_index_root(&root_value, &[], true)?;
@@ -543,20 +576,358 @@ impl<'a> Writer<'a> {
     }
 
     /// First record slot from 16 upward that is not in use.
-    fn free_record(&self) -> Result<u64> {
+    /// The next record number that is not in use, growing `$MFT` when the current extent is full.
+    fn free_record(&self, alloc: &mut Allocator, plan: &mut Plan) -> Result<u64> {
         let capacity = self.vol.info()?.record_capacity;
-        for n in 16..capacity {
-            let raw = self.vol.mft_record_raw(n)?;
-            if &raw[0..4] != b"FILE" {
-                return Ok(n);
+        let scanned = 16u64;
+        loop {
+            for n in scanned..capacity {
+                let raw = self.vol.mft_record_raw(n)?;
+                if &raw[0..4] != b"FILE" {
+                    return Ok(n);
+                }
+                let rec = Record::parse(raw, n, self.vol.sector_size())?;
+                if !rec.in_use() {
+                    return Ok(n);
+                }
             }
-            let rec = Record::parse(raw, n, self.vol.sector_size())?;
-            if !rec.in_use() {
-                return Ok(n);
+            // Every slot in the current extent is taken: extend `$MFT`. The added extent is
+            // zeroed in this same transaction, so its first slot is free by construction.
+            let before = capacity;
+            let grown = self.grow_mft(MFT_GROW_CLUSTERS, alloc, plan)?;
+            if grown <= before {
+                return Err(Error::InvalidArg("$MFT cannot grow further".into()));
+            }
+            let _ = scanned;
+            return Ok(before);
+        }
+    }
+
+    /// Extend `$MFT` by `clusters` clusters: allocate them, zero them, and patch record 0's
+    /// `$DATA` run list in place (F-302). The new run list is published only after commit.
+    /// Returns the record capacity of the extended `$MFT` (the volume only learns about it once
+    /// the transaction commits, so the caller cannot ask `info()` yet).
+    fn grow_mft(&self, clusters: u64, alloc: &mut Allocator, plan: &mut Plan) -> Result<u64> {
+        let cs = self.vol.cluster_size() as u64;
+        let rec_size = self.vol.record_size() as u64;
+        if cs < rec_size {
+            return Err(Error::Unsupported("cluster smaller than a record: $MFT cannot grow"));
+        }
+
+        let rec0 = self.vol.record(0)?;
+        let data = rec0.data_attr()?.ok_or(Error::Corrupt("$MFT has no $DATA"))?;
+        let nr = match &data.value {
+            crate::attr::Value::NonResident(nr) => nr.clone(),
+            crate::attr::Value::Resident(_) => {
+                return Err(Error::Corrupt("$MFT $DATA must be non-resident"))
+            }
+        };
+
+        let more = alloc.alloc(clusters)?;
+        let runs = append_runs(&nr.runs, &more);
+
+        // Zero the new extent so fresh records read as free slots.
+        for run in &more {
+            let lcn = run.lcn.expect("allocator never returns sparse runs");
+            plan.writes.push((lcn * cs, vec![0u8; (run.length * cs) as usize]));
+        }
+
+        let alloc_size = runlist::total_clusters(&runs) * cs;
+        let size = alloc_size;
+        let new_attr = nonresident_attr(&runs, alloc_size, size, size);
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(0)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+
+        // `$MFTMirr` copies records 0–3 verbatim; record 0 just changed, so its copy must too.
+        plan.writes.push((self.vol.mft_mirror_offset(), raw.clone()));
+        plan.writes.push((dev_off, raw));
+        let capacity = size / rec_size;
+        plan.mft_runs = Some(runs);
+        Ok(capacity)
+    }
+
+    /// Write `bytes` at `offset`, zero-filling any gap. Small files stay resident; larger ones
+    /// extend their run list in place rather than being rebuilt (F-302).
+    pub fn overwrite_at(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        let entry = self.vol.lookup(path)?;
+        let rec = self.vol.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::InvalidArg("path is a directory".into()));
+        }
+        let end = offset + bytes.len() as u64;
+        let data_attr = rec.data_attr()?.ok_or(Error::Corrupt("file has no $DATA"))?;
+
+        let (old_size, old_runs) = match &data_attr.value {
+            crate::attr::Value::Resident(v) => (v.len() as u64, Vec::new()),
+            crate::attr::Value::NonResident(nr) => (nr.data_size, nr.runs.clone()),
+        };
+
+        // Resident files are tiny by definition: splice the whole value and rewrite the record.
+        if old_runs.is_empty() && end <= RESIDENT_LIMIT as u64 {
+            let mut content = match &data_attr.value {
+                crate::attr::Value::Resident(v) => v.to_vec(),
+                _ => Vec::new(),
+            };
+            if (content.len() as u64) < end {
+                content.resize(end as usize, 0);
+            }
+            content[offset as usize..end as usize].copy_from_slice(bytes);
+            return self.rewrite(path, &content);
+        }
+
+        let cs = self.vol.cluster_size() as u64;
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        let mut runs = old_runs;
+        let mut alloc_size = runlist::total_clusters(&runs) * cs;
+
+        // A resident file that just outgrew its record: move its bytes into fresh clusters first.
+        if alloc_size == 0 && old_size > 0 {
+            let need = old_size.div_ceil(cs);
+            runs = alloc.alloc(need)?;
+            alloc_size = runlist::total_clusters(&runs) * cs;
+            let old = self.vol.read_file(path)?;
+            stage_stream(&runs, cs, 0, &old, &mut plan)?;
+        }
+
+        if end > alloc_size {
+            let extra = (end - alloc_size).div_ceil(cs);
+            let more = alloc.alloc(extra)?;
+            runs = append_runs(&runs, &more);
+            alloc_size = runlist::total_clusters(&runs) * cs;
+        }
+
+        // Write only the clusters this call touches. A boundary cluster is read back so bytes
+        // outside the written range survive — but the read must see this transaction's own staged
+        // bytes, not the on-disk ones it is about to replace.
+        let first = offset / cs;
+        let last = (end + cs - 1) / cs;
+        for c in first..last.max(first + 1) {
+            let lo = c * cs;
+            if lo >= alloc_size {
+                break;
+            }
+            let hi = lo + cs;
+            let lcn = runlist::map_offset(&runs, cs as u32, lo)
+                .ok_or(Error::Corrupt("cluster outside the run list"))?;
+            let slot = plan.writes.iter().position(|(off, _)| *off == lcn);
+            let mut buf = match slot {
+                Some(i) => plan.writes[i].1.clone(),
+                None => {
+                    let mut b = vec![0u8; cs as usize];
+                    if lo < old_size {
+                        let keep = (old_size.min(hi) - lo) as usize;
+                        read_stream(&runs, cs, lo, &mut b[..keep], self.vol.dev())?;
+                    }
+                    b
+                }
+            };
+            let from = offset.max(lo);
+            let to = end.min(hi);
+            if to > from {
+                let dst = (from - lo) as usize;
+                buf[dst..dst + (to - from) as usize]
+                    .copy_from_slice(&bytes[(from - offset) as usize..(to - offset) as usize]);
+            }
+            match slot {
+                Some(i) => plan.writes[i].1 = buf,
+                None => plan.writes.push((lcn, buf)),
             }
         }
-        Err(Error::InvalidArg("$MFT is full".into()))
+
+        let new_size = old_size.max(end);
+        let new_attr = nonresident_attr(&runs, alloc_size, new_size, new_size);
+        let times = now_filetime();
+        let mut fn_value = self
+            .vol
+            .attr_bytes(&rec.attr(ATTR_FILE_NAME)?.ok_or(Error::Corrupt("file has no $FILE_NAME"))?)?;
+        fn_value[0x28..0x30].copy_from_slice(&alloc_size.to_le_bytes());
+        fn_value[0x30..0x38].copy_from_slice(&new_size.to_le_bytes());
+        for i in 1..4 {
+            fn_value[8 + i * 8..8 + i * 8 + 8].copy_from_slice(&times.to_le_bytes());
+        }
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &fn_value);
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
+        replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
+        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+
+        let key = IndexEntry {
+            file_ref: entry.record,
+            name: crate::mft::FileName {
+                alloc_size,
+                size: new_size,
+                ..self.file_name_of(&rec)?
+            },
+            child_vcn: None,
+            is_last: false,
+        };
+        let parent_raw = self.parent_with_entry(entry.parent, key, true, &mut alloc, &mut plan)?;
+        self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan)
     }
+}
+
+/// Append `more` runs to a run list, merging when the clusters happen to be adjacent.
+fn append_runs(base: &[DataRun], more: &[DataRun]) -> Vec<DataRun> {
+    let mut out: Vec<DataRun> = base.to_vec();
+    let mut vcn = runlist::total_clusters(base);
+    for r in more {
+        let start = vcn;
+        vcn += r.length;
+        match (out.last_mut(), r.lcn) {
+            (Some(last), Some(lcn)) if last.lcn.map(|l| l + last.length) == Some(lcn) => {
+                last.length += r.length;
+            }
+            _ => out.push(DataRun { vcn: start, lcn: r.lcn, length: r.length }),
+        }
+    }
+    // Re-number VCNs after merges so the encoded run list stays dense.
+    let mut v = 0u64;
+    for r in out.iter_mut() {
+        r.vcn = v;
+        v += r.length;
+    }
+    out
+}
+
+/// Read `len` bytes at stream offset `off` into `buf`.
+fn read_stream(
+    runs: &[DataRun],
+    cs: u64,
+    off: u64,
+    buf: &mut [u8],
+    dev: &dyn BlockDevice,
+) -> Result<()> {
+    read_runs(dev, runs, cs as u32, off, buf)
+}
+
+/// Stage a byte range of a stream into cluster-aligned writes.
+fn stage_stream(runs: &[DataRun], cs: u64, off: u64, bytes: &[u8], plan: &mut Plan) -> Result<()> {
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let pos = off + done as u64;
+        let cluster = pos / cs;
+        let lo = cluster * cs;
+        let mut buf = vec![0u8; cs as usize];
+        let keep = (cs - (pos - lo)) as usize;
+        let take = keep.min(bytes.len() - done);
+        buf[(pos - lo) as usize..(pos - lo) as usize + take]
+            .copy_from_slice(&bytes[done..done + take]);
+        let lcn = runlist::map_offset(runs, cs as u32, lo)
+            .ok_or(Error::Corrupt("cluster outside the run list"))?;
+        plan.writes.push((lcn, buf));
+        done += take;
+    }
+    Ok(())
+}
+
+/// Unfix a record and report the update sequence number it carried, so `protect` can put it back.
+fn unfix_record(raw: &mut Vec<u8>, sector_size: u32) -> Result<u16> {
+    let usa_off = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    if usa_off + 2 > raw.len() {
+        return Err(Error::Corrupt("record has no update sequence array"));
+    }
+    let usn = u16::from_le_bytes([raw[usa_off], raw[usa_off + 1]]);
+    Record::unfix(raw, sector_size)?;
+    Ok(usn)
+}
+
+/// Replace the first attribute of `type_code` in an unfixed record, keeping its attribute id.
+fn replace_attr(raw: &mut Vec<u8>, type_code: u32, new_attr: &[u8]) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    if start < 0x20 || used > raw.len() || used < start + 4 {
+        return Err(Error::Corrupt("record attribute list is not usable"));
+    }
+
+    let mut attrs: Vec<Vec<u8>> = Vec::new();
+    let mut pos = start;
+    loop {
+        if pos + 4 > used {
+            return Err(Error::Corrupt("attribute list runs past the record"));
+        }
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            break;
+        }
+        if pos + 8 > used {
+            return Err(Error::Corrupt("truncated attribute header"));
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        attrs.push(raw[pos..pos + len].to_vec());
+        pos += len;
+    }
+
+    let mut replaced = false;
+    let mut total = start;
+    for a in attrs.iter_mut() {
+        if !replaced && u32::from_le_bytes(a[0..4].try_into().expect("attr type")) == type_code {
+            let mut na = new_attr.to_vec();
+            na[0x0E..0x10].copy_from_slice(&a[0x0E..0x10]);
+            *a = na;
+            replaced = true;
+        }
+        total += a.len();
+    }
+    if !replaced {
+        return Err(Error::Corrupt("attribute to replace is not in the record"));
+    }
+
+    let record_size = u32::from_le_bytes(raw[0x1C..0x20].try_into().expect("record size")) as usize;
+    if total + 4 > record_size {
+        return Err(Error::InvalidArg("record is too full for this attribute".into()));
+    }
+    let mut out = raw[..start].to_vec();
+    for a in &attrs {
+        out.extend_from_slice(a);
+    }
+    out.extend_from_slice(&crate::attr::ATTR_END.to_le_bytes());
+    let used_new = out.len();
+    out.resize(record_size, 0);
+    out[0x18..0x1C].copy_from_slice(&(used_new as u32).to_le_bytes());
+    *raw = out;
+    Ok(())
+}
+
+/// Refresh the four timestamps in a resident `$STANDARD_INFORMATION`.
+fn patch_standard_info(raw: &mut [u8], times: u64, flags: u32) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    let mut pos = start;
+    while pos + 8 <= used {
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used || pos + len > raw.len() {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        if t == ATTR_STANDARD_INFORMATION {
+            let val = pos + u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+            if val + 0x48 > raw.len() {
+                return Err(Error::Corrupt("$STANDARD_INFORMATION value is truncated"));
+            }
+            for i in 0..4 {
+                raw[val + i * 8..val + i * 8 + 8].copy_from_slice(&times.to_le_bytes());
+            }
+            raw[val + 0x20..val + 0x24].copy_from_slice(&flags.to_le_bytes());
+            return Ok(());
+        }
+        pos += len;
+    }
+    Err(Error::Corrupt("record has no $STANDARD_INFORMATION"))
 }
 
 fn join(dir: &str, name: &str) -> String {
