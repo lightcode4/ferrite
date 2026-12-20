@@ -1645,7 +1645,7 @@ impl Writer<'_> {
     }
 }
 
-/// Rename within a volume: same directory, or a move to another one (F-204).
+/// Rename within a volume: same directory, another directory, or over an existing file (F-204).
 impl Writer<'_> {
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         let _gate = self.vol.write_gate();
@@ -1663,16 +1663,26 @@ impl Writer<'_> {
             return Err(Error::NotDir);
         }
 
-        match self.vol.lookup(to) {
+        // Where the rename lands.
+        let target = match self.vol.lookup(to) {
             // Already named exactly this: nothing to do. A *case-only* rename still has to
-            // proceed, because the stored case is part of the name (F-204).
-            Ok(target) if target.record == entry.record && target.name == new_name => return Ok(()),
-            Ok(target) if target.record == entry.record => {}
-            Ok(_) => return Err(Error::InvalidArg("destination already exists".into())),
-            Err(_) => {}
+            // proceed, because the stored case is part of the name.
+            Ok(t) if t.record == entry.record && t.name == new_name => return Ok(()),
+            Ok(t) if t.record == entry.record => None,
+            Ok(t) => Some(t),
+            Err(_) => None,
+        };
+        if let Some(t) = &target {
+            if t.is_dir || entry.is_dir {
+                // POSIX `rename(2)` allows a file over a file and an empty dir over an empty dir;
+                // anything else is ENOTDIR/EISDIR. We refuse both mixed cases outright.
+                return Err(Error::InvalidArg("cannot replace a directory".into()));
+            }
+        }
+        if entry.is_dir && self.is_inside(entry.record, new_parent.record)? {
+            return Err(Error::InvalidArg("cannot move a directory into itself".into()));
         }
 
-        let rec = self.vol.record(entry.record)?;
         let mut alloc = Allocator::load(self.vol)?;
         let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
 
@@ -1723,98 +1733,134 @@ impl Writer<'_> {
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
         plan.writes.push((dev_off, raw));
 
-        // 2. The directories. Same directory: one rebuild that removes the old name and inserts
-        //    the new one, so the two can never both be visible.
-        if new_parent.record == entry.parent {
-            let parent_rec = self.vol.record(entry.parent)?;
-            let root_value = match &parent_rec
-                .attr(ATTR_INDEX_ROOT)?
-                .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
-                .value
-            {
-                crate::attr::Value::Resident(v) => *v,
-                crate::attr::Value::NonResident(_) => {
-                    return Err(Error::Corrupt("$INDEX_ROOT must be resident"))
+        // 2. A replaced file disappears completely: its clusters go back to `$Bitmap` and its
+        //    record is cleared in this same transaction, so no reader ever sees both names.
+        if let Some(t) = &target {
+            let trec = self.vol.record(t.record)?;
+            if let Some(data) = trec.data_attr()? {
+                if let crate::attr::Value::NonResident(nr) = &data.value {
+                    alloc.free(&nr.runs);
+                    plan.freed.extend(nr.runs.clone());
                 }
-            };
-            let mut entries = self.all_entries(entry.parent)?;
-            entries.retain(|e| {
-                !(e.file_ref == entry.record
-                    && self.vol.upcase().cmp_name(&e.name.name, &entry.name_units).is_eq())
-            });
-            entries.push(IndexEntry {
-                file_ref: entry.record,
-                name: crate::mft::FileName {
-                    parent: entry.parent,
-                    name: units,
-                    name_string: String::new(),
-                    namespace: 3,
-                    flags,
-                    alloc_size,
-                    size,
-                    created: times,
-                    modified: times,
-                    mft_modified: times,
-                    accessed: times,
-                },
-                child_vcn: None,
-                is_last: false,
-            });
-            let parent_raw = self.vol.mft_record_raw(entry.parent)?;
-            let parent_raw = self.rebuild_dir(
+            }
+            let cleared = assemble(
+                self.vol.record_size(),
+                self.vol.sector_size(),
+                t.record,
+                trec.sequence,
+                0,
+                &[],
+            )?;
+            let toff = self.vol.mft_record_offset(t.record)?;
+            plan.writes.push((toff, cleared));
+        }
+
+        // 3. The directories, each rebuilt once from its final entry list.
+        let new_entry = IndexEntry {
+            file_ref: entry.record,
+            name: crate::mft::FileName {
+                parent: new_parent.record,
+                name: units,
+                name_string: String::new(),
+                namespace: 3,
+                flags,
+                alloc_size,
+                size,
+                created: times,
+                modified: times,
+                mft_modified: times,
+                accessed: times,
+            },
+            child_vcn: None,
+            is_last: false,
+        };
+
+        if new_parent.record == entry.parent {
+            // One rebuild: remove the old name (and the replaced one), insert the new name.
+            let mut removes: Vec<(u64, Vec<u16>)> =
+                vec![(entry.record, entry.name_units.clone())];
+            if let Some(t) = &target {
+                removes.push((t.record, t.name_units.clone()));
+            }
+            let parent_raw = self.rebuild_dir_filtered(
                 entry.parent,
-                &parent_rec,
-                &root_value,
-                parent_raw,
-                entries,
+                &removes,
+                Some(new_entry),
                 &mut alloc,
                 &mut plan,
             )?;
             return self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan);
         }
 
-        // 3. Different directories: drop the old index entry, add the new one.
-        let old_name = self.file_name_of(&rec)?;
-        let old_parent_raw = self.parent_with_entry(
+        // Two directories: the source loses a name, the destination gains one.
+        let old_parent_raw = self.rebuild_dir_filtered(
             entry.parent,
-            IndexEntry {
-                file_ref: entry.record,
-                name: old_name,
-                child_vcn: None,
-                is_last: false,
-            },
-            false,
+            &[(entry.record, entry.name_units.clone())],
+            None,
             &mut alloc,
             &mut plan,
         )?;
-        let new_parent_raw = self.parent_with_entry(
-            new_parent.record,
-            IndexEntry {
-                file_ref: entry.record,
-                name: crate::mft::FileName {
-                    parent: new_parent.record,
-                    name: units,
-                    name_string: String::new(),
-                    namespace: 3,
-                    flags,
-                    alloc_size,
-                    size,
-                    created: times,
-                    modified: times,
-                    mft_modified: times,
-                    accessed: times,
-                },
-                child_vcn: None,
-                is_last: false,
-            },
-            true,
-            &mut alloc,
-            &mut plan,
-        )?;
+        let removes_new: Vec<(u64, Vec<u16>)> = target
+            .as_ref()
+            .map(|t| vec![(t.record, t.name_units.clone())])
+            .unwrap_or_default();
+        let new_parent_raw =
+            self.rebuild_dir_filtered(new_parent.record, &removes_new, Some(new_entry), &mut alloc, &mut plan)?;
         // `commit` carries one parent; the second directory rides along in the same transaction.
         let new_off = self.vol.mft_record_offset(new_parent.record)?;
         plan.writes.push((new_off, new_parent_raw));
         self.commit(entry.record, &[], Some((entry.parent, &old_parent_raw)), &alloc, plan)
+    }
+
+    /// Rewrite one directory's index: drop the named entries, add one, re-sort, rebuild (F-201).
+    fn rebuild_dir_filtered(
+        &self,
+        dir: u64,
+        removes: &[(u64, Vec<u16>)],
+        insert: Option<IndexEntry>,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Vec<u8>> {
+        let rec = self.vol.record(dir)?;
+        let root_value = match &rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+            .value
+        {
+            crate::attr::Value::Resident(v) => *v,
+            crate::attr::Value::NonResident(_) => {
+                return Err(Error::Corrupt("$INDEX_ROOT must be resident"))
+            }
+        };
+        let mut entries = self.all_entries(dir)?;
+        entries.retain(|e| {
+            !removes.iter().any(|(record, units)| {
+                e.file_ref == *record && self.vol.upcase().cmp_name(&e.name.name, units).is_eq()
+            })
+        });
+        let raw = self.vol.mft_record_raw(dir)?;
+        let mut entries = entries;
+        if let Some(idx) = insert {
+            entries.push(idx);
+        }
+        self.rebuild_dir(dir, &rec, &root_value, raw, entries, alloc, plan)
+    }
+
+    /// Is `candidate` inside `dir` (or `dir` itself)? Used to refuse moving a directory into its
+    /// own subtree, which would detach the whole subtree from the root.
+    fn is_inside(&self, dir: u64, candidate: u64) -> Result<bool> {
+        let mut here = candidate;
+        for _ in 0..64 {
+            if here == dir {
+                return Ok(true);
+            }
+            if here == self.vol.root_record() {
+                return Ok(false);
+            }
+            let entry = self.vol.entry_by_record(here)?;
+            here = entry.parent;
+        }
+        Err(Error::Corrupt("directory tree is deeper than 64 levels"))
     }
 }
 

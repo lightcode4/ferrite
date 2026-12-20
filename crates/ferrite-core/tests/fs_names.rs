@@ -157,16 +157,48 @@ fn t_204_namespace_ops_leave_no_leaks() {
         assert!(vol.list("/left").expect("list left").is_empty());
         vol.rename("/right/moved.txt", "/moved.txt").expect("move back to root");
 
-        // 4. Refusals: onto an existing name, and into a missing directory.
+        // 4. Onto an existing file: the destination is replaced, its clusters come back, and its
+        //    record is freed — one atomic step, no window where both names exist (F-204).
+        vol.create_file("/", "victim.txt", b"doomed content").expect("victim");
+        let victim_record = vol.lookup("/victim.txt").expect("lookup victim").record;
+        let used_before = (16..vol.info().expect("info").record_capacity)
+            .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
+            .count();
+        vol.rename("/moved.txt", "/victim.txt").expect("replace");
+        assert_eq!(vol.read_file("/victim.txt").expect("read"), b"movable body");
+        assert!(vol.lookup("/moved.txt").is_err(), "the source name is gone");
+        assert_eq!(
+            vol.lookup("/victim.txt").expect("lookup").record != victim_record,
+            true,
+            "the surviving name belongs to the renamed record, not the replaced one"
+        );
+        let used_after = (16..vol.info().expect("info").record_capacity)
+            .filter(|n| vol.mft_record_raw(*n).map(|r| r[0x16] & 1 == 1).unwrap_or(false))
+            .count();
+        assert!(used_after < used_before, "replacing a file must give its record back");
+
+        // Replace across directories, the harder shape: the entry leaves one index and lands in
+        // another while the old occupant's entry disappears.
+        vol.create_file("/left", "occupied.txt", b"left side victim").expect("create");
+        vol.rename("/victim.txt", "/left/occupied.txt").expect("replace across dirs");
+        assert_eq!(vol.read_file("/left/occupied.txt").expect("read"), b"movable body");
+        assert!(vol.lookup("/victim.txt").is_err());
+
+        // 5. Refusals: onto a directory, into a missing directory, and moving a directory into
+        //    its own subtree.
         assert!(matches!(
-            vol.rename("/moved.txt", "/KEPT.TXT"),
+            vol.rename("/left/occupied.txt", "/left"),
             Err(ferrite_core::Error::InvalidArg(_))
         ));
         assert!(matches!(
-            vol.rename("/moved.txt", "/nowhere/moved.txt"),
+            vol.rename("/left/occupied.txt", "/nowhere/x.txt"),
             Err(ferrite_core::Error::NotFound)
         ));
-        assert_eq!(vol.read_file("/moved.txt").expect("still there"), b"movable body");
+        assert!(matches!(
+            vol.rename("/left", "/left/inner"),
+            Err(ferrite_core::Error::InvalidArg(_))
+        ));
+        assert_eq!(vol.read_file("/left/occupied.txt").expect("still there"), b"movable body");
 
         // 5. No record or cluster drift: renames must not leak `$MFT` slots.
         let records_after = (16..vol.info().expect("info").record_capacity)
@@ -179,9 +211,8 @@ fn t_204_namespace_ops_leave_no_leaks() {
 
     let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
     let names: Vec<String> = vol.list("/").expect("list").into_iter().map(|e| e.name).collect();
-    assert_eq!(names.len(), 4, "the renamed file, the moved file, and two directories: {names:?}");
-    assert!(names.contains(&"KEPT.TXT".to_string()));
-    assert!(names.contains(&"moved.txt".to_string()));
+    assert_eq!(names, vec!["KEPT.TXT".to_string(), "left".to_string(), "right".to_string()]);
+    assert_eq!(vol.read_file("/left/occupied.txt").expect("read"), b"movable body");
     assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
     let _ = std::fs::remove_dir_all(&dir);
 }

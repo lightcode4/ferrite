@@ -244,6 +244,27 @@ impl Volume {
         crate::write::Writer::new(self).unlink(path)
     }
 
+    /// One entry, given only its record number: `..` is `$FILE_NAME.parent`, nothing more (F-204).
+    pub fn entry_by_record(&self, record: u64) -> Result<Entry> {
+        let rec = self.record(record)?;
+        let name = rec
+            .file_name()?
+            .ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
+        Ok(Entry {
+            record,
+            parent: name.parent,
+            name: crate::name::from_storage(&name.name),
+            name_units: name.name.clone(),
+            is_dir: rec.is_dir(),
+            size: name.size,
+            alloc_size: name.alloc_size,
+            flags: name.flags,
+            created: name.created,
+            modified: name.modified,
+            accessed: name.accessed,
+        })
+    }
+
     /// Start a batched directory walk (F-210).
     ///
     /// The cursor holds one compact key per entry — record number, name, kind, size — and hands
