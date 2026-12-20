@@ -97,9 +97,10 @@ cargo run -p ferrite-cli -- image create <out.img> --size 32MiB
 cargo run -p ferrite-cli -- diag    <image> [-o bundle.zip]   # redacted support bundle, F-505
 cargo test -p ferrite-core            # unit + image-based integration tests, no Apple APIs
 cargo test -p ferrite-core --test fs_names
-# Planned, not yet in the tree — do not treat as runnable until the xtask crate lands:
+cargo run -p xtask -- spec-lint       # INV-7: every F-xxx ↔ one T-xxx, and the test exists
+cargo run -p xtask -- spec-lint --strict   # same, but pending platform-bound tests fail too
+# Planned, not yet in the tree:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
-cargo xtask spec-lint                 # INV-7: every F-xxx ↔ one T-xxx, test exists
 cargo xtask bench                     # throughput/latency harness, writes results to output/
 make app                              # build + codesign app, extension, helper (needs Xcode)
 make gate-e2e                         # real-volume E2E: mount, write, unmount, verify (needs admin)

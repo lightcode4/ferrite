@@ -185,3 +185,99 @@ fn t_204_namespace_ops_leave_no_leaks() {
     assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Peak resident set size of this process, in KiB. Loaded lazily: only the enumeration test
+/// needs it, and only macOS/Linux `ps` provides it.
+fn rss_kib() -> u64 {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// T-210 / F-210: a large directory enumerates in batches — every name exactly once across
+/// cookies, two interleaved walks that do not interfere, and a bounded footprint while doing it.
+#[test]
+fn t_210_large_dir_streaming_enum() {
+    const COUNT: usize = 5_000;
+    const BATCH: usize = 64;
+
+    // One directory, 5,000 entries: enough index blocks that a single-block read would be wrong.
+    let files: Vec<mkfs::Node> = (0..COUNT)
+        .map(|i| mkfs::Node::file(&format!("file-{i:05}.txt"), format!("body {i}")))
+        .collect();
+    let opts = ImageOptions {
+        size_bytes: 64 * 1024 * 1024,
+        tree: vec![mkfs::Node::dir("big", files)],
+        ..ImageOptions::default()
+    };
+    let image = mkfs::build(&opts).expect("image builds");
+    let vol = Volume::open(Arc::new(MemDevice::new(image))).expect("open ro");
+
+    let baseline = rss_kib();
+
+    // 1. One walk in batches: no duplicates, no skips, and the last batch is short, not a lie.
+    let mut cursor = vol.open_dir("/big").expect("open dir");
+    assert_eq!(cursor.remaining(), COUNT);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut batches = 0;
+    let mut last_cookie = 0u64;
+    loop {
+        let cookie_before = cursor.cookie();
+        assert_eq!(cookie_before, last_cookie);
+        let batch = cursor.next_batch(BATCH);
+        if batch.is_empty() {
+            break;
+        }
+        batches += 1;
+        assert!(batch.len() <= BATCH);
+        for e in &batch {
+            assert!(seen.insert(e.name.clone()), "duplicate {}", e.name);
+            assert_eq!(e.name_units, name::to_storage(&e.name).expect("units"));
+        }
+        last_cookie = cursor.cookie();
+        assert_eq!(last_cookie, cookie_before + batch.len() as u64);
+    }
+    assert_eq!(seen.len(), COUNT, "every entry exactly once");
+    assert_eq!(batches, COUNT.div_ceil(BATCH));
+    assert_eq!(cursor.remaining(), 0);
+
+    // 2. A cookie is a resumable position, not a hint.
+    cursor.seek(0);
+    let first = cursor.next_batch(BATCH);
+    assert_eq!(first[0].name, "file-00000.txt");
+    cursor.seek(last_cookie - 1);
+    let tail = cursor.next_batch(BATCH);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].name, format!("file-{:05}.txt", COUNT - 1));
+
+    // 3. Two interleaved walks of the same directory must not share state.
+    let mut a = vol.open_dir("/big").expect("cursor a");
+    let mut b = vol.open_dir("/big").expect("cursor b");
+    let mut from_a = Vec::new();
+    let mut from_b = Vec::new();
+    loop {
+        let ba = a.next_batch(32);
+        let bb = b.next_batch(16);
+        from_a.extend(ba.iter().map(|e| e.name.clone()));
+        from_b.extend(bb.iter().map(|e| e.name.clone()));
+        if ba.is_empty() && bb.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(from_a.len(), COUNT);
+    assert_eq!(from_b.len(), COUNT);
+    assert_eq!(from_a, from_b, "the two walks see the same sequence");
+
+    // 4. Footprint: walking 5,000 entries must not cost 32 MiB of resident memory.
+    let after = rss_kib();
+    assert!(
+        after.saturating_sub(baseline) < 32 * 1024,
+        "enumeration grew RSS by {} KiB",
+        after.saturating_sub(baseline)
+    );
+
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+}

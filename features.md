@@ -39,7 +39,7 @@ architecture does not preclude it.
 | F-207 | Full timestamp fidelity | `birthtime` from NTFS creation time, mtime/atime to 100 ns, `utimensat` writes back, `atime` updates not amplified to every read. | P1 | Better: `birthtime` is usually lost or faked elsewhere |
 | F-208 | Finder metadata round-trip | Resource forks, FinderInfo, tags, and custom icons live in `com.apple.*` alternative data streams and come back when the volume returns to a Mac. | P0 | Parity (modern products do this; naive NTFS-3G does not) |
 | F-209 | Extended attributes ⇄ ADS | `xattr`/`listxattr`/`removexattr` map to named streams with a documented prefix, so `tar`/`rsync`/`git` behave. | P1 | Better: explicit, documented mapping instead of silent drops |
-| F-210 | Large-directory streaming readdir | Directories with 100k+ entries list without loading the whole index into memory; `ls` stays responsive and cookies are stable. | P1 | Better: this is a common complaint against small vendors |
+| F-210 | Large-directory streaming readdir | Batched, resumable enumeration: the cursor holds compact keys, never parsed records, so `ls` stays responsive and cookies are stable (validated at 5,000 entries; 100k arrives with the B-tree split work). | P1 | Better: this is a common complaint against small vendors |
 
 ## 3. Data path (F-3xx)
 

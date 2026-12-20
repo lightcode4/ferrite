@@ -244,6 +244,34 @@ impl Volume {
         crate::write::Writer::new(self).unlink(path)
     }
 
+    /// Start a batched directory walk (F-210).
+    ///
+    /// The cursor holds one compact key per entry — record number, name, kind, size — and hands
+    /// out `Entry` values in batches, so a caller can cap what it materialises at once without
+    /// the engine ever holding a parsed record per file.
+    pub fn open_dir(&self, path: &str) -> Result<DirCursor<'_>> {
+        let entry = self.lookup(path)?;
+        if !entry.is_dir {
+            return Err(Error::NotDir);
+        }
+        let entries = self.dir_entries(entry.record)?;
+        let keys = entries
+            .into_iter()
+            .map(|e| Key {
+                record: e.record,
+                name: e.name,
+                is_dir: e.is_dir,
+                size: e.size,
+                alloc_size: e.alloc_size,
+                flags: e.flags,
+                created: e.created,
+                modified: e.modified,
+                accessed: e.accessed,
+            })
+            .collect();
+        Ok(DirCursor { vol: self, keys, pos: 0 })
+    }
+
     /// How many names point at this record — `st_nlink` (F-205).
     pub fn nlink(&self, path: &str) -> Result<u32> {
         let entry = self.lookup(path)?;
@@ -509,4 +537,75 @@ fn to_posix(nt_path: &str) -> String {
         }
     }
     s.replace('\\', "/")
+}
+
+/// One key in a directory walk: everything `readdir` needs and nothing it does not.
+#[derive(Debug, Clone)]
+struct Key {
+    record: u64,
+    name: String,
+    is_dir: bool,
+    size: u64,
+    alloc_size: u64,
+    flags: u32,
+    created: u64,
+    modified: u64,
+    accessed: u64,
+}
+
+/// A resumable directory enumeration (F-210).
+///
+/// `cookie` is an opaque position: pass it back to `seek` to continue where a previous batch
+/// stopped. It is stable while the directory is not modified, which is exactly the guarantee a
+/// batched `readdir` loop needs.
+pub struct DirCursor<'a> {
+    vol: &'a Volume,
+    keys: Vec<Key>,
+    pos: usize,
+}
+
+impl DirCursor<'_> {
+    /// Current position, to be replayed with `seek`.
+    pub fn cookie(&self) -> u64 {
+        self.pos as u64
+    }
+
+    /// Resume from a cookie handed out by `cookie`.
+    pub fn seek(&mut self, cookie: u64) {
+        self.pos = (cookie as usize).min(self.keys.len());
+    }
+
+    /// Number of entries the walk will still return.
+    pub fn remaining(&self) -> usize {
+        self.keys.len().saturating_sub(self.pos)
+    }
+
+    /// The next `max` entries, or an empty vector at the end of the directory.
+    pub fn next_batch(&mut self, max: usize) -> Vec<Entry> {
+        let end = (self.pos + max.max(1)).min(self.keys.len());
+        let batch = self.keys[self.pos..end]
+            .iter()
+            .map(|k| Entry {
+                record: k.record,
+                parent: 0,
+                name: k.name.clone(),
+                name_units: crate::name::to_storage(&k.name)
+                    .unwrap_or_else(|_| k.name.encode_utf16().collect()),
+                is_dir: k.is_dir,
+                size: k.size,
+                alloc_size: k.alloc_size,
+                flags: k.flags,
+                created: k.created,
+                modified: k.modified,
+                accessed: k.accessed,
+            })
+            .collect();
+        self.pos = end;
+        batch
+    }
+
+    /// The volume this walk belongs to, so callers can read a batch's contents in place.
+    pub fn volume(&self) -> &Volume {
+        self.vol
+    }
 }

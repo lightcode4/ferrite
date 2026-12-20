@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ferrite-core", "crates/ferrite-cli"]
+members = ["crates/ferrite-core", "crates/ferrite-cli", "xtask"]
 
 [workspace.package]
 version = "0.1.0"

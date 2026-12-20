@@ -83,7 +83,7 @@ fn t_101_ro_mount_lists_and_reads_fixture() {
 
 /// T-201: lookup is case-insensitive through the volume's `$UpCase`, storage keeps original case.
 #[test]
-fn t_201_case_fold_lookup_preserves_stored_case() {
+fn t_201_case_fold_uses_volume_upcase() {
     let fx = demo();
     let vol = fx.open();
 
@@ -96,7 +96,7 @@ fn t_201_case_fold_lookup_preserves_stored_case() {
 
 /// T-202: NFC and NFD spellings are distinct files, and neither is rewritten.
 #[test]
-fn t_202_unicode_twins_stay_distinct() {
+fn t_202_no_unicode_normalization() {
     let fx = demo();
     let vol = fx.open();
 
@@ -304,7 +304,7 @@ fn t_210_large_dir_walk_reads_every_entry() {
 
 /// T-301: sparse file holes read as zeros; extents are followed, not flattened.
 #[test]
-fn t_301_sparse_hole_reads_as_zeros() {
+fn t_301_extents_and_sparse_read() {
     let tree = vec![Node::file("sparse.bin", "TAIL").sparse()];
     let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
     let vol = fx.open();
@@ -329,7 +329,7 @@ fn t_302_fragmented_file_reads_in_order() {
 
 /// T-303: an LZNT1-compressed attribute is decompressed on read.
 #[test]
-fn t_303_compressed_file_reads_transparently() {
+fn t_303_lznt1_read() {
     let payload = "compressed payload;".repeat(100);
     let tree = vec![Node::file("packed.bin", payload.clone()).compressed()];
     let fx = Fixture::build(ImageOptions { tree, ..ImageOptions::default() });
