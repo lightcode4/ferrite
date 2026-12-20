@@ -217,6 +217,67 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             }
             Ok(if findings.is_empty() { EXIT_OK } else { EXIT_REFUSED })
         }
+        "repair" => {
+            // `ferrite repair <image> [--wal DIR]` — reconcile $Bitmap, refuse anything else (F-406).
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let wal_dir = args
+                .iter()
+                .position(|a| a == "--wal")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
+            let wal = Arc::new(ferrite_core::txn::Wal::open(&wal_dir)?);
+            let vol = Volume::open_rw(dev.clone(), wal)?;
+            let report = ferrite_core::repair::repair_bitmap(&vol)?;
+            if let Some(reason) = &report.refused {
+                if json {
+                    println!(
+                        "{{\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                        json_string(reason)
+                    );
+                } else {
+                    println!("{path}: {reason}");
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_REFUSED);
+            }
+            if json {
+                let items: Vec<String> = report
+                    .changes
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{{\"lcn\":{},\"was_used\":{},\"now_used\":{},\"detail\":{}}}",
+                            c.lcn,
+                            c.was_used,
+                            c.now_used,
+                            json_string(&c.detail)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"repaired\":true,\"changes\":[{}]}}",
+                    items.join(",")
+                );
+            } else if report.changes.is_empty() {
+                println!("{path}: $Bitmap already consistent");
+            } else {
+                for c in &report.changes {
+                    println!(
+                        "{path}: cluster {} {} -> {} ({})",
+                        c.lcn,
+                        if c.was_used { "used" } else { "free" },
+                        if c.now_used { "used" } else { "free" },
+                        c.detail
+                    );
+                }
+                println!("{path}: {} cluster(s) reconciled", report.changes.len());
+            }
+            // Leave the volume clean: an open RW session sets the dirty flag (F-402).
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
         "image" => {
             if positional.get(1).map(|s| s.as_str()) != Some("create") {
                 return Ok(usage());

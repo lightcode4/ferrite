@@ -2,16 +2,16 @@
 
 use std::sync::Arc;
 
-use ferrite_core::blockdev::MemDevice;
+use ferrite_core::blockdev::{BlockDevice, MemDevice};
 use ferrite_core::mkfs::{self, ImageOptions, Node};
 use ferrite_core::verify::{self, Class};
 use ferrite_core::Volume;
 
 fn image() -> Vec<u8> {
-    let payload: Vec<u8> = (0..9_000u32).map(|i| (i % 251) as u8).collect();
+    let payload = "0123456789abcdef".repeat(600); // 9,600 ASCII bytes
     let tree = vec![
         Node::file("notes.txt", "hello verifier"),
-        Node::file("big.bin", String::from_utf8_lossy(&payload).to_string()),
+        Node::file("big.bin", payload),
         Node::dir(
             "sub",
             vec![Node::file("inner.txt", "inner"), Node::file("deep.bin", "x".repeat(3_000))],
@@ -166,4 +166,105 @@ fn run_check_names_each_defect() {
     let short = verify::check_runs(&[run(0, 10, 1)], 100, cs, 1 << 20, cs);
     assert!(short.iter().any(|f| f.code == verify::RUNS_SHORT));
     assert!(short.iter().all(|f| f.class == Class::Runlist));
+}
+
+/// Repair reconciles `$Bitmap` with record ownership — three leaks and two double-frees — and
+/// refuses outright when the records themselves disagree (T-406 / F-406).
+#[test]
+fn t_406_bitmap_repair_scoped() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let clean = image();
+    let dir = std::env::temp_dir().join(format!("ferrite-repair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dev = Arc::new(MemDevice::new(clean.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let info = vol.info().expect("info");
+        let runs = vol.bitmap_runs().expect("bitmap runs");
+        let bm_lcn = runs[0].lcn.expect("bitmap lcn");
+        let cs = vol.cluster_size() as u64;
+
+        // Pick five free clusters: three become leaks, two we clear even though a record owns
+        // them (double-frees).
+        let bits = vol.bitmap_stream().expect("bitmap");
+        let free: Vec<u64> = (0..info.cluster_count)
+            .filter(|l| bits[(l / 8) as usize] & (1 << (l % 8)) == 0)
+            .collect();
+        assert!(free.len() > 10, "fixture needs free clusters");
+        let leaks = &free[0..3];
+
+        // A cluster owned by a user file, for the free-side injection.
+        let big = vol.lookup("big.bin").expect("big.bin");
+        let rec = vol.record(big.record).expect("record");
+        let owned = match &rec.data_attr().expect("data").expect("some").value {
+            ferrite_core::attr::Value::NonResident(nr) => nr.runs[0].lcn.expect("lcn"),
+            _ => panic!("big.bin should be non-resident"),
+        };
+
+        let mut bytes = clean.clone();
+        let touch = |bytes: &mut [u8], l: u64, on: bool| {
+            let byte = bm_lcn * cs + l / 8;
+            let mask = 1u8 << (l % 8);
+            if on {
+                bytes[byte as usize] |= mask;
+            } else {
+                bytes[byte as usize] &= !mask;
+            }
+        };
+        for l in leaks {
+            touch(&mut bytes, *l, true);
+        }
+        touch(&mut bytes, owned, false);
+        touch(&mut bytes, owned + 1, false);
+        dev.write_at(0, &bytes).ok();
+        drop(vol);
+    }
+
+    // The injected state is exactly what verify reports: five bitmap findings.
+    let broken = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
+    let bitmap_only: Vec<_> = findings.iter().filter(|f| f.class == Class::Bitmap).collect();
+    assert_eq!(bitmap_only.len(), 5, "three leaks and two double-frees: {:?}", findings.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>());
+
+    // Repair under a writable handle.
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let report = repair::repair_bitmap(&vol).expect("repair runs");
+    assert!(report.refused.is_none(), "must not refuse: {:?}", report.refused);
+    assert_eq!(report.changes.len(), 5, "{:?}", report.changes);
+    assert_eq!(report.changes.iter().filter(|c| c.now_used).count(), 2);
+    assert_eq!(report.changes.iter().filter(|c| !c.now_used).count(), 3);
+    vol.close_clean().expect("clean unmount");
+
+    // After repair the volume verifies clean and the file still reads.
+    let fixed = dev.snapshot();
+    let vol = Volume::open(Arc::new(MemDevice::new(fixed.clone()))).expect("remount");
+    let after = verify::verify_deep(&vol);
+    assert!(after.is_empty(), "{:?}", after.iter().map(|f| (&f.code, &f.detail)).collect::<Vec<_>>());
+    assert_eq!(vol.read_file("big.bin").expect("read big.bin").len(), 9_600);
+
+    // A structurally broken volume is refused, not "repaired".
+    let vol = open(&clean);
+    let big = vol.lookup("big.bin").expect("big.bin");
+    let rec_off = vol.mft_record_offset(big.record).expect("offset");
+    let mut raw = record_bytes_at(&clean, rec_off, vol.record_size() as usize);
+    let data_at = attr_offset(&raw, 0x80);
+    let mut broken = clean.clone();
+    write_at(&mut broken, rec_off + data_at as u64 + 0x30, &(1u64 << 33).to_le_bytes());
+    raw.clear();
+
+    let dev = Arc::new(MemDevice::new(broken));
+    let wal_dir = std::env::temp_dir().join(format!("ferrite-repair-refuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let before = dev.snapshot();
+    let report = repair::repair_bitmap(&vol).expect("repair runs");
+    assert!(report.refused.is_some(), "a broken run list must stop repair");
+    assert!(report.changes.is_empty(), "a refusal must change nothing");
+    assert_eq!(dev.snapshot(), before, "a refusal must not write");
 }

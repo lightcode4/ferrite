@@ -79,8 +79,16 @@ Verified on this machine: macOS 27.2.1 (arm64), `rustc 1.100.0`, `clang`, `swift
 documented prerequisite, not something to work around).
 
 ```bash
+cargo run -p ferrite-cli -- info    <image>
+cargo run -p ferrite-cli -- ls      <image> [dir]
+cargo run -p ferrite-cli -- cat     <image> <path>
+cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
+cargo run -p ferrite-cli -- repair  <image> [--wal DIR]
+cargo run -p ferrite-cli -- rollback <image> [--wal DIR]
+cargo run -p ferrite-cli -- image create <out.img> --size 32MiB
 cargo test -p ferrite-core            # unit + image-based integration tests, no Apple APIs
 cargo test -p ferrite-core --test fs_names
+# Planned, not yet in the tree — do not treat as runnable until the xtask crate lands:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
 cargo xtask spec-lint                 # INV-7: every F-xxx ↔ one T-xxx, test exists
 cargo xtask bench                     # throughput/latency harness, writes results to output/

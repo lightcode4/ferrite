@@ -977,7 +977,7 @@ fn unfix_record(raw: &mut Vec<u8>, sector_size: u32) -> Result<u16> {
 }
 
 /// Replace the first attribute of `type_code` in an unfixed record, keeping its attribute id.
-fn replace_attr(raw: &mut Vec<u8>, type_code: u32, new_attr: &[u8]) -> Result<()> {
+pub(crate) fn replace_attr(raw: &mut Vec<u8>, type_code: u32, new_attr: &[u8]) -> Result<()> {
     let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
     let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
     if start < 0x20 || used > raw.len() || used < start + 4 {
@@ -1108,7 +1108,7 @@ fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
-fn resident_attr(type_code: u32, value: &[u8]) -> Vec<u8> {
+pub(crate) fn resident_attr(type_code: u32, value: &[u8]) -> Vec<u8> {
     let mut a = vec![0u8; 0x18];
     a[0..4].copy_from_slice(&type_code.to_le_bytes());
     a[0x10..0x14].copy_from_slice(&(value.len() as u32).to_le_bytes());
