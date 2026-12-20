@@ -98,35 +98,85 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
     assert_eq!(used_clusters(&after), baseline, "freed clusters must return to $Bitmap");
 }
 
-/// A create that cannot fit in the directory's inline index is refused, not half-applied.
+/// A directory that outgrows its inline index spills into `$INDEX_ALLOCATION`, still resolves
+/// every name, and gives the clusters back when the entries go away.
 #[test]
-fn t_302_index_overflow_is_refused_without_writing() {
+fn t_302_index_split_and_shrink() {
     let original = image();
-    let dir = wal_dir("overflow");
+    let dir = wal_dir("split");
+
+    let used_clusters = |bytes: &[u8]| -> u64 {
+        let vol = Volume::open(Arc::new(MemDevice::new(bytes.to_vec()))).expect("open ro");
+        let bm = vol.bitmap_stream().expect("bitmap");
+        let info = vol.info().expect("info");
+        (0..info.cluster_count)
+            .filter(|l| bm[(*l / 8) as usize] & (1 << (*l % 8)) != 0)
+            .count() as u64
+    };
+    let baseline = used_clusters(&original);
+
+    let dev = Arc::new(MemDevice::new(original.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let created = 120usize;
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let w = Writer::new(&vol);
+
+        for i in 0..created {
+            let name = format!("entry-{i:04}.txt");
+            let body = format!("body of {i}");
+            w.create_file("", &name, body.as_bytes())
+                .unwrap_or_else(|e| panic!("create {name} failed: {e}"));
+        }
+
+        let listed = vol.list("").expect("list after spill");
+        assert_eq!(listed.len(), created + 1, "filler plus every created entry");
+        for i in (0..created).step_by(7) {
+            let name = format!("entry-{i:04}.txt");
+            vol.lookup(&name).expect("lookup");
+            assert_eq!(vol.read_file(&name).expect("read"), format!("body of {i}").as_bytes());
+        }
+
+        // A lookup that has to descend into the INDX chain, not just the root.
+        assert!(vol.lookup("entry-0119.txt").is_ok());
+
+        // Now take them all away again: the index must fold back to inline and free clusters.
+        for i in 0..created {
+            let name = format!("entry-{i:04}.txt");
+            w.unlink(&name).unwrap_or_else(|e| panic!("unlink {name} failed: {e}"));
+        }
+        assert_eq!(vol.list("").expect("list after shrink").len(), 1);
+        vol.close_clean().expect("clean unmount");
+    }
+
+    let after = dev.snapshot();
+    let ro = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
+    assert_eq!(ro.list("").expect("list").len(), 1);
+    assert_eq!(used_clusters(&after), baseline, "index clusters must return to $Bitmap");
+}
+/// Refusals are refusals: they leave the volume untouched instead of half-applying.
+#[test]
+fn t_204_refusals_do_not_write() {
+    let original = image();
+    let dir = wal_dir("refuse");
     let dev = Arc::new(MemDevice::new(original.clone()));
     let wal = Arc::new(Wal::open(&dir).expect("wal"));
     let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
     let w = Writer::new(&vol);
 
-    // Fill the root's inline index until one more entry cannot fit.
-    let mut created = 0usize;
-    loop {
-        let name = format!("f{created:04}.txt");
-        match w.create_file("", &name, b"x") {
-            Ok(_) => created += 1,
-            Err(ferrite_core::Error::Unsupported(_) | ferrite_core::Error::InvalidArg(_)) => break,
-            Err(e) => panic!("unexpected failure on {name}: {e}"),
-        }
-        if created > 200 {
-            panic!("builder should have run out of room long before 200 entries");
-        }
-    }
-    assert!(created > 0);
+    let before = dev.snapshot();
+    let err = w.unlink("filler").err().expect("non-empty unlink must fail");
+    assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "got {err:?}");
+    assert_eq!(dev.snapshot(), before, "a refused unlink must not touch the disk");
 
-    // The refusal left the volume consistent: everything created still reads back.
-    for i in 0..created {
-        let name = format!("f{i:04}.txt");
-        assert_eq!(vol.read_file(&name).expect("read back"), b"x", "lost {name}");
-    }
-    assert_eq!(vol.list("").expect("list").len(), created + 1, "filler plus what we created");
+    let err = w.unlink("nope.txt").err().expect("missing unlink must fail");
+    assert!(matches!(err, ferrite_core::Error::NotFound), "got {err:?}");
+    assert_eq!(dev.snapshot(), before);
+
+    w.create_file("", "dup.txt", b"first").expect("create");
+    let after_first = dev.snapshot();
+    let err = w.create_file("", "dup.txt", b"second").err().expect("duplicate must fail");
+    assert!(matches!(err, ferrite_core::Error::InvalidArg(_)), "got {err:?}");
+    assert_eq!(dev.snapshot(), after_first, "a refused create must not touch the disk");
+    assert_eq!(vol.read_file("dup.txt").expect("read"), b"first");
 }

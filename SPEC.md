@@ -189,7 +189,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | F | Acceptance criteria | Test | Suite |
 |---|---|---|---|
 | F-301 | Fragmenting a file with 200 discontiguous runs reads back correctly at every offset; a sparse file with two data regions reads zeros in the hole; read of 1 byte at the last byte of the file returns only that byte. | `T-301` `t_301_extents_and_sparse_read` | `core_data` |
-| F-302 | Append 10,000 records, overwrite the middle, and grow `$MFT` beyond its current extent; all reads correct; `$Bitmap` free count matches an independent recount; `$MFT` mirror is updated. | `T-302` `t_302_alloc_extend_overwrite` | `core_data` |
+| F-302 | Append 10,000 records, overwrite the middle, grow `$MFT` beyond its current extent, and grow a directory's index past its inline `$INDEX_ROOT` into `$INDEX_ALLOCATION` and back; all reads correct; `$Bitmap` free count matches an independent recount; `$MFT` mirror is updated. | `T-302` `t_302_alloc_extend_overwrite` | `core_data` |
 | F-303 | A fixture file compressed with LZNT1 reads correctly (full file and random 4 KiB slices); a file with inconsistent compression units returns `EIO` rather than decoded garbage. | `T-303` `t_303_lznt1_read` | `core_data` |
 | F-304 | Writing into a compressed file fails with `EOPNOTSUPP` and leaves the file unchanged (sha256 stable); with the opt-in policy, the write succeeds, the file becomes uncompressed, and content matches byte-for-byte. | `T-304` `t_304_compressed_write_policy` | `core_data` |
 | F-305 | `truncate` up by 1 GiB produces sparse zeros (no cluster allocation, verified via `$Bitmap` delta); truncate down shrinks valid-data-length; a fixture with `$DATA` size > valid-data-length reads zeros past valid data, never stale bytes. | `T-305` `t_305_size_vs_vdl` | `core_data` |
@@ -260,13 +260,23 @@ directory, combinational Unicode names, 512 B-sector and 64 KiB-cluster volumes.
 `tests/fixtures/manifest.toml` pins each image's logical content + sha256 of a deterministic build;
 a mismatch fails the suite before any test runs.
 
-### 5.3 External validation
+### 5.3 Mechanism tests
+
+One acceptance test per feature (INV-7) does not mean one test per mechanism. A mechanism that
+several features stand on may carry its own regression test, named with the prefix of the feature
+that owns it: `t_302_index_split_and_shrink` (directory index spills to `$INDEX_ALLOCATION` and folds
+back, freeing every cluster it took), `t_204_refusals_do_not_write` (a refused unlink or create
+leaves the device bytes untouched), and the in-module round-trips under `write::tests`,
+`write::tests2`. These are gates on the *implementation*, not second acceptance criteria: they may
+not replace a `T-xxx` test, and they must stay green for the owning feature to count as done.
+
+### 5.4 External validation
 
 Any test that mutates an image ends with an independent read: `ntfsinfo`/`ntfsls` for structure, and
 for the release gate a **Windows VM** mount for the real acceptance question ("does Windows accept
 this volume cleanly?"). `T-102`, `T-104`, `T-502` are not allowed to pass on our own reader alone.
 
-### 5.4 Crash injection
+### 5.5 Crash injection
 
 `FERRITE_CRASH_AT=n` aborts at the n-th write barrier, `FERRITE_TORN_WRITE=1` writes half a cluster,
 `FERRITE_LOSE_UNFLUSHED=1` drops everything not fsynced. `T-404` sweeps all three across a workload

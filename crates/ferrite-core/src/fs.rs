@@ -228,7 +228,8 @@ impl Volume {
         self.read_dir(dir)?.collect()
     }
 
-    fn read_indx(&self, dir: u64, vcn: u64) -> Result<Vec<u8>> {
+    /// Raw bytes of one INDX block, for the write path as well as the iterator.
+    pub fn read_indx(&self, dir: u64, vcn: u64) -> Result<Vec<u8>> {
         let rec = self.record(dir)?;
         let alloc = rec
             .attr(ATTR_INDEX_ALLOCATION)?

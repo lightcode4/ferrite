@@ -12,10 +12,10 @@
 //! - `$MFT` record allocation scans record headers for a free slot; the `$MFT::$BITMAP` stream is
 //!   not maintained yet (noted in AGENTS.md as a Part 2 gap).
 
-use crate::attr::{ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION};
+use crate::attr::{ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION};
 use crate::blockdev::{read_runs, BlockDevice};
 use crate::error::{Error, Result};
-use crate::index::{self, IndexEntry, ROOT_HEADER_OFF};
+use crate::index::{self, IndexEntry, INDX_HEADER_OFF, ROOT_HEADER_OFF};
 use crate::mft::{FILE_ATTR_ARCHIVE, Record};
 use crate::name;
 use crate::runlist::{self, DataRun};
@@ -185,6 +185,8 @@ impl<'a> Writer<'a> {
                 is_last: false,
             },
             true,
+            &mut alloc,
+            &mut plan,
         )?;
 
         self.commit(number, &rec, Some((parent.record, &parent_raw)), &alloc, plan)?;
@@ -200,11 +202,11 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut freed = Vec::new();
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new() };
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
-                freed.extend(nr.runs.clone());
+                plan.freed.extend(nr.runs.clone());
             }
         }
 
@@ -227,9 +229,10 @@ impl<'a> Writer<'a> {
                 is_last: false,
             },
             false,
+            &mut alloc,
+            &mut plan,
         )?;
 
-        let plan = Plan { writes: Vec::new(), freed };
         self.commit(entry.record, &cleared, Some((entry.parent, &parent_raw)), &alloc, plan)
     }
 
@@ -302,7 +305,8 @@ impl<'a> Writer<'a> {
             ],
         )?;
 
-        let parent_raw = self.parent_with_entry(entry.parent, updated_key, true)?;
+        let parent_raw =
+            self.parent_with_entry(entry.parent, updated_key, true, &mut alloc, &mut plan)?;
         self.commit(entry.record, &rebuilt, Some((entry.parent, &parent_raw)), &alloc, plan)
     }
 
@@ -374,10 +378,9 @@ impl<'a> Writer<'a> {
         Ok(nonresident_attr(&runs, alloc_size, content.len() as u64, content.len() as u64))
     }
 
-    /// Rebuild the parent's `$INDEX_ROOT` with `entry` inserted (or removed).
-    fn parent_with_entry(&self, parent: u64, entry: IndexEntry, insert: bool) -> Result<Vec<u8>> {
-        let raw = self.vol.mft_record_raw(parent)?;
-        let rec = self.vol.record(parent)?;
+    /// Read every key in a directory, following the INDX chain (end markers excluded).
+    fn all_entries(&self, dir: u64) -> Result<Vec<IndexEntry>> {
+        let rec = self.vol.record(dir)?;
         let root = rec
             .attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
@@ -387,46 +390,146 @@ impl<'a> Writer<'a> {
                 return Err(Error::Corrupt("$INDEX_ROOT must be resident"))
             }
         };
-        let flags = u8::from(value.len() > 0x1C && value[0x1C] & 1 != 0);
-        if flags == 1 {
-            return Err(Error::Unsupported(
-                "directory index has spilled to INDX blocks; split is not implemented",
-            ));
+        let mut out = Vec::new();
+        let mut next = None;
+        for e in index::parse_block(value, ROOT_HEADER_OFF)? {
+            if e.is_last {
+                next = e.child_vcn;
+            } else {
+                out.push(e);
+            }
         }
+        let mut hops = 0;
+        while let Some(vcn) = next {
+            hops += 1;
+            if hops > 4096 {
+                return Err(Error::Corrupt("index chain does not terminate"));
+            }
+            let entries = index::parse_block(&self.vol.read_indx(dir, vcn)?, INDX_HEADER_OFF)?;
+            next = None;
+            for e in entries {
+                if e.is_last {
+                    next = e.child_vcn;
+                } else {
+                    out.push(e);
+                }
+            }
+        }
+        Ok(out)
+    }
 
-        let mut entries = index::parse_block(value, ROOT_HEADER_OFF)?;
-        let target_units = &entry.name.name;
-        // A rewrite of an existing file replaces its own key, so drop same-name/same-record
-        // entries first; anything else with this name is a genuine conflict.
+    /// Apply one insert or removal to a directory, rebuilding its whole index.
+    ///
+    /// Rebuilding rather than surgically inserting is deliberate for v1: the resulting tree is
+    /// exactly what the fixture builder emits (a root pointing at a chain of INDX blocks), so it
+    /// is a shape our reader already proves and Windows already accepts. Sorting the keys costs
+    /// one directory walk per mutation, which F-308's stress test will price out.
+    fn parent_with_entry(
+        &self,
+        parent: u64,
+        entry: IndexEntry,
+        insert: bool,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Vec<u8>> {
+        let rec = self.vol.record(parent)?;
+        let raw = self.vol.mft_record_raw(parent)?;
+        let root_value = match &rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+            .value
+        {
+            crate::attr::Value::Resident(v) => *v,
+            crate::attr::Value::NonResident(_) => {
+                return Err(Error::Corrupt("$INDEX_ROOT must be resident"))
+            }
+        };
+
+        let mut entries = self.all_entries(parent)?;
+        let target = &entry.name.name;
         entries.retain(|e| {
-            e.is_last
-                || !(self.vol.upcase().cmp_name(&e.name.name, target_units).is_eq()
-                    && e.file_ref == entry.file_ref)
+            !(self.vol.upcase().cmp_name(&e.name.name, target).is_eq()
+                && e.file_ref == entry.file_ref)
         });
         if insert {
-            if entries.iter().any(|e| {
-                !e.is_last && self.vol.upcase().cmp_name(&e.name.name, target_units).is_eq()
-            }) {
+            if entries
+                .iter()
+                .any(|e| self.vol.upcase().cmp_name(&e.name.name, target).is_eq())
+            {
                 return Err(Error::InvalidArg("name already exists in this directory".into()));
             }
-            let pos = entries
-                .iter()
-                .position(|e| {
-                    e.is_last || self.vol.upcase().cmp_name(&e.name.name, target_units).is_gt()
-                })
-                .unwrap_or(entries.len());
-            entries.insert(pos, entry);
+            entries.push(entry);
+        }
+        entries.sort_by(|a, b| self.vol.upcase().cmp_name(&a.name.name, &b.name.name));
+
+        // Retire the old INDX allocation; the rebuild may or may not need a new one.
+        if let Some(a) = rec.attr(ATTR_INDEX_ALLOCATION)? {
+            if let crate::attr::Value::NonResident(nr) = &a.value {
+                alloc.free(&nr.runs);
+                plan.freed.extend(nr.runs.clone());
+            }
         }
 
-        let rebuilt = rebuild_index_root(value, &entries)?;
-        let attrs = replace_resident(raw, ATTR_INDEX_ROOT, rebuilt)?;
+        let attrs = collect_attrs(&raw)?;
+        let without_root: Vec<Vec<u8>> = attrs
+            .into_iter()
+            .filter(|a| attr_type(a) != ATTR_INDEX_ROOT && attr_type(a) != ATTR_INDEX_ALLOCATION)
+            .collect();
+
+        // Try inline first: one record, no allocation.
+        let inline_value = rebuild_index_root(&root_value, &entries, false)?;
+        let mut candidate = without_root.clone();
+        candidate.push(resident_attr(ATTR_INDEX_ROOT, &inline_value));
+        if let Ok(record) = assemble(
+            self.vol.record_size(),
+            self.vol.sector_size(),
+            parent,
+            rec.sequence,
+            rec.flags,
+            &candidate,
+        ) {
+            return Ok(record);
+        }
+
+        // Spill: pack the sorted keys into INDX blocks, one cluster each.
+        let block_size = self.vol.info()?.index_block_size as usize;
+        let cs = alloc.cluster_size() as usize;
+        if block_size != cs {
+            return Err(Error::Unsupported(
+                "index block size differs from cluster size; split path assumes one block per cluster",
+            ));
+        }
+        let chunks = pack_blocks(&entries, block_size)?;
+        let runs = alloc.alloc(chunks.len() as u64)?;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let vcn = i as u64;
+            let next_vcn = (i + 1 < chunks.len()).then_some(vcn + 1);
+            let block = build_indx_block(vcn, chunk, next_vcn, self.vol.sector_size())?;
+            let lcn = runs
+                .iter()
+                .find(|r| vcn >= r.vcn && vcn < r.vcn + r.length)
+                .and_then(|r| r.lcn)
+                .ok_or(Error::Corrupt("index blocks were not allocated contiguously"))?;
+            plan.writes.push(((lcn + (vcn - 0)) * cs as u64, block));
+        }
+
+        let spilled_value = rebuild_index_root(&root_value, &[], true)?;
+        let alloc_value = nonresident_typed(
+            ATTR_INDEX_ALLOCATION,
+            &runs,
+            chunks.len() as u64 * cs as u64,
+            chunks.len() as u64 * cs as u64,
+        );
+        let mut final_attrs = without_root;
+        final_attrs.push(resident_attr(ATTR_INDEX_ROOT, &spilled_value));
+        final_attrs.push(alloc_value);
         assemble(
             self.vol.record_size(),
             self.vol.sector_size(),
             parent,
             rec.sequence,
             rec.flags,
-            &attrs,
+            &final_attrs,
         )
     }
 
@@ -600,15 +703,159 @@ fn assemble(
     off += 4;
     buf[0x18..0x1C].copy_from_slice(&(off as u32).to_le_bytes());
     buf[0x28..0x2A].copy_from_slice(&(attrs.len() as u16 + 1).to_le_bytes());
-    Record::refix(&mut buf, sector_size)?;
+    // A brand-new record needs `protect` (save, then mark); `refix` would overwrite the bytes
+    // it is supposed to be protecting.
+    Record::protect(&mut buf, sector_size, 1)?;
     Ok(buf)
 }
 
-/// Replace one resident attribute's value in a record, rebuilding the attribute chain.
-fn replace_resident(raw: Vec<u8>, type_code: u32, value: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+/// Re-encode an index root. `spilled` writes the "keys live in INDX blocks" shape: a single end
+/// entry pointing at VCN 0 and the allocation flag set.
+fn rebuild_index_root(original: &[u8], entries: &[IndexEntry], spilled: bool) -> Result<Vec<u8>> {
+    let header_len = 0x20usize;
+    let mut value = original[..header_len.min(original.len())].to_vec();
+    value.resize(header_len, 0);
+
+    let mut encoded = Vec::new();
+    if spilled {
+        encoded.extend_from_slice(&encode_index_entry(&IndexEntry {
+            file_ref: 0,
+            name: empty_file_name(),
+            child_vcn: Some(0),
+            is_last: true,
+        })?);
+    } else {
+        for e in entries {
+            encoded.extend_from_slice(&encode_index_entry(e)?);
+        }
+        encoded.extend_from_slice(&encode_index_entry(&IndexEntry {
+            file_ref: 0,
+            name: empty_file_name(),
+            child_vcn: None,
+            is_last: true,
+        })?);
+    }
+    let index_len = encoded.len() as u32;
+    value[0x14..0x18].copy_from_slice(&index_len.to_le_bytes());
+    let alloc = (original.len().max(header_len + encoded.len()) - header_len) as u32;
+    value[0x18..0x1C].copy_from_slice(&alloc.to_le_bytes());
+    value[0x1C] = u8::from(spilled);
+    value.extend_from_slice(&encoded);
+    Ok(value)
+}
+
+fn empty_file_name() -> crate::mft::FileName {
+    crate::mft::FileName {
+        parent: 0,
+        name: Vec::new(),
+        name_string: String::new(),
+        namespace: 3,
+        flags: 0,
+        alloc_size: 0,
+        size: 0,
+        created: 0,
+        modified: 0,
+        mft_modified: 0,
+        accessed: 0,
+    }
+}
+
+/// Split keys into blocks that each fit `block_size` bytes, one end marker per block.
+fn pack_blocks(entries: &[IndexEntry], block_size: usize) -> Result<Vec<Vec<IndexEntry>>> {
+    let capacity = block_size
+        .checked_sub(0x40 + 16)
+        .ok_or(Error::InvalidArg("index block is too small for entries".into()))?;
+    let mut out: Vec<Vec<IndexEntry>> = Vec::new();
+    let mut cur: Vec<IndexEntry> = Vec::new();
+    let mut bytes = 0usize;
+    for e in entries {
+        let size = encode_index_entry(e)?.len();
+        if size > capacity {
+            return Err(Error::InvalidArg("a single name is too large for an index block".into()));
+        }
+        if !cur.is_empty() && bytes + size > capacity {
+            out.push(std::mem::take(&mut cur));
+            bytes = 0;
+        }
+        bytes += size;
+        cur.push(e.clone());
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// One INDX block: magic, fixup, header at 0x18, entries at 0x40, chain pointer at the end entry.
+fn build_indx_block(
+    vcn: u64,
+    children: &[IndexEntry],
+    next_vcn: Option<u64>,
+    sector_size: u32,
+) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    buf[0..4].copy_from_slice(b"INDX");
+    let usa_off = 0x28usize;
+    let usa_count = 1 + buf.len() / sector_size as usize;
+    buf[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
+    buf[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    buf[0x10..0x18].copy_from_slice(&vcn.to_le_bytes());
+
+    let mut entries = Vec::new();
+    for e in children {
+        entries.extend_from_slice(&encode_index_entry(e)?);
+    }
+    entries.extend_from_slice(&encode_index_entry(&IndexEntry {
+        file_ref: 0,
+        name: empty_file_name(),
+        child_vcn: next_vcn,
+        is_last: true,
+    })?);
+
+    let entries_start = 0x40usize;
+    if entries_start + entries.len() > buf.len() {
+        return Err(Error::InvalidArg("index block overflow".into()));
+    }
+    buf[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
+    buf[0x1C..0x20].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    let block_alloc = (buf.len() - entries_start) as u32;
+    buf[0x20..0x24].copy_from_slice(&block_alloc.to_le_bytes());
+    buf[0x24] = 1;
+    buf[entries_start..entries_start + entries.len()].copy_from_slice(&entries);
+
+    crate::mft::Record::protect(&mut buf, sector_size, 1)?;
+    Ok(buf)
+}
+
+/// Non-resident attribute of an arbitrary type (the index allocation needs its own type code).
+fn nonresident_typed(type_code: u32, runs: &[DataRun], alloc: u64, size: u64) -> Vec<u8> {
+    let segments: Vec<(Option<u64>, u64)> = runs.iter().map(|r| (r.lcn, r.length)).collect();
+    let encoded = runlist::encode(&segments);
+    let mut a = vec![0u8; 0x40];
+    a[0..4].copy_from_slice(&type_code.to_le_bytes());
+    a[8] = 1;
+    a[0x0A..0x0C].copy_from_slice(&0x40u16.to_le_bytes());
+    let last_vcn = runlist::total_clusters(runs).saturating_sub(1);
+    a[0x18..0x20].copy_from_slice(&last_vcn.to_le_bytes());
+    a[0x20..0x22].copy_from_slice(&0x40u16.to_le_bytes());
+    a[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
+    a[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+    a[0x38..0x40].copy_from_slice(&size.to_le_bytes());
+    a.extend_from_slice(&encoded);
+    a.resize(align8(a.len()), 0);
+    let len = a.len() as u32;
+    a[4..8].copy_from_slice(&len.to_le_bytes());
+    a
+}
+
+fn attr_type(attr: &[u8]) -> u32 {
+    u32::from_le_bytes([attr[0], attr[1], attr[2], attr[3]])
+}
+
+/// Split a raw record into its attribute blobs, in on-disk order.
+fn collect_attrs(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut off = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
-    let mut replaced = false;
     while off + 8 <= raw.len() {
         let t = u32::from_le_bytes(raw[off..off + 4].try_into().map_err(|_| Error::Corrupt("attr"))?);
         if t == 0xFFFF_FFFF {
@@ -619,36 +866,10 @@ fn replace_resident(raw: Vec<u8>, type_code: u32, value: Vec<u8>) -> Result<Vec<
         if len < 0x18 || off + len > raw.len() {
             return Err(Error::Corrupt("attribute chain is broken"));
         }
-        if t == type_code && !replaced {
-            out.push(resident_attr(type_code, &value));
-            replaced = true;
-        } else {
-            out.push(raw[off..off + len].to_vec());
-        }
+        out.push(raw[off..off + len].to_vec());
         off += len;
     }
-    if !replaced {
-        return Err(Error::Corrupt("attribute to replace is missing"));
-    }
     Ok(out)
-}
-
-/// Re-encode an index root with a new entry list.
-fn rebuild_index_root(original: &[u8], entries: &[IndexEntry]) -> Result<Vec<u8>> {
-    let header_len = 0x20usize;
-    let mut value = original[..header_len.min(original.len())].to_vec();
-    value.resize(header_len, 0);
-    let mut encoded = Vec::new();
-    for e in entries {
-        encoded.extend_from_slice(&encode_index_entry(e)?);
-    }
-    let index_len = encoded.len() as u32;
-    value[0x14..0x18].copy_from_slice(&index_len.to_le_bytes());
-    let alloc = (original.len().max(header_len + encoded.len()) - header_len) as u32;
-    value[0x18..0x1C].copy_from_slice(&alloc.to_le_bytes());
-    value[0x1C] = 0; // still resident: no allocation flag
-    value.extend_from_slice(&encoded);
-    Ok(value)
 }
 
 fn encode_index_entry(e: &IndexEntry) -> Result<Vec<u8>> {
@@ -697,4 +918,121 @@ fn read_attr_runs(dev: &dyn BlockDevice, runs: &[DataRun], cs: u32, len: u64) ->
     let mut buf = vec![0u8; len as usize];
     read_runs(dev, runs, cs, 0, &mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_entry_roundtrips_through_the_parser() {
+        let units: Vec<u16> = "entry-0000.txt".encode_utf16().collect();
+        let entry = IndexEntry {
+            file_ref: 57,
+            name: crate::mft::FileName {
+                parent: 5,
+                name: units.clone(),
+                name_string: String::new(),
+                namespace: 3,
+                flags: crate::mft::FILE_ATTR_ARCHIVE,
+                alloc_size: 0,
+                size: 9,
+                created: 1,
+                modified: 1,
+                mft_modified: 1,
+                accessed: 1,
+            },
+            child_vcn: None,
+            is_last: false,
+        };
+        let mut block = vec![0u8; 0x20];
+        // A resident index-root header at 0x10: entries begin 0x10 bytes later.
+        block[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+        block.extend_from_slice(&encode_index_entry(&entry).expect("encode"));
+        block.extend_from_slice(
+            &encode_index_entry(&IndexEntry {
+                file_ref: 0,
+                name: empty_file_name(),
+                child_vcn: None,
+                is_last: true,
+            })
+            .expect("end"),
+        );
+        let len = (block.len() - 0x20) as u32;
+        block[0x14..0x18].copy_from_slice(&len.to_le_bytes());
+        block[0x18..0x1C].copy_from_slice(&len.to_le_bytes());
+        let parsed = index::parse_block(&block, 0x10).expect("parse");
+        assert_eq!(parsed[0].name.name, units, "units must survive the round trip");
+    }
+}
+
+#[cfg(test)]
+mod tests2 {
+    use super::*;
+    use crate::mft::FILE_ATTR_DIRECTORY;
+
+    fn entry(name: &str, record: u64) -> IndexEntry {
+        IndexEntry {
+            file_ref: record,
+            name: crate::mft::FileName {
+                parent: 5,
+                name: name.encode_utf16().collect(),
+                name_string: String::new(),
+                namespace: 3,
+                flags: crate::mft::FILE_ATTR_ARCHIVE,
+                alloc_size: 0,
+                size: 1,
+                created: 1,
+                modified: 1,
+                mft_modified: 1,
+                accessed: 1,
+            },
+            child_vcn: None,
+            is_last: false,
+        }
+    }
+
+    #[test]
+    fn rebuilt_root_parses_back_with_the_same_names() {
+        let header = vec![0u8; 0x20];
+        let mut value = header.clone();
+        value[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+
+        let entries = vec![entry("entry-0000.txt", 57), entry("entry-0001.txt", 58)];
+        let rebuilt = rebuild_index_root(&value, &entries, false).expect("rebuild");
+        let parsed = index::parse_block(&rebuilt, ROOT_HEADER_OFF).expect("parse");
+        let names: Vec<String> = parsed
+            .iter()
+            .filter(|e| !e.is_last)
+            .map(|e| String::from_utf16_lossy(&e.name.name))
+            .collect();
+        assert_eq!(names, vec!["entry-0000.txt", "entry-0001.txt"]);
+    }
+
+    #[test]
+    fn record_index_root_attribute_roundtrips() {
+        let mut value = vec![0u8; 0x20];
+        value[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+        let entries = vec![entry("entry-0000.txt", 57), entry("entry-0001.txt", 58)];
+        let rebuilt = rebuild_index_root(&value, &entries, false).expect("rebuild");
+        let attrs = vec![
+            std_info_attr(1, FILE_ATTR_ARCHIVE),
+            file_name_attr(5, &[101u16, 110, 116, 114, 121], 0, 0, FILE_ATTR_DIRECTORY, 1),
+            resident_attr(ATTR_INDEX_ROOT, &rebuilt),
+        ];
+        let rec = assemble(1024, 512, 5, 1, 3, &attrs).expect("assemble");
+        let parsed = Record::parse(rec, 5, 512).expect("parse record");
+        let root = parsed.attr(ATTR_INDEX_ROOT).expect("attr").expect("index root");
+        let v = match &root.value {
+            crate::attr::Value::Resident(v) => *v,
+            _ => panic!("resident"),
+        };
+        let ents = index::parse_block(v, ROOT_HEADER_OFF).expect("parse index");
+        let names: Vec<String> = ents
+            .iter()
+            .filter(|e| !e.is_last)
+            .map(|e| String::from_utf16_lossy(&e.name.name))
+            .collect();
+        assert_eq!(names, vec!["entry-0000.txt", "entry-0001.txt"]);
+    }
 }

@@ -160,6 +160,35 @@ impl Record {
         Ok(())
     }
 
+    /// Protect a freshly built record: choose a USN, save each sector's last two bytes into the
+    /// update-sequence array, then write the USN in their place.
+    ///
+    /// `refix` cannot do this — it assumes the array already holds the saved bytes, which is only
+    /// true for a buffer that came out of `unfix`. Running `refix` on a new record silently
+    /// replaced real bytes with zeros at every sector boundary.
+    pub fn protect(buf: &mut [u8], sector_size: u32, usn: u16) -> Result<()> {
+        let usa_off = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+        let usa_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        let expected = 1 + buf.len() / sector_size as usize;
+        if usa_count != expected || usa_off + usa_count * 2 > buf.len() {
+            return Err(Error::Corrupt("update sequence array is not usable for writing"));
+        }
+        let marker = usn.to_le_bytes();
+        buf[usa_off..usa_off + 2].copy_from_slice(&marker);
+        for i in 1..usa_count {
+            let end = i * sector_size as usize;
+            if end > buf.len() {
+                return Err(Error::Corrupt("sector end past record"));
+            }
+            let saved = [buf[end - 2], buf[end - 1]];
+            buf[usa_off + i * 2] = saved[0];
+            buf[usa_off + i * 2 + 1] = saved[1];
+            buf[end - 2] = marker[0];
+            buf[end - 1] = marker[1];
+        }
+        Ok(())
+    }
+
     /// Re-apply the update-sequence protection after patching. The USN itself is unchanged,
     /// so re-protection restores exactly the bytes `unfix` removed.
     pub fn refix(buf: &mut [u8], sector_size: u32) -> Result<()> {

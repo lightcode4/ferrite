@@ -94,6 +94,9 @@ pub struct ImageOptions {
     pub dirty: bool,
     /// Give `$LogFile` real content, i.e. "Windows did not finish" (T-403 fixture).
     pub busy_logfile: bool,
+    /// Minimum number of `$MFT` record slots. A fixture meant to be written to needs headroom;
+    /// a real volume is generous here too. Zero means "exactly as many as the tree needs".
+    pub mft_records: u64,
     pub tree: Vec<Node>,
 }
 
@@ -105,6 +108,7 @@ impl Default for ImageOptions {
             label: "FerriteTest".to_string(),
             dirty: false,
             busy_logfile: false,
+            mft_records: 512,
             tree: demo_tree(),
         }
     }
@@ -172,7 +176,7 @@ pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
     let _ = &root_children;
 
     let user_records = plans.len() as u64;
-    let total_records = 16 + user_records;
+    let total_records = 16 + user_records.max(opts.mft_records);
     let mft_bytes = total_records * RECORD_SIZE as u64;
     let mft_clusters = mft_bytes.div_ceil(cs).max(1);
     let mirr_clusters = (4 * RECORD_SIZE as u64).div_ceil(cs).max(1);
