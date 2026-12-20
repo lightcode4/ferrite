@@ -179,10 +179,11 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | F-204 | Create/unlink/rename matrix: same-volume rename atomic across 1,000 iterations with no lost file; case-only rename changes stored case; rename into non-empty dir over existing file replaces it; `rmdir` on non-empty returns `ENOTEMPTY`; unlink of open file keeps data readable until last close, then frees; no `$MFT` record leaks (free-record count returns to baseline). | `T-204` `t_204_namespace_ops_leave_no_leaks` | `fs_names` |
 | F-205 | A Windows-created junction and symlink both appear as symlinks with the recorded target; `readlink` matches; a created hard link shares content and inode id; a mount-point reparse point is reported as an opaque file, not a broken link. | `T-205` `t_205_links_and_junctions` | `fs_attrs` |
 | F-206 | All entries report the mount owner's uid/gid; mode bits reflect the NTFS read-only attribute (`0444`); `-o owner=501:20` changes reported ownership without touching disk; chown to another uid fails with `EPERM` (or is a documented no-op) consistently. | `T-206` `t_206_ownership_and_mode_mapping` | `fs_attrs` |
+| F-211 | Creating 250 files in one directory in a single call either lands all 250 names or none of them, takes under 2 s, verifies clean, survives remount, and refuses a batch containing a duplicate name without writing the names before it. | `T-211` `t_211_bulk_create_is_one_transaction` | `fs_names` |
 | F-207 | `stat` `birthtime` equals the fixture's NTFS creation timestamp; `utimensat` writes mtime with 100 ns precision and survives remount; reading a file 10× does not bump atime on disk more than once per configured interval. | `T-207` `t_207_timestamps_full_fidelity` | `fs_attrs` |
 | F-208 | Copy a file with a resource fork, FinderInfo, colour tag and custom icon to the volume; `xattr`/Finder show them intact; after remount they are intact; a subsequent Windows-side listing shows only the file plus its `:com.apple.*` streams, no stray visible files. | `T-208` `t_208_finder_metadata_roundtrip` | `fs_attrs` |
 | F-209 | `setxattr`/`getxattr`/`listxattr`/`removexattr` round-trip a 64 KiB value via ADS with the documented prefix; a name that is not a valid stream name fails cleanly; `listxattr` never returns our internal streams (`$DATA` of the WAL/checkpoint). | `T-209` `t_209_xattr_stream_mapping` | `fs_attrs` |
-| F-210 | A fixture directory with 5,000 entries enumerates in batches of 64 with peak RSS growth < 32 MiB, cookies stay valid across batches (no duplicates, no skips, resumable), and two interleaved enumerations do not interfere. **Scale note:** the cursor is `O(entries)` in compact keys, not `O(records)`; reaching 100k without quadratic directory inserts needs the real B-tree split path (F-308 follow-up), so this row is pinned at 5,000 until that lands. | `T-210` `t_210_large_dir_streaming_enum` | `fs_names` |
+| F-210 | A fixture directory with 5,000 entries enumerates in batches of 64 with peak RSS growth < 32 MiB, cookies stay valid across batches (no duplicates, no skips, resumable), and two interleaved enumerations do not interfere. **Scale note:** the cursor is `O(entries)` in compact keys, not `O(records)`. Inserts into a spilled index are now local — one block rewritten, or two when the block splits — and an insert into a 400-entry directory writes < 24 KiB, so growth is no longer quadratic. What 100k still needs is a separator-key root: today blocks are chained by `END` pointers, so a lookup walks the chain (`O(blocks)`, bounded iterations, no recursion). Pinned at 5,000 until the separator level lands. | `T-210` `t_210_large_dir_streaming_enum` `t_210_index_insert_is_local_and_chain_lookups_work` | `fs_names` |
 
 ### 4.3 Data path
 
@@ -307,14 +308,18 @@ Budgets are gates for Part 3 only; Parts 1–2 record numbers without failing.
 |---|---|
 | read | 28 771 files/s, 899 MiB/s |
 | enumerate | 2.5 M entries/s |
-| create | 68 files/s, ~15 ms/op |
+| create, one name per call | 68 files/s, ~15 ms/op |
+| create, batched into one transaction (F-211) | 27 048 files/s, ~37 us/op |
 | unlink | 69 files/s, ~15 ms/op |
 
-The create/unlink figure is dominated by one durable transaction each: WAL `fsync`, device
-`fsync`, `.ok` marker, directory `fsync` (F-306). It is a flat cost, not a scaling one — 100 files
-and 500 files both sit at ~15 ms/op. The 12 µs/op budget in the table above therefore only makes
-sense once FSKit batches a folder copy into a few transactions; per-syscall durability at that
-rate would mean lying about the three-state guarantee.
+The per-call create/unlink figure is one durable transaction each: WAL `fsync`, device `fsync`,
+`.ok` marker, directory `fsync` (F-306). On macOS `sync_all` is `F_FULLFSYNC`, so each of those
+three barriers flushes the drive cache — about 4 ms apiece here, which *is* the 15 ms. It is a flat
+cost, not a scaling one: 100 files and 500 files both sit at ~15 ms/op.
+
+The same 1 000 files handed over as one batch cost 37 µs/op — 360× cheaper — because the batch
+pays those barriers once (F-211). That is the shape the 12 µs/op budget above assumes, and it is
+what an FSKit folder copy will do: one call, one transaction.
 
 ---
 

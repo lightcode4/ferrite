@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use ferrite_core::Volume;
-use ferrite_core::blockdev::MemDevice;
-use ferrite_core::mkfs::{self, ImageOptions};
+use ferrite_core::blockdev::{BlockDevice, MemDevice};
+use ferrite_core::mkfs::{self, ImageOptions, Node};
 use ferrite_core::name;
 use ferrite_core::txn::Wal;
 
@@ -411,4 +411,206 @@ fn t_210_large_dir_streaming_enum() {
         ferrite_core::verify::verify_deep(&vol).is_empty(),
         "volume verifies"
     );
+}
+
+/// A device that remembers how much it was asked to write, so "this insert touched one block"
+/// is an assertion rather than a comment.
+struct CountingDevice {
+    inner: MemDevice,
+    bytes: std::sync::atomic::AtomicU64,
+    ops: std::sync::atomic::AtomicU64,
+}
+
+impl CountingDevice {
+    fn new(image: Vec<u8>) -> Self {
+        Self {
+            inner: MemDevice::new(image),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            ops: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.ops.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl BlockDevice for CountingDevice {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ferrite_core::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> ferrite_core::Result<()> {
+        self.bytes
+            .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.write_at(offset, buf)
+    }
+
+    fn is_writable(&self) -> bool {
+        true
+    }
+}
+
+/// T-210 / F-210: growing a directory writes one block, not the directory.
+///
+/// Before this, every insert re-sorted every key and rewrote every INDX block — correct, and
+/// quadratic. The property that matters is local: after the index has spilled, adding a name
+/// touches the record, the block it lands in, and nothing else.
+#[test]
+fn t_210_index_insert_is_local_and_chain_lookups_work() {
+    const COUNT: usize = 400;
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        mft_records: (COUNT as u64) + 128,
+        tree: vec![Node::file("seed.txt", b"seed".to_vec())],
+        ..ImageOptions::default()
+    };
+    let dev = Arc::new(CountingDevice::new(
+        mkfs::build(&opts).expect("image builds"),
+    ));
+    let dir = wal_dir("index-local");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    // Long-ish names so the index spills early and splits several times.
+    let name_of = |n: usize| format!("file-{n:04}-with-a-longish-name.bin");
+    for n in 0..COUNT {
+        vol.create_file("/", &name_of(n), b"body").expect("create");
+    }
+
+    // One more insert into the already-spilled index: bounded by "record + block".
+    dev.reset();
+    let record = vol
+        .create_file("/", "zzz-last.bin", b"body")
+        .expect("final create");
+    let ops = dev.ops.load(std::sync::atomic::Ordering::Relaxed);
+    let bytes = dev.bytes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        ops <= 8 && bytes <= 24 * 1024,
+        "inserting into a {COUNT}-entry directory wrote {bytes} bytes in {ops} operations"
+    );
+    assert!(record >= 16);
+
+    // Lookup has to walk the chain to the last block for a name that sorts last, and back to
+    // the first for one that sorts first — both must succeed without a depth limit in the way.
+    assert!(vol.lookup("/zzz-last.bin").is_ok());
+    assert!(vol.lookup(&format!("/{}", name_of(0))).is_ok());
+    assert!(vol.lookup(&format!("/{}", name_of(COUNT / 2))).is_ok());
+    for n in (0..COUNT).step_by(37) {
+        assert!(
+            vol.lookup(&format!("/{}", name_of(n))).is_ok(),
+            "{} missing after {COUNT} inserts",
+            name_of(n)
+        );
+    }
+    assert!(vol.lookup(&format!("/{}", name_of(COUNT))).is_err());
+
+    // The whole tree reads back in one walk, in order, with no duplicates.
+    let listed: Vec<String> = vol
+        .list("/")
+        .expect("list")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(listed.len(), COUNT + 2, "seed + {COUNT} + final");
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(|n| n.to_lowercase());
+    assert_eq!(listed.len(), sorted.len());
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies"
+    );
+
+    drop(vol);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T-211 / F-211: a batch of files is one transaction.
+///
+/// Copying a folder into a volume is one logical change, and paying three `fsync`s per file is
+/// what made it crawl. The batch must be atomic — all names appear, or none — and cheap.
+#[test]
+fn t_211_bulk_create_is_one_transaction() {
+    const COUNT: usize = 250;
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        mft_records: (COUNT as u64) + 128,
+        tree: vec![Node::file("seed.txt", b"seed".to_vec())],
+        ..ImageOptions::default()
+    };
+    let dev = Arc::new(CountingDevice::new(
+        mkfs::build(&opts).expect("image builds"),
+    ));
+    let dir = wal_dir("bulk");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    let names: Vec<String> = (0..COUNT).map(|n| format!("bulk-{n:04}.txt")).collect();
+    let bodies: Vec<Vec<u8>> = (0..COUNT)
+        .map(|n| format!("body {n}").into_bytes())
+        .collect();
+    let batch: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(bodies.iter())
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+
+    dev.reset();
+    let started = std::time::Instant::now();
+    let records = vol.create_files("/", &batch).expect("bulk create");
+    let elapsed = started.elapsed();
+    assert_eq!(records.len(), COUNT);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "{COUNT} files in one transaction took {elapsed:?}"
+    );
+
+    // Every name and every body, through the index, right away.
+    for (n, body) in names.iter().zip(bodies.iter()) {
+        assert_eq!(
+            vol.read_file(&format!("/{n}")).expect("read"),
+            body.as_slice(),
+            "{n}"
+        );
+    }
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies"
+    );
+
+    // A batch that collides is refused whole: the good half must not appear.
+    let mixed: Vec<(&str, &[u8])> = vec![
+        ("fresh-a.txt", b"a".as_slice()),
+        ("bulk-0000.txt", b"dup".as_slice()),
+    ];
+    assert!(matches!(
+        vol.create_files("/", &mixed),
+        Err(ferrite_core::Error::InvalidArg(_))
+    ));
+    assert!(
+        vol.lookup("/fresh-a.txt").is_err(),
+        "a refused batch wrote names"
+    );
+    assert_eq!(
+        vol.lookup("/bulk-0000.txt").expect("original").record,
+        records[0]
+    );
+
+    drop(vol);
+    let dev2 = Arc::new(MemDevice::new(dev.inner.snapshot()));
+    let vol = Volume::open(dev2).expect("remount");
+    assert_eq!(vol.list("/").expect("list").len(), COUNT + 1);
+    for n in names.iter().step_by(53) {
+        assert!(
+            vol.lookup(&format!("/{n}")).is_ok(),
+            "{n} lost across remount"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

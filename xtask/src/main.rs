@@ -195,6 +195,28 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
         ));
     }
     println!("ok        volume still consistent: {left} entries left");
+
+    // Same workload again, committed as one transaction: this is what a folder copy costs when
+    // the caller hands us the whole batch instead of one name at a time (F-211).
+    let names: Vec<String> = (0..files).map(|n| format!("b{n:06}.bin")).collect();
+    let bodies: Vec<Vec<u8>> = vec![payload.clone(); files];
+    let batch: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(bodies.iter())
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let t = Instant::now();
+    vol.create_files("/", &batch)
+        .map_err(|e| format!("bulk create: {e}"))?;
+    let secs = t.elapsed().as_secs_f64().max(1e-9);
+    println!(
+        "bulk      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+        files,
+        (files * size) as f64 / (1 << 20) as f64,
+        secs,
+        files as f64 / secs,
+        (files * size) as f64 / (1 << 20) as f64 / secs
+    );
     let _ = std::fs::remove_dir_all(&wal_dir);
     Ok(())
 }
@@ -218,7 +240,7 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
 
     // 2. Which ones does the SPEC pin to one test, and where? Only the last two columns count:
     //    the acceptance text mentions many things in backticks that are not suites.
-    let mut covered: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut covered: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
     let mut problems = 0usize;
     for line in spec.lines() {
         let Some(cells) = row_cells(line) else {
@@ -237,9 +259,12 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
         let fns: Vec<&String> = test_spans.iter().filter(|t| t.starts_with("t_")).collect();
         let suites = backticked(cells[cells.len() - 1]);
 
-        if test_ids.len() != 1 || fns.len() != 1 {
+        // One feature id, one test id — but an acceptance criterion may be proven by more than
+        // one function (a read-side property and a write-side property, say). Every function
+        // named here still has to exist.
+        if test_ids.len() != 1 || fns.is_empty() {
             println!(
-                "{feature}: test column names {} ids and {} functions, expected one each",
+                "{feature}: test column names {} ids and {} functions, expected one id and at least one function",
                 test_ids.len(),
                 fns.len()
             );
@@ -254,7 +279,13 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
             problems += 1;
             continue;
         }
-        covered.insert(feature.to_string(), (fns[0].clone(), suites[0].clone()));
+        covered.insert(
+            feature.to_string(),
+            (
+                fns.iter().map(|f| (*f).clone()).collect(),
+                suites[0].clone(),
+            ),
+        );
     }
 
     // 3. Every feature is covered, and nothing is covered that the product does not claim.
@@ -278,8 +309,12 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
     let mut corpus = String::new();
     collect_rs(&root.join("crates"), &mut corpus);
     let mut pending = 0usize;
-    for (feature, (fn_name, suite)) in &covered {
-        if corpus.contains(&format!("fn {fn_name}(")) {
+    for (feature, (fns, suite)) in &covered {
+        let missing: Vec<&String> = fns
+            .iter()
+            .filter(|f| !corpus.contains(&format!("fn {f}(")))
+            .collect();
+        if missing.is_empty() {
             continue;
         }
         let platform_bound = matches!(suite.as_str(), "e2e_mount" | "e2e_write" | "gate");
@@ -287,7 +322,7 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
             println!("pending: {feature} ({suite}) has no test yet");
             pending += 1;
         } else {
-            println!("{feature}: names `{fn_name}` in suite `{suite}`, which no `fn` defines");
+            println!("{feature}: names {missing:?} in suite `{suite}`, which no `fn` defines");
             problems += 1;
         }
     }

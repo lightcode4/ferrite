@@ -36,10 +36,11 @@ architecture does not preclude it.
 | F-204 | Create / unlink / rename / rmdir | Finder-grade file operations: atomic same-volume rename, case-only rename, non-empty directory refusal, no orphaned records. | P0 | Parity |
 | F-205 | Hard links, symlinks, junctions | Read Windows symlinks/junctions as POSIX symlinks; create hard links; report reparse points that are not links as opaque. | P1 | Better: Mounty/NTFS-3G mangle junctions; incumbents are inconsistent |
 | F-206 | Ownership and mode mapping | Files appear owned by the mounting user (default `uid:gid` from the mount owner) with sane modes; configurable per mount. | P0 | Parity |
+| F-211 | Bulk create in one transaction | Creating many files in a directory — a folder copy — commits as a single transaction: every name appears or none does, and the per-file cost drops from milliseconds (one durable transaction each) to microseconds. | P1 | Better: copy-a-folder is the most common write workload a mount gets |
 | F-207 | Full timestamp fidelity | `birthtime` from NTFS creation time, mtime/atime to 100 ns, `utimensat` writes back, `atime` updates not amplified to every read. | P1 | Better: `birthtime` is usually lost or faked elsewhere |
 | F-208 | Finder metadata round-trip | Resource forks, FinderInfo, tags, and custom icons live in `com.apple.*` alternative data streams and come back when the volume returns to a Mac. | P0 | Parity (modern products do this; naive NTFS-3G does not) |
 | F-209 | Extended attributes ⇄ ADS | `xattr`/`listxattr`/`removexattr` map to named streams with a documented prefix, so `tar`/`rsync`/`git` behave. | P1 | Better: explicit, documented mapping instead of silent drops |
-| F-210 | Large-directory streaming readdir | Batched, resumable enumeration: the cursor holds compact keys, never parsed records, so `ls` stays responsive and cookies are stable (validated at 5,000 entries; 100k arrives with the B-tree split work). | P1 | Better: this is a common complaint against small vendors |
+| F-210 | Large-directory streaming readdir | Batched, resumable enumeration: the cursor holds compact keys, never parsed records, so `ls` stays responsive and cookies are stable (validated at 5,000 entries). Growing a directory rewrites one index block, not the whole index, so inserts stay flat as a folder fills up. | P1 | Better: this is a common complaint against small vendors |
 
 ## 3. Data path (F-3xx)
 

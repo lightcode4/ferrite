@@ -169,6 +169,184 @@ impl<'a> Writer<'a> {
         self.guarded(r)
     }
 
+    /// Create many files in one directory, in one transaction.
+    ///
+    /// A folder copy is one logical change, and paying a full durable transaction per file costs
+    /// milliseconds each — the WAL's three `F_FULLFSYNC`s on macOS — for work that is otherwise
+    /// microseconds. This stages every record and the directory's index once, so the batch is
+    /// atomic as a whole: either every name appears or none does.
+    pub fn create_files_in(&self, dir_path: &str, files: &[(&str, &[u8])]) -> Result<Vec<u64>> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.create_files_inner(dir_path, files);
+        self.guarded(r)
+    }
+
+    fn create_files_inner(&self, dir_path: &str, files: &[(&str, &[u8])]) -> Result<Vec<u64>> {
+        let parent = self.vol.lookup(dir_path)?;
+        if !parent.is_dir {
+            return Err(Error::NotDir);
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+        };
+
+        // One walk of the directory, then names are checked against it and against the batch.
+        let mut entries = self.all_entries(parent.record)?;
+        let mut seen: Vec<Vec<u16>> = entries.iter().map(|e| e.name.name.clone()).collect();
+        let numbers = self.free_records(files.len(), &mut alloc, &mut plan)?;
+
+        let mut records: Vec<(u64, Vec<u8>)> = Vec::with_capacity(files.len());
+        for (i, (name, data)) in files.iter().enumerate() {
+            let units = name::to_storage(name)
+                .map_err(|_| Error::InvalidArg(format!("invalid file name {name:?}")))?;
+            if seen
+                .iter()
+                .any(|existing| self.vol.upcase().cmp_name(existing, &units).is_eq())
+            {
+                return Err(Error::InvalidArg(format!("{name} already exists")));
+            }
+            seen.push(units.clone());
+
+            let number = numbers[i];
+            let data_attr = self.build_data_attr(data, &mut alloc, &mut plan)?;
+            let alloc_size = if data.len() <= RESIDENT_LIMIT {
+                0
+            } else {
+                alloc_bytes(data.len(), alloc.cluster_size())
+            };
+            let times = now_filetime();
+            let rec = assemble(
+                self.vol.record_size(),
+                self.vol.sector_size(),
+                number,
+                1,
+                1,
+                &[
+                    std_info_attr(times, FILE_ATTR_ARCHIVE),
+                    file_name_attr(
+                        parent.record,
+                        &units,
+                        alloc_size,
+                        data.len() as u64,
+                        FILE_ATTR_ARCHIVE,
+                        times,
+                    ),
+                    data_attr,
+                ],
+            )?;
+            records.push((number, rec));
+            entries.push(IndexEntry {
+                file_ref: number,
+                name: crate::mft::FileName {
+                    parent: parent.record,
+                    name: units,
+                    name_string: String::new(),
+                    namespace: 3,
+                    flags: FILE_ATTR_ARCHIVE,
+                    alloc_size,
+                    size: data.len() as u64,
+                    created: times,
+                    modified: times,
+                    mft_modified: times,
+                    accessed: times,
+                },
+                child_vcn: None,
+                is_last: false,
+            });
+        }
+
+        // Stage every record now that any `$MFT` growth is known, so offsets use the new mapping.
+        let parent_rec = self.vol.record(parent.record)?;
+        let parent_raw = self.vol.mft_record_raw(parent.record)?;
+        let root_value = match &parent_rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+            .value
+        {
+            crate::attr::Value::Resident(v) => *v,
+            crate::attr::Value::NonResident(_) => {
+                return Err(Error::Corrupt("$INDEX_ROOT must be resident"));
+            }
+        };
+        let dir_raw = self.rebuild_dir(
+            parent.record,
+            &parent_rec,
+            root_value,
+            parent_raw,
+            entries,
+            &mut alloc,
+            &mut plan,
+        )?;
+
+        // The first record rides the commit's own write; the rest go through the plan.
+        for (number, rec) in records.iter().skip(1) {
+            plan.writes
+                .push((self.record_offset(*number, &plan)?, rec.clone()));
+        }
+        let (first_no, first_rec) = records
+            .first()
+            .ok_or(Error::InvalidArg("no files to create".into()))?;
+        self.commit(
+            *first_no,
+            first_rec,
+            Some((parent.record, &dir_raw)),
+            &alloc,
+            plan,
+        )?;
+        Ok(numbers)
+    }
+
+    /// Where record `n` will live once this transaction lands.
+    fn record_offset(&self, n: u64, plan: &Plan) -> Result<u64> {
+        match &plan.mft_runs {
+            Some(runs) => runlist::map_offset(
+                runs,
+                self.vol.cluster_size(),
+                n * self.vol.record_size() as u64,
+            )
+            .ok_or(Error::Corrupt("record outside the extended $MFT")),
+            None => self.vol.mft_record_offset(n),
+        }
+    }
+
+    /// `count` free record numbers, growing `$MFT` as needed. One scan, not one per file.
+    fn free_records(
+        &self,
+        count: usize,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Vec<u64>> {
+        let mut out = Vec::with_capacity(count);
+        let mut capacity = self.vol.info()?.record_capacity;
+        let mut n = 16u64;
+        while out.len() < count {
+            if n >= capacity {
+                let grown = self.grow_mft(MFT_GROW_CLUSTERS, alloc, plan)?;
+                if grown <= capacity {
+                    return Err(Error::InvalidArg("$MFT cannot grow further".into()));
+                }
+                capacity = grown;
+                continue;
+            }
+            let raw = self.vol.mft_record_raw(n)?;
+            let free =
+                &raw[0..4] != b"FILE" || !Record::parse(raw, n, self.vol.sector_size())?.in_use();
+            if free {
+                out.push(n);
+            }
+            n += 1;
+        }
+        Ok(out)
+    }
+
     fn create_file_inner(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
         let parent = self.vol.lookup(dir_path)?;
         if !parent.is_dir {
@@ -750,6 +928,19 @@ impl<'a> Writer<'a> {
             }
         };
 
+        // A directory that already spilled its index is a chain of INDX blocks; the new key
+        // belongs in exactly one of them, so rewrite that block (plus a split, at most) and leave
+        // the rest of the tree alone — including its keys, which this path never reads. Rebuilding
+        // instead costs O(directory) per insert, which is what made a large directory quadratic
+        // (F-210).
+        if insert && rec.attr(ATTR_INDEX_ALLOCATION)?.is_some() {
+            if let Some(patched) =
+                self.insert_into_chain(parent, &rec, root_value, raw.clone(), &entry, alloc, plan)?
+            {
+                return Ok(patched);
+            }
+        }
+
         let mut entries = self.all_entries(parent)?;
         let target = &entry.name.name;
         entries.retain(|e| {
@@ -768,6 +959,130 @@ impl<'a> Writer<'a> {
             entries.push(entry);
         }
         self.rebuild_dir(parent, &rec, root_value, raw, entries, alloc, plan)
+    }
+
+    /// Insert one key into an already-spilled directory index by rewriting a single block.
+    ///
+    /// Returns `None` when the directory's shape is not the chain this path writes (one `END`
+    /// entry in `$INDEX_ROOT` pointing at VCN 0), so the caller falls back to a full rebuild.
+    /// A block that overflows splits in two: the original keeps the lower half and its `END`
+    /// pointer moves to the new block, which inherits the old successor. Only the split block and
+    /// the new one are written — the rest of the chain is untouched, and no key is ever re-sorted
+    /// against the whole directory.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_into_chain(
+        &self,
+        parent: u64,
+        rec: &Record,
+        root_value: &[u8],
+        raw: Vec<u8>,
+        entry: &IndexEntry,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Option<Vec<u8>>> {
+        let root_entries = crate::index::parse_block(root_value, crate::index::ROOT_HEADER_OFF)?;
+        if root_entries.len() != 1 || !root_entries[0].is_last {
+            return Ok(None);
+        }
+        let Some(first) = root_entries[0].child_vcn else {
+            return Ok(None);
+        };
+        let Some(alloc_attr) = rec.attr(ATTR_INDEX_ALLOCATION)? else {
+            return Ok(None);
+        };
+        let (mut runs, alloc_size) = match &alloc_attr.value {
+            crate::attr::Value::NonResident(nr) => (nr.runs.clone(), nr.alloc_size),
+            _ => return Ok(None),
+        };
+
+        let cs = self.vol.cluster_size() as u64;
+        let target = &entry.name.name;
+        let mut vcn = first;
+        loop {
+            let block = self.vol.read_indx(parent, vcn)?;
+            let entries = crate::index::parse_block(&block, crate::index::INDX_HEADER_OFF)?;
+            let next = entries
+                .iter()
+                .rev()
+                .find(|e| e.is_last)
+                .and_then(|e| e.child_vcn);
+            let mut keys: Vec<IndexEntry> =
+                entries.iter().filter(|e| !e.is_last).cloned().collect();
+
+            // Where the key belongs in this block, and whether it is already here. A key that
+            // matches the same record is an update (a data write rewrites the parent's entry);
+            // the same name on a different record is a real collision.
+            let mut pos = keys.len();
+            let mut replace = false;
+            for (i, e) in keys.iter().enumerate() {
+                match self.vol.upcase().cmp_name(target, &e.name.name) {
+                    std::cmp::Ordering::Greater => continue,
+                    std::cmp::Ordering::Equal => {
+                        if e.file_ref != entry.file_ref {
+                            return Err(Error::InvalidArg(
+                                "name already exists in this directory".into(),
+                            ));
+                        }
+                        pos = i;
+                        replace = true;
+                        break;
+                    }
+                    std::cmp::Ordering::Less => {
+                        pos = i;
+                        break;
+                    }
+                }
+            }
+
+            // Keys sort after everything in this block: descend, unless this is the tail.
+            if pos == keys.len() {
+                if let Some(child) = next {
+                    vcn = child;
+                    continue;
+                }
+            }
+
+            if replace {
+                keys[pos] = entry.clone();
+            } else {
+                keys.insert(pos, entry.clone());
+            }
+            let block_size = self.vol.info()?.index_block_size as usize;
+            let fits = index_block_used(&keys, self.vol.sector_size())
+                .map(|used| used <= block_size - 0x40)
+                .unwrap_or(false);
+
+            if fits {
+                let fresh = build_indx_block(vcn, &keys, next, self.vol.sector_size())?;
+                let off = block_offset(&runs, vcn, cs)?;
+                plan.writes.push((off, fresh));
+                return Ok(Some(raw));
+            }
+
+            // Split in half: lower half stays, upper half moves to a fresh block at the tail VCN.
+            let new_vcn = alloc_size / cs;
+            let mut added = alloc.alloc(1)?;
+            for r in &mut added {
+                r.vcn = new_vcn;
+            }
+            runs.extend(added.iter().copied());
+            let upper = keys.split_off(keys.len() / 2);
+            let lower = keys;
+
+            let low_vcn = vcn;
+            let low = build_indx_block(low_vcn, &lower, Some(new_vcn), self.vol.sector_size())?;
+            let high = build_indx_block(new_vcn, &upper, next, self.vol.sector_size())?;
+            plan.writes.push((block_offset(&runs, low_vcn, cs)?, low));
+            plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
+
+            let new_size = alloc_size + cs;
+            let value = nonresident_typed(ATTR_INDEX_ALLOCATION, &runs, new_size, new_size);
+            let mut patched = raw;
+            let usn = unfix_record(&mut patched, self.vol.sector_size())?;
+            replace_attr(&mut patched, ATTR_INDEX_ALLOCATION, &value)?;
+            Record::protect(&mut patched, self.vol.sector_size(), usn)?;
+            return Ok(Some(patched));
+        }
     }
 
     /// Rewrite a directory's index from a sorted list of entries, inline when it fits.
@@ -2674,4 +2989,31 @@ mod tests2 {
             .collect();
         assert_eq!(names, vec!["entry-0000.txt", "entry-0001.txt"]);
     }
+}
+
+/// Bytes an INDX block spends on these keys plus the `END` marker.
+fn index_block_used(keys: &[IndexEntry], sector_size: u32) -> Result<usize> {
+    let mut used = 0usize;
+    for k in keys {
+        used += encode_index_entry(k)?.len();
+    }
+    used += encode_index_entry(&IndexEntry {
+        file_ref: 0,
+        name: empty_file_name(),
+        child_vcn: None,
+        is_last: true,
+    })?
+    .len();
+    let _ = sector_size;
+    Ok(used)
+}
+
+/// Device offset of one index block, given the allocation's run list.
+fn block_offset(runs: &[DataRun], vcn: u64, cluster_size: u64) -> Result<u64> {
+    runs.iter()
+        .find(|r| vcn >= r.vcn && vcn < r.vcn + r.length)
+        .and_then(|r| r.lcn.map(|lcn| (lcn + (vcn - r.vcn)) * cluster_size))
+        .ok_or(Error::Corrupt(
+            "index block is not mapped by $INDEX_ALLOCATION",
+        ))
 }

@@ -253,6 +253,14 @@ impl Volume {
         crate::write::Writer::new(self).create_file(dir_path, file_name, data)
     }
 
+    /// Create many files in one directory in a single transaction (F-211).
+    ///
+    /// Nothing appears unless the whole batch lands: a folder copy either shows up complete or
+    /// not at all.
+    pub fn create_files(&self, dir_path: &str, files: &[(&str, &[u8])]) -> Result<Vec<u64>> {
+        crate::write::Writer::new(self).create_files_in(dir_path, files)
+    }
+
     /// Rename, possibly across directories on the same volume (F-204).
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         crate::write::Writer::new(self).rename(from, to)
@@ -371,7 +379,7 @@ impl Volume {
             Value::NonResident(_) => return Err(Error::Corrupt("$INDEX_ROOT must be resident")),
         };
         let entries = index::parse_block(value, ROOT_HEADER_OFF)?;
-        self.search_block(dir, &entries, wanted, 0)
+        self.search_block(dir, &entries, wanted)
     }
 
     fn search_block(
@@ -379,42 +387,63 @@ impl Volume {
         dir: u64,
         entries: &[IndexEntry],
         wanted: &[u16],
-        depth: u32,
     ) -> Result<Option<Entry>> {
-        if depth > MAX_INDEX_DEPTH {
-            return Err(Error::Corrupt("index tree too deep"));
-        }
-        for e in entries {
-            if e.is_last {
-                return match e.child_vcn {
-                    Some(vcn) => self.search_allocation(dir, vcn, wanted, depth + 1),
-                    None => Ok(None),
-                };
+        // Blocks are visited iteratively, not recursively: a directory whose leaf blocks are
+        // chained by `END` pointers is linear in *entries*, and recursing per link would both
+        // exhaust a depth limit and allocate a frame per block. The step budget comes from the
+        // allocation's own size, so a corrupted cycle ends in a `Corrupt`, not a hang.
+        let mut current: Vec<IndexEntry> = entries.to_vec();
+        let mut steps = 0u64;
+        let budget = self.index_step_budget(dir)?;
+        loop {
+            steps += 1;
+            if steps > budget {
+                return Err(Error::Corrupt("index chain does not terminate"));
             }
-            match self.upcase().cmp_name(wanted, &e.name.name) {
-                std::cmp::Ordering::Less => {
-                    return match e.child_vcn {
-                        Some(vcn) => self.search_allocation(dir, vcn, wanted, depth + 1),
-                        None => Ok(None),
-                    };
+            let mut next: Option<u64> = None;
+            let mut found: Option<Entry> = None;
+            for e in &current {
+                if e.is_last {
+                    next = e.child_vcn;
+                    break;
                 }
-                std::cmp::Ordering::Equal => return Ok(Some(Entry::from_index(e))),
-                std::cmp::Ordering::Greater => continue,
+                match self.upcase().cmp_name(wanted, &e.name.name) {
+                    // Keys sort down-and-left: a smaller key lives under this key's child block.
+                    std::cmp::Ordering::Less => {
+                        next = e.child_vcn;
+                        break;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        found = Some(Entry::from_index(e));
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => continue,
+                }
+            }
+            if let Some(hit) = found {
+                return Ok(Some(hit));
+            }
+            match next {
+                Some(vcn) => {
+                    let block = self.read_indx(dir, vcn)?;
+                    current = crate::index::parse_block(&block, INDX_HEADER_OFF)?;
+                }
+                None => return Ok(None),
             }
         }
-        Ok(None)
     }
 
-    fn search_allocation(
-        &self,
-        dir: u64,
-        vcn: u64,
-        wanted: &[u16],
-        depth: u32,
-    ) -> Result<Option<Entry>> {
-        let block = self.read_indx(dir, vcn)?;
-        let entries = index::parse_block(&block, INDX_HEADER_OFF)?;
-        self.search_block(dir, &entries, wanted, depth)
+    /// How many index blocks a directory could hold: one step per block, plus slack.
+    fn index_step_budget(&self, dir: u64) -> Result<u64> {
+        let rec = self.record(dir)?;
+        let blocks = match rec.attr(ATTR_INDEX_ALLOCATION)? {
+            Some(a) => match &a.value {
+                Value::NonResident(nr) => nr.alloc_size / self.cluster_size() as u64,
+                Value::Resident(_) => 0,
+            },
+            None => 0,
+        };
+        Ok(blocks + 2)
     }
 
     /// Every entry in a directory, following the whole B-tree.
