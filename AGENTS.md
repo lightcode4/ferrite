@@ -78,6 +78,13 @@ Verified on this machine: macOS 27.2.1 (arm64), `rustc 1.100.0`, `clang`, `swift
 (Command Line Tools only — **full Xcode is required** to build/sign the FSModule; this is a
 documented prerequisite, not something to work around).
 
+If Xcode is installed but its licence has not been accepted, `cc` finds no SDK and every link
+fails (`linking with cc failed`). Point cargo at the Command Line Tools instead:
+
+```bash
+DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo test -p ferrite-core
+```
+
 ```bash
 cargo run -p ferrite-cli -- info    <image>
 cargo run -p ferrite-cli -- ls      <image> [dir]

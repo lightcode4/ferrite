@@ -96,3 +96,168 @@ fn t_207_timestamps_full_fidelity() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fresh read-write volume, plus the WAL directory that has to be cleaned up afterwards.
+fn rw_volume() -> (Arc<MemDevice>, Arc<Wal>, std::path::PathBuf) {
+    let dev = Arc::new(MemDevice::new(image()));
+    let dir = wal_dir("xattr");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    (dev, wal, dir)
+}
+
+/// T-209 / F-209: an xattr is an alternate `$DATA` stream — resident when it fits in the record,
+/// clusters of its own when it does not — and the two forms convert cleanly in both directions.
+#[test]
+fn t_209_xattr_stream_mapping() {
+    let (dev, wal, dir) = rw_volume();
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+
+        // Small values live inside the record: no clusters, nothing to free.
+        vol.set_xattr("hello.txt", "user.comment", b"first").expect("set xattr");
+        assert_eq!(vol.get_xattr("hello.txt", "user.comment").expect("get"), b"first");
+        assert_eq!(vol.list_xattrs("hello.txt").expect("list"), vec!["user.comment".to_string()]);
+        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+
+        // A second one coexists, and the unnamed `$DATA` never shows up as a stream.
+        vol.set_xattr("hello.txt", "com.apple.quarantine", b"0081;0000;Safari;").expect("set 2");
+        let mut listed = vol.list_xattrs("hello.txt").expect("list");
+        listed.sort();
+        assert_eq!(listed, vec!["com.apple.quarantine".to_string(), "user.comment".to_string()]);
+
+        // 64 KiB forces the non-resident form; every byte has to come back.
+        let big: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        vol.set_xattr("hello.txt", "user.blob", &big).expect("set big");
+        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get big"), big);
+        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+
+        // Overwriting a non-resident stream with a tiny value gives its clusters back: the bitmap
+        // must not leak the ones the big value held.
+        vol.set_xattr("hello.txt", "user.blob", b"shrunk").expect("shrink");
+        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get"), b"shrunk");
+
+        // And back up again, into a different allocation.
+        vol.set_xattr("hello.txt", "user.blob", &big).expect("regrow");
+        assert_eq!(vol.get_xattr("hello.txt", "user.blob").expect("get regrown"), big);
+
+        // Deleting returns everything.
+        vol.remove_xattr("hello.txt", "user.blob").expect("rm");
+        assert!(matches!(
+            vol.get_xattr("hello.txt", "user.blob"),
+            Err(ferrite_core::Error::NotFound)
+        ));
+        assert!(matches!(
+            vol.remove_xattr("hello.txt", "user.blob"),
+            Err(ferrite_core::Error::NotFound)
+        ));
+
+        // Names macOS can send that we must refuse — cleanly, without touching the record.
+        let entry = vol.lookup("hello.txt").expect("lookup");
+        let raw_before = vol.mft_record_raw(entry.record).expect("raw");
+        for name in ["", "with/slash", "with\\backslash", "with:colon", "$MFT", "a\u{0}b"] {
+            match vol.set_xattr("hello.txt", name, b"x") {
+                Err(ferrite_core::Error::InvalidArg(_)) => {}
+                other => panic!("{name:?} should be InvalidArg, got {other:?}"),
+            }
+        }
+        let too_long = "u".repeat(256);
+        assert!(matches!(
+            vol.set_xattr("hello.txt", &too_long, b"x"),
+            Err(ferrite_core::Error::InvalidArg(_))
+        ));
+        assert!(matches!(
+            vol.set_xattr(
+                "hello.txt",
+                "user.huge",
+                &vec![0u8; ferrite_core::fs::XATTR_MAX_VALUE + 1]
+            ),
+            Err(ferrite_core::Error::InvalidArg(_))
+        ));
+        assert!(matches!(
+            vol.set_xattr("nope.txt", "user.comment", b"x"),
+            Err(ferrite_core::Error::NotFound)
+        ));
+        assert_eq!(vol.list_xattrs("hello.txt").expect("list").len(), 2, "none of those landed");
+        let raw_after = vol.mft_record_raw(entry.record).expect("raw");
+        assert_eq!(
+            support::sha256(&raw_before),
+            support::sha256(&raw_after),
+            "a refused xattr must not touch the record"
+        );
+
+        assert!(
+            ferrite_core::verify::verify_deep(&vol).is_empty(),
+            "stream churn must leave $Bitmap and the records consistent"
+        );
+        vol.set_dirty(false).expect("clean unmount");
+    }
+
+    // Cold remount: the surviving stream is on disk, and the deleted one is gone.
+    let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
+    assert_eq!(vol.get_xattr("hello.txt", "user.comment").expect("get"), b"first");
+    let mut listed = vol.list_xattrs("hello.txt").expect("list");
+    listed.sort();
+    assert_eq!(listed, vec!["com.apple.quarantine".to_string(), "user.comment".to_string()]);
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T-208 / F-208: the Finder round-trip — `com.apple.FinderInfo` (32 bytes), resource fork, and
+/// quarantine survive a remount byte for byte, and the file's own data is untouched by them.
+#[test]
+fn t_208_finder_metadata_roundtrip() {
+    let (dev, wal, dir) = rw_volume();
+
+    // The Finder's type/creator block: 'TEXT' 'ttxt', plus a label and window position.
+    let mut finder_info = [0u8; 32];
+    finder_info[0..4].copy_from_slice(b"TEXT");
+    finder_info[4..8].copy_from_slice(b"ttxt");
+    finder_info[9] = 4; // green label
+    finder_info[16..18].copy_from_slice(&120u16.to_be_bytes());
+    finder_info[18..20].copy_from_slice(&80u16.to_be_bytes());
+
+    // A resource fork is just another stream, and on macOS it can be tens of kilobytes.
+    let resource: Vec<u8> = (0..40_000u32).map(|i| (i * 7 % 256) as u8).collect();
+
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        vol.set_xattr("hello.txt", "com.apple.FinderInfo", &finder_info).expect("finderinfo");
+        vol.set_xattr("hello.txt", "com.apple.ResourceFork", &resource).expect("rsrc");
+        vol.set_xattr(
+            "hello.txt",
+            "com.apple.quarantine",
+            b"0081;65a1f0c2;Safari;F5A1B2C3-0000-4000-8000-000000000001",
+        )
+        .expect("quarantine");
+
+        // Writing the metadata did not disturb the file's contents or its timestamps.
+        assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+        let rec = vol.record(vol.lookup("hello.txt").expect("lookup").record).expect("record");
+        assert_eq!(vol.times(&rec).expect("times").created, FIXTURE_FILETIME);
+        assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "volume verifies");
+        vol.set_dirty(false).expect("clean unmount");
+    }
+
+    // What a Finder window does next: mount cold and read the metadata back.
+    let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
+    assert_eq!(
+        vol.get_xattr("hello.txt", "com.apple.FinderInfo").expect("finderinfo"),
+        finder_info
+    );
+    assert_eq!(
+        vol.get_xattr("hello.txt", "com.apple.ResourceFork").expect("rsrc"),
+        resource
+    );
+    assert_eq!(
+        vol.get_xattr("hello.txt", "com.apple.quarantine").expect("quarantine"),
+        b"0081;65a1f0c2;Safari;F5A1B2C3-0000-4000-8000-000000000001"
+    );
+    assert_eq!(vol.read_file("hello.txt").expect("contents").as_slice(), b"hello from ferrite\n");
+
+    // The same attributes listed on another file must not leak across records.
+    assert!(vol.list_xattrs("hello.txt").expect("list").len() == 3);
+    assert!(vol.list_xattrs("dir").is_err() || vol.list_xattrs("dir").expect("list dir").is_empty());
+
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "metadata survives verify");
+    let _ = std::fs::remove_dir_all(&dir);
+}

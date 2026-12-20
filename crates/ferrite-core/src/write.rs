@@ -1295,6 +1295,256 @@ fn set_standard_info_times(raw: &mut [u8], times: crate::fs::Times) -> Result<()
     Err(Error::Corrupt("record has no $STANDARD_INFORMATION"))
 }
 
+/// Attribute name of a raw attribute slice, when it has one (F-209).
+fn attr_name_of(a: &[u8]) -> Option<String> {
+    let len = *a.get(9)? as usize;
+    if len == 0 || a.len() < 0x10 {
+        return None;
+    }
+    let off = u16::from_le_bytes([a[0x0A], a[0x0B]]) as usize;
+    let raw = a.get(off..off + len * 2)?;
+    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Insert, replace or delete one attribute, matched by type *and* name (F-209).
+///
+/// `replace_attr` matches on type alone, which is correct for the unnamed `$DATA` and wrong for a
+/// named stream: it would overwrite the file's own contents with an extended attribute.
+fn upsert_attr(
+    raw: &mut Vec<u8>,
+    type_code: u32,
+    name: Option<&str>,
+    new_attr: Option<&[u8]>,
+) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    if start < 0x20 || used > raw.len() || used < start + 4 {
+        return Err(Error::Corrupt("record attribute list is not usable"));
+    }
+
+    let mut attrs: Vec<Vec<u8>> = Vec::new();
+    let mut pos = start;
+    loop {
+        if pos + 4 > used {
+            return Err(Error::Corrupt("attribute list runs past the record"));
+        }
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        attrs.push(raw[pos..pos + len].to_vec());
+        pos += len;
+    }
+
+    let mut found = false;
+    let mut out_attrs: Vec<Vec<u8>> = Vec::new();
+    for a in attrs.into_iter() {
+        let same = u32::from_le_bytes(a[0..4].try_into().expect("type")) == type_code
+            && attr_name_of(&a).as_deref() == name;
+        if same {
+            found = true;
+            if let Some(na) = new_attr {
+                let mut na = na.to_vec();
+                // Keep the attribute id: references elsewhere (attribute lists) stay valid.
+                na[0x0E..0x10].copy_from_slice(&a[0x0E..0x10]);
+                out_attrs.push(na);
+            }
+            continue; // a delete drops it
+        }
+        out_attrs.push(a);
+    }
+    if !found {
+        match new_attr {
+            Some(na) => out_attrs.push(na.to_vec()),
+            None => return Err(Error::NotFound),
+        }
+    }
+
+    let record_size = u32::from_le_bytes(raw[0x1C..0x20].try_into().expect("record size")) as usize;
+    let total: usize = start + out_attrs.iter().map(|a| a.len()).sum::<usize>() + 4;
+    if total > record_size {
+        return Err(Error::InvalidArg("record is too full for this attribute".into()));
+    }
+    let mut out = raw[..start].to_vec();
+    for a in &out_attrs {
+        out.extend_from_slice(a);
+    }
+    out.extend_from_slice(&crate::attr::ATTR_END.to_le_bytes());
+    let used_new = out.len();
+    out.resize(record_size, 0);
+    out[0x18..0x1C].copy_from_slice(&(used_new as u32).to_le_bytes());
+    *raw = out;
+    Ok(())
+}
+
+/// A resident attribute that carries a name (an extended-attribute stream, F-209).
+fn named_resident_attr(type_code: u32, name: &str, value: &[u8]) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let value_off = align8(0x18 + units.len() * 2);
+    let mut a = vec![0u8; value_off];
+    a[0..4].copy_from_slice(&type_code.to_le_bytes());
+    a[9] = units.len() as u8;
+    a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+    a[0x10..0x14].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    a[0x14..0x16].copy_from_slice(&(value_off as u16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[0x18 + i * 2..0x18 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a.extend_from_slice(value);
+    a.resize(align8(a.len()), 0);
+    let len = a.len() as u32;
+    a[4..8].copy_from_slice(&len.to_le_bytes());
+    a
+}
+
+/// A non-resident attribute that carries a name, for streams too big for the record.
+fn named_nonresident_attr(
+    name: &str,
+    runs: &[DataRun],
+    alloc: u64,
+    size: u64,
+    init: u64,
+) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name_off = 0x40usize;
+    let run_off = align8(name_off + units.len() * 2);
+    let segments: Vec<(Option<u64>, u64)> = runs.iter().map(|r| (r.lcn, r.length)).collect();
+    let encoded = runlist::encode(&segments);
+
+    let mut a = vec![0u8; run_off];
+    a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+    a[8] = 1;
+    a[9] = units.len() as u8;
+    a[0x0A..0x0C].copy_from_slice(&(name_off as u16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a[0x18..0x20].copy_from_slice(
+        &runlist::total_clusters(runs).saturating_sub(1).to_le_bytes(),
+    );
+    a[0x20..0x22].copy_from_slice(&(run_off as u16).to_le_bytes());
+    a[0x28..0x30].copy_from_slice(&alloc.to_le_bytes());
+    a[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+    a[0x38..0x40].copy_from_slice(&init.to_le_bytes());
+    a.extend_from_slice(&encoded);
+    a.resize(align8(a.len()), 0);
+    let len = a.len() as u32;
+    a[4..8].copy_from_slice(&len.to_le_bytes());
+    a
+}
+
+/// Set or replace a named `$DATA` stream (F-209, macOS extended attributes).
+impl Writer<'_> {
+    pub fn set_stream(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.set_stream_inner(path, name, value);
+        match r {
+            Err(Error::Corrupt(code)) => {
+                let detail = format!("write path hit {code}; handle is now read-only");
+                self.vol.fail_stop(code, detail.clone());
+                Err(Error::Fault { code, detail })
+            }
+            other => other,
+        }
+    }
+
+    fn set_stream_inner(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        crate::name::validate_stream(name)?;
+        let entry = self.vol.lookup(path)?;
+        let rec = self.vol.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::Unsupported("extended attributes on directories"));
+        }
+
+        let cs = self.vol.cluster_size() as u64;
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        // Anything the old version of this stream owned goes back first.
+        if let Some(old) = rec
+            .attributes()?
+            .into_iter()
+            .find(|a| a.type_code == ATTR_DATA && a.name.as_deref() == Some(name))
+        {
+            if let crate::attr::Value::NonResident(nr) = &old.value {
+                alloc.free(&nr.runs);
+                plan.freed.extend(nr.runs.clone());
+            }
+        }
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+
+        if value.len() <= RESIDENT_LIMIT {
+            let attr = named_resident_attr(ATTR_DATA, name, value);
+            upsert_attr(&mut raw, ATTR_DATA, Some(name), Some(&attr))?;
+        } else {
+            let clusters = (value.len() as u64).div_ceil(cs);
+            let runs = alloc.alloc(clusters)?;
+            let alloc_size = runlist::total_clusters(&runs) * cs;
+            stage_stream(&runs, cs, 0, value, &mut plan)?;
+            let attr = named_nonresident_attr(
+                name,
+                &runs,
+                alloc_size,
+                value.len() as u64,
+                value.len() as u64,
+            );
+            upsert_attr(&mut raw, ATTR_DATA, Some(name), Some(&attr))?;
+        }
+
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+        self.commit(entry.record, &[], None, &alloc, plan)
+    }
+
+    /// Remove a named stream, returning its clusters to `$Bitmap` (F-209 `removexattr`).
+    pub fn remove_stream(&self, path: &str, name: &str) -> Result<()> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.remove_stream_inner(path, name);
+        match r {
+            Err(Error::Corrupt(code)) => {
+                let detail = format!("write path hit {code}; handle is now read-only");
+                self.vol.fail_stop(code, detail.clone());
+                Err(Error::Fault { code, detail })
+            }
+            other => other,
+        }
+    }
+
+    fn remove_stream_inner(&self, path: &str, name: &str) -> Result<()> {
+        crate::name::validate_stream(name)?;
+        let entry = self.vol.lookup(path)?;
+        let rec = self.vol.record(entry.record)?;
+        let old = rec
+            .attributes()?
+            .into_iter()
+            .find(|a| a.type_code == ATTR_DATA && a.name.as_deref() == Some(name))
+            .ok_or(Error::NotFound)?;
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+        if let crate::attr::Value::NonResident(nr) = &old.value {
+            alloc.free(&nr.runs);
+            plan.freed.extend(nr.runs.clone());
+        }
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        upsert_attr(&mut raw, ATTR_DATA, Some(name), None)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+        self.commit(entry.record, &[], None, &alloc, plan)
+    }
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() || dir == "/" {
         name.to_string()

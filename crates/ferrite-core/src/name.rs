@@ -97,3 +97,33 @@ mod tests {
         assert_eq!(nfd.len(), 5);
     }
 }
+
+/// Validate an extended-attribute / stream name (F-209).
+///
+/// Stream names live in a namespace Windows users can see, so we are strict about what may enter
+/// it: printable, no path separators, no NTFS-illegal characters, and nothing beginning with `$`,
+/// which is reserved for the metadata streams the volume manages itself.
+pub fn validate_stream(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidArg("empty stream name".into()));
+    }
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() > MAX_NAME_UNITS {
+        return Err(Error::InvalidArg(format!("stream name longer than {MAX_NAME_UNITS} units")));
+    }
+    if name.starts_with('$') {
+        return Err(Error::InvalidArg("stream names beginning with '$' are reserved".into()));
+    }
+    for ch in name.chars() {
+        match ch {
+            '\0' | '/' | '\\' | ':' => {
+                return Err(Error::InvalidArg(format!("illegal character {ch:?} in stream name")));
+            }
+            c if (c as u32) < 0x20 => {
+                return Err(Error::InvalidArg("control character in stream name".into()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

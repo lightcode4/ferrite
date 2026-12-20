@@ -12,6 +12,9 @@ use crate::volume::Volume;
 
 const MAX_INDEX_DEPTH: u32 = 32;
 
+/// The largest extended attribute macOS can ask us to store (F-209).
+pub const XATTR_MAX_VALUE: usize = 64 * 1024;
+
 /// How a mount presents ownership and permissions (F-206, SPEC §3.6).
 ///
 /// NTFS has no POSIX owner, so ownership is a *presentation* decision made at mount time and
@@ -169,6 +172,56 @@ impl Volume {
         }
         let rec = self.record(entry.record)?;
         self.record_data(&rec)
+    }
+
+    /// Every extended attribute on a file, in the order they sit in its record (F-209).
+    ///
+    /// Streams the volume keeps to itself — anything introduced with `$`, plus the unnamed
+    /// `$DATA` itself — are not attributes anyone asked for and never appear here, so
+    /// `listxattr` cannot leak engine bookkeeping into the Finder.
+    pub fn list_xattrs(&self, path: &str) -> Result<Vec<String>> {
+        let entry = self.lookup(path)?;
+        let rec = self.record(entry.record)?;
+        let mut out = Vec::new();
+        for a in rec.attributes()? {
+            if a.type_code != crate::attr::ATTR_DATA {
+                continue;
+            }
+            let Some(name) = a.name.clone() else { continue };
+            if name.starts_with('$') || name.starts_with("com.ferrite.") {
+                continue;
+            }
+            out.push(name);
+        }
+        Ok(out)
+    }
+
+    /// Read one extended attribute; `NotFound` when the file has no such stream (F-209).
+    pub fn get_xattr(&self, path: &str, name: &str) -> Result<Vec<u8>> {
+        crate::name::validate_stream(name)?;
+        let entry = self.lookup(path)?;
+        let rec = self.record(entry.record)?;
+        let attr = rec
+            .attributes()?
+            .into_iter()
+            .find(|a| a.type_code == crate::attr::ATTR_DATA && a.name.as_deref() == Some(name))
+            .ok_or(Error::NotFound)?;
+        self.attr_bytes(&attr)
+    }
+
+    /// Store an extended attribute, up to 64 KiB (F-209; larger values are `InvalidArg`).
+    pub fn set_xattr(&self, path: &str, name: &str, value: &[u8]) -> Result<()> {
+        if value.len() > XATTR_MAX_VALUE {
+            return Err(Error::InvalidArg(format!(
+                "extended attribute larger than {XATTR_MAX_VALUE} bytes"
+            )));
+        }
+        crate::write::Writer::new(self).set_stream(path, name, value)
+    }
+
+    /// Delete one extended attribute; clusters it held go back to `$Bitmap` (F-209).
+    pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
+        crate::write::Writer::new(self).remove_stream(path, name)
     }
 
     /// Case-insensitive lookup inside one directory, via the index B-tree (F-201).
