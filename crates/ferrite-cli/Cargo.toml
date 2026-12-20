@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ferrite — CLI for the Ferrite NTFS engine"
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core = { path = "../ferrite-core" }
+
+[lints]
+workspace = true

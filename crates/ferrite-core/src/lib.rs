@@ -1,0 +1,26 @@
+//! Ferrite — our own NTFS engine, `ferrite-core`.
+//!
+//! Part 1 scope: read-only. Boot sector, `$MFT`, attribute/runlist parsing, `$UpCase`,
+//! directory index traversal, file reads (including sparse and LZNT1-compressed data),
+//! and an image builder used for fixtures (`mkfs`).
+//!
+//! Anything that needs Apple frameworks (FSKit, DiskArbitration, errno mapping) lives in
+//! `ferrite-bridge` / the app, never here — see `AGENTS.md` §3.
+
+pub mod attr;
+pub mod blockdev;
+pub mod boot;
+pub mod error;
+pub mod fs;
+pub mod index;
+pub mod lznt1;
+pub mod mft;
+pub mod name;
+pub mod runlist;
+pub mod upcase;
+pub mod volume;
+
+pub mod mkfs;
+
+pub use error::{Error, Result};
+pub use volume::{Volume, VolumeInfo};

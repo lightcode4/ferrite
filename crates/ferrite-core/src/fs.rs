@@ -1,0 +1,325 @@
+//! The POSIX-facing view: path lookup, directory listing, file reads.
+//!
+//! This is what the bridge exposes to FSKit later; keeping it here means the whole namespace
+//! behaviour is testable without an app extension.
+
+use crate::attr::{ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, Value};
+use crate::error::{Error, Result};
+use crate::index::{self, IndexEntry, INDX_HEADER_OFF, ROOT_HEADER_OFF};
+use crate::mft::{Record, ROOT_RECORD};
+use crate::name;
+use crate::volume::Volume;
+
+const MAX_INDEX_DEPTH: u32 = 32;
+
+/// How a mount presents ownership and permissions (F-206, SPEC §3.6).
+///
+/// NTFS has no POSIX owner, so ownership is a *presentation* decision made at mount time and
+/// never written back to disk. That is also why `chown` cannot be honoured.
+#[derive(Debug, Clone)]
+pub struct MountOptions {
+    pub uid: u32,
+    pub gid: u32,
+    pub file_mode: u32,
+    pub dir_mode: u32,
+    /// When true, the NTFS read-only attribute clears the write bits (0444/0555).
+    pub honor_readonly: bool,
+}
+
+impl Default for MountOptions {
+    fn default() -> Self {
+        Self { uid: 0, gid: 0, file_mode: 0o644, dir_mode: 0o755, honor_readonly: true }
+    }
+}
+
+impl MountOptions {
+    /// `-o owner=501:20` equivalent: report every entry as owned by this uid/gid.
+    pub fn owner(uid: u32, gid: u32) -> Self {
+        Self { uid, gid, ..Self::default() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PosixAttrs {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub record: u64,
+    pub parent: u64,
+    pub name: String,
+    pub name_units: Vec<u16>,
+    pub is_dir: bool,
+    pub size: u64,
+    pub alloc_size: u64,
+    pub flags: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
+}
+
+impl Entry {
+    fn from_index(e: &IndexEntry) -> Self {
+        Self {
+            record: e.file_ref,
+            parent: e.name.parent,
+            name: name::from_storage(&e.name.name),
+            name_units: e.name.name.clone(),
+            is_dir: e.name.is_dir(),
+            size: e.name.size,
+            alloc_size: e.name.alloc_size,
+            flags: e.name.flags,
+            created: e.name.created,
+            modified: e.name.modified,
+            accessed: e.name.accessed,
+        }
+    }
+
+    /// POSIX ownership and mode for this entry under the given mount options.
+    pub fn posix(&self, opts: &MountOptions) -> PosixAttrs {
+        let base = if self.is_dir { opts.dir_mode } else { opts.file_mode };
+        let readonly = self.flags & crate::mft::FILE_ATTR_READONLY != 0;
+        let mode = if opts.honor_readonly && readonly { base & !0o222 } else { base };
+        PosixAttrs { uid: opts.uid, gid: opts.gid, mode }
+    }
+
+    /// Entry for a record we reached without an index hit (root itself).
+    pub fn from_record(rec: &Record) -> Result<Self> {
+        let fname = rec.file_name()?.ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
+        Ok(Self {
+            record: rec.number,
+            parent: fname.parent,
+            name: name::from_storage(&fname.name),
+            name_units: fname.name,
+            is_dir: rec.is_dir(),
+            size: fname.size,
+            alloc_size: fname.alloc_size,
+            flags: fname.flags,
+            created: fname.created,
+            modified: fname.modified,
+            accessed: fname.accessed,
+        })
+    }
+}
+
+impl Volume {
+    pub fn root_record(&self) -> u64 {
+        ROOT_RECORD
+    }
+
+    /// Resolve a slash-separated path. Symlinks are not followed in Part 1 (F-205 is Part 2).
+    pub fn lookup(&self, path: &str) -> Result<Entry> {
+        let mut current = self.root_record();
+        let parts = name::split_path(path)?;
+        if parts.is_empty() {
+            return Entry::from_record(&self.record(ROOT_RECORD)?);
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let entry = self
+                .dir_lookup(current, part)?
+                .ok_or(Error::NotFound)?;
+            if i + 1 == parts.len() {
+                return Ok(entry);
+            }
+            if !entry.is_dir {
+                return Err(Error::NotDir);
+            }
+            current = entry.record;
+        }
+        Err(Error::NotFound)
+    }
+
+    pub fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        let entry = self.lookup(path)?;
+        if !entry.is_dir {
+            return Err(Error::NotDir);
+        }
+        self.dir_entries(entry.record)
+    }
+
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let entry = self.lookup(path)?;
+        if entry.is_dir {
+            return Err(Error::Unsupported("reading a directory as a file"));
+        }
+        let rec = self.record(entry.record)?;
+        self.record_data(&rec)
+    }
+
+    /// Case-insensitive lookup inside one directory, via the index B-tree (F-201).
+    pub fn dir_lookup(&self, dir: u64, wanted: &[u16]) -> Result<Option<Entry>> {
+        let rec = self.record(dir)?;
+        let root = rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
+        let value = match &root.value {
+            Value::Resident(v) => *v,
+            Value::NonResident(_) => return Err(Error::Corrupt("$INDEX_ROOT must be resident")),
+        };
+        let entries = index::parse_block(value, ROOT_HEADER_OFF)?;
+        self.search_block(dir, &entries, wanted, 0)
+    }
+
+    fn search_block(
+        &self,
+        dir: u64,
+        entries: &[IndexEntry],
+        wanted: &[u16],
+        depth: u32,
+    ) -> Result<Option<Entry>> {
+        if depth > MAX_INDEX_DEPTH {
+            return Err(Error::Corrupt("index tree too deep"));
+        }
+        for e in entries {
+            if e.is_last {
+                return match e.child_vcn {
+                    Some(vcn) => self.search_allocation(dir, vcn, wanted, depth + 1),
+                    None => Ok(None),
+                };
+            }
+            match self.upcase().cmp_name(wanted, &e.name.name) {
+                std::cmp::Ordering::Less => {
+                    return match e.child_vcn {
+                        Some(vcn) => self.search_allocation(dir, vcn, wanted, depth + 1),
+                        None => Ok(None),
+                    };
+                }
+                std::cmp::Ordering::Equal => return Ok(Some(Entry::from_index(e))),
+                std::cmp::Ordering::Greater => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    fn search_allocation(
+        &self,
+        dir: u64,
+        vcn: u64,
+        wanted: &[u16],
+        depth: u32,
+    ) -> Result<Option<Entry>> {
+        let block = self.read_indx(dir, vcn)?;
+        let entries = index::parse_block(&block, INDX_HEADER_OFF)?;
+        self.search_block(dir, &entries, wanted, depth)
+    }
+
+    /// Every entry in a directory, following the whole B-tree.
+    /// List a directory as a streaming iterator (F-210).
+    ///
+    /// Only one index block is parsed at a time; memory is bounded by tree depth, not by
+    /// directory size. Callers that want a `Vec` can `collect`.
+    pub fn read_dir(&self, dir: u64) -> Result<DirIter<'_>> {
+        let rec = self.record(dir)?;
+        let root = rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
+        let value = match &root.value {
+            Value::Resident(v) => *v,
+            Value::NonResident(_) => return Err(Error::Corrupt("$INDEX_ROOT must be resident")),
+        };
+        let entries = index::parse_block(value, ROOT_HEADER_OFF)?;
+        Ok(DirIter { vol: self, dir, stack: vec![Frame { entries, pos: 0 }] })
+    }
+
+    pub fn dir_entries(&self, dir: u64) -> Result<Vec<Entry>> {
+        self.read_dir(dir)?.collect()
+    }
+
+    fn read_indx(&self, dir: u64, vcn: u64) -> Result<Vec<u8>> {
+        let rec = self.record(dir)?;
+        let alloc = rec
+            .attr(ATTR_INDEX_ALLOCATION)?
+            .ok_or(Error::Corrupt("index root points at missing $INDEX_ALLOCATION"))?;
+        let nr = match &alloc.value {
+            Value::NonResident(nr) => nr.clone(),
+            Value::Resident(_) => return Err(Error::Corrupt("$INDEX_ALLOCATION must be non-resident")),
+        };
+        let block_size = self.index_block_size();
+        let mut block = vec![0u8; block_size as usize];
+        crate::blockdev::read_runs(
+            self.dev(),
+            &nr.runs,
+            self.cluster_size(),
+            vcn * self.cluster_size() as u64,
+            &mut block,
+        )?;
+        index::fixup_indx(&mut block, self.sector_size() as usize)?;
+        Ok(block)
+    }
+}
+
+struct Frame {
+    entries: Vec<IndexEntry>,
+    pos: usize,
+}
+
+/// Depth-first cursor over a directory's B-tree (F-210).
+///
+/// One parsed index block per level of depth is resident at a time, so walking a directory with
+/// a million entries costs the same memory as walking one with a hundred. Errors are reported
+/// inline, after the entries that were still readable.
+pub struct DirIter<'a> {
+    vol: &'a Volume,
+    dir: u64,
+    stack: Vec<Frame>,
+}
+
+impl DirIter<'_> {
+    fn descend(&mut self, vcn: u64) -> Result<()> {
+        if self.stack.len() >= MAX_INDEX_DEPTH as usize {
+            return Err(Error::Corrupt("index tree too deep"));
+        }
+        let block = self.vol.read_indx(self.dir, vcn)?;
+        let entries = index::parse_block(&block, INDX_HEADER_OFF)?;
+        self.stack.push(Frame { entries, pos: 0 });
+        Ok(())
+    }
+}
+
+impl Iterator for DirIter<'_> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Result<Entry>> {
+        loop {
+            let next = {
+                let Some(frame) = self.stack.last_mut() else { return None };
+                if frame.pos >= frame.entries.len() {
+                    None
+                } else {
+                    let e = frame.entries[frame.pos].clone();
+                    frame.pos += 1;
+                    Some(e)
+                }
+            };
+            let Some(e) = next else {
+                self.stack.pop();
+                continue;
+            };
+
+            if e.is_last {
+                // The end entry's child VCN links the *next block at the same level*, not a
+                // deeper level: the frame is exhausted, so replace it rather than stacking on it.
+                self.stack.pop();
+                if let Some(vcn) = e.child_vcn {
+                    if let Err(err) = self.descend(vcn) {
+                        self.stack.clear();
+                        return Some(Err(err));
+                    }
+                }
+                continue;
+            }
+
+            // The subtree under a key is emitted before that key's next sibling.
+            if let Some(vcn) = e.child_vcn {
+                if let Err(err) = self.descend(vcn) {
+                    self.stack.clear();
+                    return Some(Err(err));
+                }
+            }
+            return Some(Ok(Entry::from_index(&e)));
+        }
+    }
+}

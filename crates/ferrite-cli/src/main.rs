@@ -1,0 +1,228 @@
+//! `ferrite` — thin CLI over `ferrite-core`.
+//!
+//! Part 1 surface: `info`, `ls`, `cat`, `verify`, `image create`. Every command takes the image
+//! (or, later, device) explicitly; nothing defaults to "the first NTFS volume found"
+//! (AGENTS.md §4).
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use ferrite_core::blockdev::{BlockDevice, FileDevice};
+use ferrite_core::mkfs::{self, ImageOptions, Node};
+use ferrite_core::{Error, Volume};
+
+const EXIT_OK: u8 = 0;
+const EXIT_USAGE: u8 = 2;
+const EXIT_NOT_FOUND: u8 = 3;
+const EXIT_PERMISSION: u8 = 4;
+const EXIT_REFUSED: u8 = 5;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("ferrite: {e}");
+            ExitCode::from(exit_code_for(&e))
+        }
+    }
+}
+
+fn exit_code_for(e: &Error) -> u8 {
+    match e {
+        Error::NotFound => EXIT_NOT_FOUND,
+        Error::InvalidArg(_) | Error::NotDir => EXIT_USAGE,
+        Error::ReadOnly => EXIT_PERMISSION,
+        Error::Unsupported(_) | Error::Corrupt(_) => EXIT_REFUSED,
+        Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => EXIT_PERMISSION,
+        Error::Io(_) => EXIT_REFUSED,
+    }
+}
+
+fn usage() -> u8 {
+    eprintln!(
+        "usage:
+  ferrite info <image> [--json]
+  ferrite ls <image> [path] [--json]
+  ferrite cat <image> <path>
+  ferrite verify <image> [--json]
+  ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME]"
+    );
+    EXIT_USAGE
+}
+
+fn open(path: &str) -> ferrite_core::Result<Volume> {
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
+    Volume::open(dev)
+}
+
+fn run(args: &[String]) -> ferrite_core::Result<u8> {
+    if args.is_empty() {
+        return Ok(usage());
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+
+    match args[0].as_str() {
+        "info" => {
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let vol = open(path)?;
+            let info = vol.info()?;
+            if json {
+                println!(
+                    "{{\"label\":{},\"serial\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{}}}",
+                    info.label.as_ref().map(|l| format!("\"{l}\"")).unwrap_or_else(|| "null".to_string()),
+                    info.serial,
+                    info.cluster_size,
+                    info.size_bytes,
+                    info.cluster_count,
+                    info.mft_record_size,
+                    info.index_block_size,
+                    info.dirty,
+                    info.logfile_size,
+                    info.read_only
+                );
+            } else {
+                println!("label:            {}", info.label.unwrap_or_else(|| "(none)".into()));
+                println!("serial:           {:#018x}", info.serial);
+                println!("geometry:         {} B sectors, {} B clusters", info.bytes_per_sector, info.cluster_size);
+                println!("size:             {} bytes ({} clusters)", info.size_bytes, info.cluster_count);
+                println!("$MFT record:      {} bytes", info.mft_record_size);
+                println!("index block:      {} bytes", info.index_block_size);
+                println!("records:          {}", info.record_capacity);
+                println!("dirty:            {}", info.dirty);
+                println!("$LogFile:         {} bytes", info.logfile_size);
+                println!("mode:             {}", if info.read_only { "read-only" } else { "read-write" });
+            }
+            Ok(EXIT_OK)
+        }
+        "ls" => {
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let vol = open(path)?;
+            let dir = positional.get(2).map(|s| s.as_str()).unwrap_or("");
+            let entries = vol.list(dir)?;
+            if json {
+                let items: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{{\"name\":{},\"size\":{},\"dir\":{},\"record\":{}}}",
+                            json_string(&e.name),
+                            e.size,
+                            e.is_dir,
+                            e.record
+                        )
+                    })
+                    .collect();
+                println!("[{}]", items.join(","));
+            } else {
+                for e in entries {
+                    println!(
+                        "{:<4} {:>10}  {}",
+                        if e.is_dir { "d" } else { "-" },
+                        if e.is_dir { 0 } else { e.size },
+                        e.name
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "cat" => {
+            let (Some(path), Some(file)) = (positional.get(1), positional.get(2)) else {
+                return Ok(usage());
+            };
+            let vol = open(path)?;
+            let data = vol.read_file(file)?;
+            use std::io::Write;
+            std::io::stdout().write_all(&data)?;
+            Ok(EXIT_OK)
+        }
+        "verify" => {
+            let Some(path) = positional.get(1) else { return Ok(usage()) };
+            let vol = open(path)?;
+            let findings = vol.verify_basic();
+            if json {
+                let items: Vec<String> = findings
+                    .iter()
+                    .map(|(code, msg)| format!("{{\"code\":{},\"message\":{}}}", code, json_string(msg)))
+                    .collect();
+                println!("{{\"clean\":{},\"findings\":[{}]}}", findings.is_empty(), items.join(","));
+            } else if findings.is_empty() {
+                println!("{path}: clean");
+            } else {
+                for (code, msg) in &findings {
+                    println!("{path}: {code:#06x} {msg}");
+                }
+            }
+            Ok(if findings.is_empty() { EXIT_OK } else { EXIT_REFUSED })
+        }
+        "image" => {
+            if positional.get(1).map(|s| s.as_str()) != Some("create") {
+                return Ok(usage());
+            }
+            let Some(out) = positional.get(2) else { return Ok(usage()) };
+            let mut opts = ImageOptions::default();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--size" => {
+                        if let Some(v) = args.get(i + 1).and_then(|v| parse_size(v)) {
+                            opts.size_bytes = v;
+                        }
+                        i += 2;
+                    }
+                    "--cluster" => {
+                        if let Some(v) = args.get(i + 1).and_then(|v| v.parse().ok()) {
+                            opts.cluster_size = v;
+                        }
+                        i += 2;
+                    }
+                    "--label" => {
+                        if let Some(v) = args.get(i + 1) {
+                            opts.label = v.clone();
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let bytes = mkfs::build(&opts)?;
+            std::fs::write(out, &bytes)?;
+            println!("wrote {} bytes to {out}", bytes.len());
+            Ok(EXIT_OK)
+        }
+        _ => Ok(usage()),
+    }
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = if let Some(v) = s.strip_suffix("GiB").or_else(|| s.strip_suffix("G")) {
+        (v, 1024u64 * 1024 * 1024)
+    } else if let Some(v) = s.strip_suffix("MiB").or_else(|| s.strip_suffix("M")) {
+        (v, 1024 * 1024)
+    } else if let Some(v) = s.strip_suffix("KiB").or_else(|| s.strip_suffix("K")) {
+        (v, 1024)
+    } else {
+        (s, 1)
+    };
+    num.trim().parse::<u64>().ok().map(|n| n * mult)
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[allow(dead_code)]
+fn unused(_: &Node) {}

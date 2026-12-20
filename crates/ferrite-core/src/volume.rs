@@ -1,0 +1,266 @@
+//! Volume: geometry, `$MFT` access, `$UpCase`, and the read path over attributes.
+//!
+//! Part 1 is read-only by construction: `Volume::open` takes `&dyn BlockDevice` and the only
+//! write API is in `mkfs`, which builds a byte image in memory.
+
+use std::sync::Arc;
+
+use crate::attr::{self, Attribute, Value, ATTR_DATA, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME};
+use crate::blockdev::{read_runs, BlockDevice};
+use crate::boot::BootSector;
+use crate::error::{Error, Result};
+use crate::lznt1;
+use crate::mft::{Mft, Record, ROOT_RECORD, UPCASE_RECORD};
+use crate::upcase::UpCase;
+
+#[derive(Debug, Clone)]
+pub struct VolumeInfo {
+    pub label: Option<String>,
+    pub serial: u64,
+    pub bytes_per_sector: u16,
+    pub cluster_size: u32,
+    pub cluster_count: u64,
+    pub size_bytes: u64,
+    pub mft_record_size: u32,
+    pub index_block_size: u32,
+    pub record_capacity: u64,
+    pub dirty: bool,
+    pub logfile_size: u64,
+    pub read_only: bool,
+}
+
+pub struct Volume {
+    dev: Arc<dyn BlockDevice>,
+    boot: BootSector,
+    mft: Mft,
+    upcase: UpCase,
+    record_size: u32,
+    cluster_size: u32,
+    sector_size: u32,
+    index_block_size: u32,
+}
+
+impl Volume {
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Self> {
+        let mut boot_buf = [0u8; crate::boot::BOOT_SECTOR_SIZE];
+        dev.read_at(0, &mut boot_buf)?;
+        let boot = BootSector::parse(&boot_buf)?;
+
+        let sector_size = boot.bytes_per_sector as u32;
+        let cluster_size = boot.cluster_size();
+        let record_size = boot.mft_record_size()?;
+        let index_block_size = boot.index_block_size()?;
+
+        // Record 0 is the only record we can find without a run list, so read it directly.
+        let mut raw = vec![0u8; record_size as usize];
+        dev.read_at(boot.mft_lcn * cluster_size as u64, &mut raw)?;
+        let rec0 = Record::parse(raw, 0, sector_size)?;
+        if !rec0.in_use() {
+            return Err(Error::Corrupt("$MFT record 0 is not in use"));
+        }
+        let data = rec0.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$MFT has no $DATA"))?;
+        let runs = match &data.value {
+            Value::NonResident(nr) => nr.runs.clone(),
+            Value::Resident(_) => return Err(Error::Corrupt("$MFT $DATA must be non-resident")),
+        };
+
+        let mft = Mft::new(dev.clone(), runs, record_size, sector_size, cluster_size);
+
+        // $UpCase is the case-folding authority for this volume (INV-6).
+        let up_rec = mft.record(UPCASE_RECORD)?;
+        let up_data = up_rec.attr(ATTR_DATA)?.ok_or(Error::Corrupt("$UpCase has no $DATA"))?;
+        let table = read_attribute_stream(dev.as_ref(), &up_data, cluster_size)?;
+        let upcase = UpCase::from_bytes(&table)?;
+
+        // A volume without a usable root directory is not mountable.
+        let root = mft.record(ROOT_RECORD)?;
+        if !root.is_dir() {
+            return Err(Error::Corrupt("record 5 is not a directory"));
+        }
+
+        Ok(Self {
+            dev,
+            boot,
+            mft,
+            upcase,
+            record_size,
+            cluster_size,
+            sector_size,
+            index_block_size,
+        })
+    }
+
+    pub fn cluster_size(&self) -> u32 {
+        self.cluster_size
+    }
+
+    pub fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    pub fn record_size(&self) -> u32 {
+        self.record_size
+    }
+
+    pub fn index_block_size(&self) -> u32 {
+        self.index_block_size
+    }
+
+    pub fn upcase(&self) -> &UpCase {
+        &self.upcase
+    }
+
+    pub fn dev(&self) -> &dyn BlockDevice {
+        self.dev.as_ref()
+    }
+
+    pub fn record(&self, number: u64) -> Result<Record> {
+        self.mft.record(number)
+    }
+
+    /// `$Volume` information: label, and the dirty flag Windows uses (F-402/F-107).
+    pub fn info(&self) -> Result<VolumeInfo> {
+        let vol = self.mft.record(3)?;
+        let label = vol
+            .attr(ATTR_VOLUME_NAME)?
+            .and_then(|a| match a.value {
+                Value::Resident(v) => Some(String::from_utf16_lossy(
+                    &v.chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect::<Vec<u16>>(),
+                )),
+                _ => None,
+            });
+        let dirty = match vol.attr(ATTR_VOLUME_INFORMATION)? {
+            Some(Attribute { value: Value::Resident(v), .. }) if v.len() >= 6 => {
+                u16::from_le_bytes([v[4], v[5]]) & 0x0001 != 0
+            }
+            _ => false,
+        };
+        let logfile_size = match self.mft.record(2) {
+            Ok(rec) => match rec.attr(ATTR_DATA) {
+                Ok(Some(a)) => a.stream_size(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+
+        Ok(VolumeInfo {
+            label,
+            serial: self.boot.serial,
+            bytes_per_sector: self.boot.bytes_per_sector,
+            cluster_size: self.cluster_size,
+            cluster_count: self.boot.cluster_count(),
+            size_bytes: self.boot.size_bytes(),
+            mft_record_size: self.record_size,
+            index_block_size: self.index_block_size,
+            record_capacity: self.mft.record_capacity(),
+            dirty,
+            logfile_size,
+            read_only: !self.dev.is_writable(),
+        })
+    }
+
+    /// Read a whole attribute value (resident, or non-resident without compression).
+    pub fn attr_bytes(&self, a: &Attribute<'_>) -> Result<Vec<u8>> {
+        read_attribute_stream(self.dev.as_ref(), a, self.cluster_size)
+    }
+
+    /// Read a file's unnamed `$DATA`, decompressing when the attribute is compressed (F-303).
+    pub fn record_data(&self, rec: &Record) -> Result<Vec<u8>> {
+        let data = rec.data_attr()?.ok_or(Error::NotFound)?;
+        match &data.value {
+            Value::Resident(v) => Ok(v.to_vec()),
+            Value::NonResident(nr) => {
+                if nr.compressed {
+                    lznt1::decompress_stream(
+                        self.dev.as_ref(),
+                        &nr.runs,
+                        self.cluster_size,
+                        nr.compression_unit,
+                        nr.data_size,
+                    )
+                } else {
+                    let size = nr.data_size as usize;
+                    let mut buf = vec![0u8; size];
+                    read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, 0, &mut buf)?;
+                    Ok(buf)
+                }
+            }
+        }
+    }
+
+    /// Structural checks that do not touch user data (F-405, Part 1 subset).
+    pub fn verify_basic(&self) -> Vec<(u32, String)> {
+        let mut findings = Vec::new();
+        // Records 0-11 are the system records we expect to be present and in use;
+        // 12-15 are reserved by NTFS and carry no name on a real volume either.
+        for n in 0..12u64 {
+            match self.mft.record(n) {
+                Ok(r) => {
+                    if !r.in_use() {
+                        findings.push((0x1000 + n as u32, format!("system record {n} is not in use")));
+                    }
+                }
+                Err(e) => findings.push((0x2000 + n as u32, format!("system record {n} unreadable: {e}"))),
+            }
+        }
+        let info = self.info();
+        match info {
+            Ok(i) if i.logfile_size > 0 => findings.push((
+                0x3001,
+                format!("$LogFile is non-empty ({} bytes): volume needs Windows to finish", i.logfile_size),
+            )),
+            Ok(i) if i.dirty => findings.push((0x3002, "volume dirty flag is set".to_string())),
+            Err(e) => findings.push((0x3003, format!("$Volume unreadable: {e}"))),
+            _ => {}
+        }
+        findings
+    }
+
+    /// Make a volume with no `$LogFile` content and no dirty flag — what Part 1 fixtures look like.
+    pub fn is_clean(&self) -> bool {
+        match self.info() {
+            Ok(i) => !i.dirty && i.logfile_size == 0,
+            Err(_) => false,
+        }
+    }
+}
+
+/// Read any attribute's stream. Shared with the fixture builder.
+pub fn read_attribute_stream(
+    dev: &dyn BlockDevice,
+    a: &Attribute<'_>,
+    cluster_size: u32,
+) -> Result<Vec<u8>> {
+    match &a.value {
+        Value::Resident(v) => Ok(v.to_vec()),
+        Value::NonResident(nr) => {
+            if nr.compressed {
+                return Err(Error::Unsupported("compressed attribute needs record context"));
+            }
+            let mut buf = vec![0u8; nr.data_size as usize];
+            read_runs(dev, &nr.runs, cluster_size, 0, &mut buf)?;
+            Ok(buf)
+        }
+    }
+}
+
+/// Convenience for callers that already hold attribute bytes.
+pub fn attr_type_name(t: u32) -> &'static str {
+    match t {
+        attr::ATTR_STANDARD_INFORMATION => "$STANDARD_INFORMATION",
+        attr::ATTR_ATTRIBUTE_LIST => "$ATTRIBUTE_LIST",
+        attr::ATTR_FILE_NAME => "$FILE_NAME",
+        attr::ATTR_OBJECT_ID => "$OBJECT_ID",
+        attr::ATTR_SECURITY_DESCRIPTOR => "$SECURITY_DESCRIPTOR",
+        attr::ATTR_VOLUME_NAME => "$VOLUME_NAME",
+        attr::ATTR_VOLUME_INFORMATION => "$VOLUME_INFORMATION",
+        attr::ATTR_DATA => "$DATA",
+        attr::ATTR_INDEX_ROOT => "$INDEX_ROOT",
+        attr::ATTR_INDEX_ALLOCATION => "$INDEX_ALLOCATION",
+        attr::ATTR_BITMAP => "$BITMAP",
+        attr::ATTR_REPARSE_POINT => "$REPARSE_POINT",
+        _ => "unknown",
+    }
+}
