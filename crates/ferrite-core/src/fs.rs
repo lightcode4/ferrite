@@ -3,7 +3,7 @@
 //! This is what the bridge exposes to FSKit later; keeping it here means the whole namespace
 //! behaviour is testable without an app extension.
 
-use crate::attr::{ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, Value};
+use crate::attr::{ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, Value};
 use crate::error::{Error, Result};
 use crate::index::{self, IndexEntry, INDX_HEADER_OFF, ROOT_HEADER_OFF};
 use crate::mft::{Record, ROOT_RECORD};
@@ -224,6 +224,53 @@ impl Volume {
         crate::write::Writer::new(self).remove_stream(path, name)
     }
 
+    /// Create a hard link (F-205).
+    pub fn link(&self, existing: &str, new_path: &str) -> Result<()> {
+        crate::write::Writer::new(self).link(existing, new_path)
+    }
+
+    /// Remove one name for a file (F-205); the data goes only when the last name does.
+    pub fn unlink(&self, path: &str) -> Result<()> {
+        crate::write::Writer::new(self).unlink(path)
+    }
+
+    /// How many names point at this record — `st_nlink` (F-205).
+    pub fn nlink(&self, path: &str) -> Result<u32> {
+        let entry = self.lookup(path)?;
+        let rec = self.record(entry.record)?;
+        let n = rec
+            .attributes()?
+            .into_iter()
+            .filter(|a| a.type_code == ATTR_FILE_NAME)
+            .count();
+        Ok(n.max(1) as u32)
+    }
+
+    /// True when the entry carries a reparse point macOS should show as a symlink (F-205).
+    pub fn is_symlink(&self, path: &str) -> Result<bool> {
+        Ok(self.reparse_link(path)?.is_some())
+    }
+
+    /// `readlink`: the recorded target, with the NTFS `\??\` prefix removed and `\` mapped to `/`.
+    ///
+    /// A reparse point we do not understand (cloud placeholders, AppExecLink, volume mount points
+    /// that point at another volume) is not a broken link: it is an opaque file, so `read_link`
+    /// reports `Unsupported` and `is_symlink` says false (F-205).
+    pub fn read_link(&self, path: &str) -> Result<String> {
+        match self.reparse_link(path)? {
+            Some(target) => Ok(target),
+            None => Err(Error::Unsupported("entry is not a symlink")),
+        }
+    }
+
+    fn reparse_link(&self, path: &str) -> Result<Option<String>> {
+        let entry = self.lookup(path)?;
+        let rec = self.record(entry.record)?;
+        let Some(attr) = rec.attr(ATTR_REPARSE_POINT)? else { return Ok(None) };
+        let value = self.attr_bytes(&attr)?;
+        Ok(parse_reparse_target(&value))
+    }
+
     /// Case-insensitive lookup inside one directory, via the index B-tree (F-201).
     pub fn dir_lookup(&self, dir: u64, wanted: &[u16]) -> Result<Option<Entry>> {
         let rec = self.record(dir)?;
@@ -398,4 +445,58 @@ impl Iterator for DirIter<'_> {
             return Some(Ok(Entry::from_index(&e)));
         }
     }
+}
+
+/// `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` (a junction, or a volume mount point).
+pub const REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// Turn a `$REPARSE_POINT` value into a POSIX link target, or `None` when it is not a link we
+/// can represent.
+///
+/// The payload layout is the same for both tags: four `u16` offsets/lengths (substitute name,
+/// then print name), a `u32` flags word, then a buffer holding both names. Windows stores the
+/// substitute name in `\??\` form, which is a namespace prefix, not part of the path.
+pub fn parse_reparse_target(value: &[u8]) -> Option<String> {
+    if value.len() < 8 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(value[0..4].try_into().ok()?);
+    let data_len = u16::from_le_bytes(value[4..6].try_into().ok()?) as usize;
+    if tag != REPARSE_TAG_SYMLINK && tag != REPARSE_TAG_MOUNT_POINT {
+        return None;
+    }
+    let data = value.get(8..8 + data_len)?;
+    if data.len() < 12 {
+        return None;
+    }
+    let subst_off = u16::from_le_bytes(data[0..2].try_into().ok()?) as usize;
+    let subst_len = u16::from_le_bytes(data[2..4].try_into().ok()?) as usize;
+    let print_off = u16::from_le_bytes(data[4..6].try_into().ok()?) as usize;
+    let print_len = u16::from_le_bytes(data[6..8].try_into().ok()?) as usize;
+
+    let read = |off: usize, len: usize| -> Option<String> {
+        let bytes = data.get(off..off + len)?;
+        let mut units = Vec::with_capacity(len / 2);
+        for c in bytes.chunks_exact(2) {
+            units.push(u16::from_le_bytes([c[0], c[1]]));
+        }
+        Some(String::from_utf16_lossy(&units))
+    };
+
+    let print = read(print_off, print_len).unwrap_or_default();
+    let subst = read(subst_off, subst_len).unwrap_or_default();
+    let shown = if print.is_empty() { subst } else { print };
+    Some(to_posix(&shown))
+}
+
+fn to_posix(nt_path: &str) -> String {
+    let mut s = nt_path;
+    for prefix in ["\\??\\", "\\?\\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    s.replace('\\', "/")
 }

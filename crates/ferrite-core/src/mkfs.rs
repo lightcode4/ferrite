@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 
 use crate::attr::{
-    ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION,
-    ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME,
+    ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT,
+    ATTR_STANDARD_INFORMATION, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME,
 };
 use crate::error::{Error, Result};
 use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_READONLY};
@@ -37,6 +37,8 @@ pub struct Node {
     pub compressed: bool,
     pub sparse: bool,
     pub readonly: bool,
+    /// Raw `$REPARSE_POINT` payload, when this node is a link rather than plain data (F-205).
+    pub reparse: Option<Vec<u8>>,
 }
 
 impl Node {
@@ -48,6 +50,7 @@ impl Node {
             fragmented: false,
             compressed: false,
             sparse: false,
+            reparse: None,
             readonly: false,
         }
     }
@@ -60,6 +63,7 @@ impl Node {
             fragmented: false,
             compressed: false,
             sparse: false,
+            reparse: None,
             readonly: false,
         }
     }
@@ -73,6 +77,32 @@ impl Node {
     pub fn fragmented(mut self) -> Self {
         self.fragmented = true;
         self
+    }
+
+    /// A symlink: a file record whose `$REPARSE_POINT` says where it points (F-205).
+    pub fn symlink(name: &str, target: &str) -> Self {
+        let mut n = Self::file(name, Vec::new());
+        n.reparse = Some(symlink_reparse(target));
+        n
+    }
+
+    /// A junction: same layout, but `IO_REPARSE_TAG_MOUNT_POINT`.
+    pub fn junction(name: &str, target: &str) -> Self {
+        let mut n = Self::file(name, Vec::new());
+        n.reparse = Some(reparse_point(0xA000_0003, target));
+        n
+    }
+
+    /// Any other reparse point — a cloud placeholder, say — which must read as an opaque file.
+    pub fn opaque_reparse(name: &str, tag: u32, payload: &[u8]) -> Self {
+        let mut n = Self::file(name, Vec::new());
+        let mut value = Vec::with_capacity(8 + payload.len());
+        value.extend_from_slice(&tag.to_le_bytes());
+        value.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        value.extend_from_slice(&0u16.to_le_bytes());
+        value.extend_from_slice(payload);
+        n.reparse = Some(value);
+        n
     }
 
     pub fn compressed(mut self) -> Self {
@@ -147,6 +177,7 @@ struct Plan {
     compressed: bool,
     sparse: bool,
     readonly: bool,
+    reparse: Option<Vec<u8>>,
     runs: Vec<(Option<u64>, u64)>,
     data_size: u64,
     alloc_size: u64,
@@ -539,6 +570,9 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             }
             attrs.push(nres);
         }
+        if let Some(rp) = &plan.reparse {
+            attrs.push(attr_resident(ATTR_REPARSE_POINT, 0, rp));
+        }
         records.push(build_record(plan.number, if plan.is_dir { 3 } else { 1 }, &attrs)?);
     }
 
@@ -611,6 +645,7 @@ fn flatten(nodes: &[Node], parent: u64, plans: &mut Vec<Plan>, next: &mut u64) -
             compressed: n.compressed,
             sparse: n.sparse,
             readonly: n.readonly,
+            reparse: n.reparse.clone(),
             runs: Vec::new(),
             data_size: 0,
             alloc_size: 0,
@@ -688,6 +723,8 @@ fn split_children<'a>(children: &[&'a Plan]) -> Vec<Vec<&'a Plan>> {
 fn plan_flags(p: &Plan) -> u32 {
     if p.is_dir {
         FILE_ATTR_DIRECTORY
+    } else if p.reparse.is_some() {
+        FILE_ATTR_ARCHIVE | FILE_ATTR_REPARSE_POINT
     } else if p.readonly {
         FILE_ATTR_ARCHIVE | FILE_ATTR_READONLY
     } else {
@@ -997,4 +1034,40 @@ fn lznt1_encode_units(data: &[u8], unit_bytes: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Bytes 0x400 marks a file as holding a reparse point.
+pub const FILE_ATTR_REPARSE_POINT: u32 = 0x400;
+
+fn symlink_reparse(target: &str) -> Vec<u8> {
+    reparse_point(crate::fs::REPARSE_TAG_SYMLINK, target)
+}
+
+/// The shared symlink/junction payload: substitute name (`\\??\` form, as Windows writes it),
+/// print name (what `readlink` should show), and a flags word.
+fn reparse_point(tag: u32, target: &str) -> Vec<u8> {
+    const HEADER: usize = 12;
+    let subst: Vec<u16> = format!("\\\\??\\{}", target.replace('/', "\\\\"))
+        .encode_utf16()
+        .collect();
+    let print: Vec<u16> = target.encode_utf16().collect();
+    let subst_off = HEADER;
+    let print_off = HEADER + subst.len() * 2;
+
+    let mut data = Vec::with_capacity(HEADER + (subst.len() + print.len()) * 2);
+    data.extend_from_slice(&(subst_off as u16).to_le_bytes());
+    data.extend_from_slice(&((subst.len() * 2) as u16).to_le_bytes());
+    data.extend_from_slice(&(print_off as u16).to_le_bytes());
+    data.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes()); // flags: relative path
+    for u in subst.iter().chain(print.iter()) {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+
+    let mut value = Vec::with_capacity(8 + data.len());
+    value.extend_from_slice(&tag.to_le_bytes());
+    value.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    value.extend_from_slice(&0u16.to_le_bytes());
+    value.extend_from_slice(&data);
+    value
 }

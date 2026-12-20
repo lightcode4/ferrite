@@ -236,6 +236,36 @@ impl<'a> Writer<'a> {
             return Err(Error::InvalidArg("directory is not empty".into()));
         }
 
+        // A hard-linked file keeps its record: only the name being removed goes away (F-205).
+        let names = rec
+            .attributes()?
+            .into_iter()
+            .filter(|a| a.type_code == ATTR_FILE_NAME)
+            .count();
+        if names > 1 {
+            let mut alloc = Allocator::load(self.vol)?;
+            let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+            let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+            let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+            drop_file_name(&mut raw, entry.parent, &entry.name_units)?;
+            Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+            plan.writes.push((dev_off, raw));
+
+            let parent_raw = self.parent_with_entry(
+                entry.parent,
+                IndexEntry {
+                    file_ref: entry.record,
+                    name: self.file_name_of(&rec)?,
+                    child_vcn: None,
+                    is_last: false,
+                },
+                false,
+                &mut alloc,
+                &mut plan,
+            )?;
+            return self.commit(entry.record, &[], Some((entry.parent, &parent_raw)), &alloc, plan);
+        }
+
         let mut alloc = Allocator::load(self.vol)?;
         let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
         if let Some(data) = rec.data_attr()? {
@@ -1436,6 +1466,175 @@ fn named_nonresident_attr(
     let len = a.len() as u32;
     a[4..8].copy_from_slice(&len.to_le_bytes());
     a
+}
+
+/// Re-serialise a record's attribute area from a list of ready-made attributes.
+fn rebuild_attrs(raw: &mut Vec<u8>, attrs: &[Vec<u8>]) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let record_size = u32::from_le_bytes(raw[0x1C..0x20].try_into().expect("record size")) as usize;
+    let total: usize = start + attrs.iter().map(|a| a.len()).sum::<usize>() + 4;
+    if total > record_size {
+        return Err(Error::InvalidArg("record is too full for this attribute".into()));
+    }
+    let mut out = raw[..start].to_vec();
+    for a in attrs {
+        out.extend_from_slice(a);
+    }
+    out.extend_from_slice(&crate::attr::ATTR_END.to_le_bytes());
+    let used_new = out.len();
+    out.resize(record_size, 0);
+    out[0x18..0x1C].copy_from_slice(&(used_new as u32).to_le_bytes());
+    *raw = out;
+    Ok(())
+}
+
+/// Split a record's attributes into owned byte vectors, plus the area's start offset.
+fn split_attrs(raw: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    if start < 0x20 || used > raw.len() || used < start + 4 {
+        return Err(Error::Corrupt("record attribute list is not usable"));
+    }
+    let mut attrs = Vec::new();
+    let mut pos = start;
+    loop {
+        if pos + 4 > used {
+            return Err(Error::Corrupt("attribute list runs past the record"));
+        }
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            break;
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        attrs.push(raw[pos..pos + len].to_vec());
+        pos += len;
+    }
+    Ok((start, attrs))
+}
+
+/// Drop the `$FILE_NAME` that names this record inside `parent` (a hard link being removed).
+fn drop_file_name(raw: &mut Vec<u8>, parent: u64, units: &[u16]) -> Result<()> {
+    let (_, attrs) = split_attrs(raw)?;
+    let mut kept = Vec::with_capacity(attrs.len());
+    let mut dropped = false;
+    for a in attrs {
+        if !dropped && u32::from_le_bytes(a[0..4].try_into().expect("type")) == ATTR_FILE_NAME {
+            let value_off = u16::from_le_bytes([a[0x14], a[0x15]]) as usize;
+            let value_len = u32::from_le_bytes(a[0x10..0x14].try_into().expect("vlen")) as usize;
+            if let Some(v) = a.get(value_off..value_off + value_len) {
+                let same_parent = v.len() >= 8
+                    && (u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48) == parent;
+                let name_units: Vec<u16> = v
+                    .get(0x42..)
+                    .map(|rest| {
+                        rest.chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|u| *u != 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if same_parent && name_units == units {
+                    dropped = true;
+                    continue;
+                }
+            }
+        }
+        kept.push(a);
+    }
+    if !dropped {
+        return Err(Error::NotFound);
+    }
+    rebuild_attrs(raw, &kept)
+}
+
+/// Create a hard link: a second name for an existing file record (F-205).
+impl Writer<'_> {
+    pub fn link(&self, existing: &str, new_path: &str) -> Result<()> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.link_inner(existing, new_path);
+        self.guarded(r)
+    }
+
+    fn link_inner(&self, existing: &str, new_path: &str) -> Result<()> {
+        let (parent_path, file_name) = split_path(new_path);
+        let entry = self.vol.lookup(existing)?;
+        let rec = self.vol.record(entry.record)?;
+        if rec.is_dir() {
+            return Err(Error::InvalidArg("hard links to directories are not supported".into()));
+        }
+        if self.vol.lookup(new_path).is_ok() {
+            return Err(Error::InvalidArg(format!("{file_name} already exists")));
+        }
+        let parent = self.vol.lookup(parent_path)?;
+        if !parent.is_dir {
+            return Err(Error::NotDir);
+        }
+
+        // Copy the sizes and stamps from the name the file already has, so both names agree.
+        let fn_attr = rec
+            .attr(ATTR_FILE_NAME)?
+            .ok_or(Error::Corrupt("file has no $FILE_NAME"))?;
+        let mut fn_value = self.vol.attr_bytes(&fn_attr)?;
+        let alloc_size = u64::from_le_bytes(fn_value[0x28..0x30].try_into().expect("alloc"));
+        let size = u64::from_le_bytes(fn_value[0x30..0x38].try_into().expect("size"));
+        let flags = u32::from_le_bytes(fn_value[0x38..0x3C].try_into().expect("flags"));
+        let times = now_filetime();
+
+        let units = name::to_storage(file_name).map_err(|_| Error::InvalidArg("invalid file name".into()))?;
+        fn_value[0..8].copy_from_slice(&parent.record.to_le_bytes());
+        let new_name_attr = file_name_attr(parent.record, &units, alloc_size, size, flags, times);
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan { writes: Vec::new(), freed: Vec::new(), mft_runs: None };
+
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        let (_, mut attrs) = split_attrs(&raw)?;
+        attrs.push(new_name_attr);
+        rebuild_attrs(&mut raw, &attrs)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+
+        let parent_raw = self.parent_with_entry(
+            parent.record,
+            IndexEntry {
+                file_ref: entry.record,
+                name: crate::mft::FileName {
+                    parent: parent.record,
+                    name: units,
+                    name_string: String::new(),
+                    namespace: 3,
+                    flags,
+                    alloc_size,
+                    size,
+                    created: times,
+                    modified: times,
+                    mft_modified: times,
+                    accessed: times,
+                },
+                child_vcn: None,
+                is_last: false,
+            },
+            true,
+            &mut alloc,
+            &mut plan,
+        )?;
+
+        plan.writes.push((dev_off, raw));
+        self.commit(entry.record, &[], Some((parent.record, &parent_raw)), &alloc, plan)
+    }
+}
+
+/// Split `/a/b/c` into (`/a/b`, `c`).
+fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(0) => ("/", &path[1..]),
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => ("/", path),
+    }
 }
 
 /// Set or replace a named `$DATA` stream (F-209, macOS extended attributes).

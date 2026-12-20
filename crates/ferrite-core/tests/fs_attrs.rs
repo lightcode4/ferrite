@@ -261,3 +261,113 @@ fn t_208_finder_metadata_roundtrip() {
     assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "metadata survives verify");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-205 / F-205: links as macOS sees them — symlinks and junctions resolve to their recorded
+/// target, hard links share one record (and one inode number), and an unknown reparse point is an
+/// opaque file rather than a broken link.
+#[test]
+fn t_205_links_and_junctions() {
+    // A fixture with one of each: a symlink, a junction, a cloud placeholder, and a plain file
+    // that will gain a hard link at run time.
+    let opts = ImageOptions {
+        tree: vec![
+            mkfs::Node::file("hello.txt", "hello from ferrite\n"),
+            mkfs::Node::symlink("link.txt", "hello.txt"),
+            mkfs::Node::symlink("deep.txt", "dir/nested.txt"),
+            mkfs::Node::junction("junction", "C:/Users/Public"),
+            mkfs::Node::opaque_reparse("cloud.placeholder", 0x9000_001A, b"cloud-tag-payload"),
+            mkfs::Node::dir("dir", vec![mkfs::Node::file("nested.txt", "nested\n")]),
+        ],
+        ..ImageOptions::default()
+    };
+    let original = mkfs::build(&opts).expect("image builds");
+    let dir = wal_dir("links");
+
+    {
+        let vol = Volume::open(Arc::new(MemDevice::new(original.clone()))).expect("open ro");
+
+        // Symlink: readlink returns exactly what the reparse point recorded.
+        assert!(vol.is_symlink("link.txt").expect("lstat"));
+        assert_eq!(vol.read_link("link.txt").expect("readlink"), "hello.txt");
+        assert_eq!(vol.read_link("deep.txt").expect("readlink"), "dir/nested.txt");
+        assert!(!vol.is_symlink("hello.txt").expect("lstat"));
+        assert!(matches!(
+            vol.read_link("hello.txt"),
+            Err(ferrite_core::Error::Unsupported(_))
+        ));
+
+        // Junction: also a symlink, with its target shown as a POSIX path.
+        assert!(vol.is_symlink("junction").expect("lstat junction"));
+        assert_eq!(vol.read_link("junction").expect("readlink"), "C:/Users/Public");
+
+        // A reparse tag we do not model is an opaque file, not a dangling link.
+        assert!(!vol.is_symlink("cloud.placeholder").expect("lstat cloud"));
+        assert!(matches!(
+            vol.read_link("cloud.placeholder"),
+            Err(ferrite_core::Error::Unsupported(_))
+        ));
+        // ...and it is still a normal, listable entry with its own size.
+        assert!(vol.list("/").expect("list").iter().any(|e| e.name == "cloud.placeholder"));
+    }
+
+    // Hard links are created, so this half needs a writable volume.
+    let dev = Arc::new(MemDevice::new(original));
+    {
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+        assert_eq!(vol.nlink("hello.txt").expect("nlink"), 1);
+        let inode = vol.lookup("hello.txt").expect("lookup").record;
+        vol.link("hello.txt", "/hard.txt").expect("ln");
+        assert_eq!(vol.nlink("hello.txt").expect("nlink"), 2);
+        assert_eq!(vol.nlink("hard.txt").expect("nlink"), 2, "both names report the same count");
+
+        // One record, one inode number, one set of contents.
+        assert_eq!(vol.lookup("hard.txt").expect("lookup").record, inode, "same MFT record");
+        assert_eq!(vol.read_file("hard.txt").expect("read"), b"hello from ferrite\n");
+
+        // Writing through one name is visible through the other.
+        {
+            let w = ferrite_core::write::Writer::new(&vol);
+            w.overwrite_at("hard.txt", 0, b"HELLO").expect("write through link");
+        }
+        assert_eq!(vol.read_file("hello.txt").expect("read"), b"HELLO from ferrite\n");
+
+        // A third link, then remove the first two: the data must outlive them.
+        vol.link("hello.txt", "/dir/third.txt").expect("ln 2");
+        assert_eq!(vol.nlink("hello.txt").expect("nlink"), 3);
+        vol.unlink("hello.txt").expect("rm 1");
+        vol.unlink("hard.txt").expect("rm 2");
+        assert_eq!(vol.nlink("dir/third.txt").expect("nlink"), 1);
+        assert_eq!(vol.read_file("dir/third.txt").expect("read"), b"HELLO from ferrite\n");
+        assert!(matches!(
+            vol.read_file("hello.txt"),
+            Err(ferrite_core::Error::NotFound)
+        ));
+
+        // Linking a directory, or onto an existing name, is refused rather than half-done.
+        assert!(matches!(
+            vol.link("dir", "/dirlink"),
+            Err(ferrite_core::Error::InvalidArg(_))
+        ));
+        assert!(matches!(
+            vol.link("dir/third.txt", "/link.txt"),
+            Err(ferrite_core::Error::InvalidArg(_))
+        ));
+
+        assert!(
+            ferrite_core::verify::verify_deep(&vol).is_empty(),
+            "link churn must leave $Bitmap and the records consistent"
+        );
+        vol.set_dirty(false).expect("clean unmount");
+    }
+
+    // Cold remount: the surviving name is on disk, the removed ones are gone, links still resolve.
+    let vol = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("remount");
+    assert_eq!(vol.read_file("dir/third.txt").expect("read"), b"HELLO from ferrite\n");
+    assert_eq!(vol.nlink("dir/third.txt").expect("nlink"), 1);
+    assert_eq!(vol.read_link("link.txt").expect("readlink"), "hello.txt");
+    assert!(vol.is_symlink("junction").expect("lstat"));
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty(), "remounted volume verifies");
+    let _ = std::fs::remove_dir_all(&dir);
+}
