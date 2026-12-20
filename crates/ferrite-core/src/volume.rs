@@ -150,6 +150,21 @@ impl Volume {
         })
     }
 
+    /// Begin a transaction against this volume (the only write entry point, INV-2).
+    pub fn txn(&self) -> Result<crate::txn::Txn<'_>> {
+        let wal = self.wal.as_ref().ok_or(Error::ReadOnly)?;
+        Ok(wal.begin(self.dev.as_ref()))
+    }
+
+    pub fn mft_record_offset(&self, number: u64) -> Result<u64> {
+        self.mft.record_offset(number)
+    }
+
+    /// Raw record bytes, still update-sequence protected — what the write path patches.
+    pub fn mft_record_raw(&self, number: u64) -> Result<Vec<u8>> {
+        Ok(self.mft.read_record_raw(number)?.1)
+    }
+
     /// The sidecar log, when this handle is writable.
     pub fn wal(&self) -> Option<&Arc<crate::txn::Wal>> {
         self.wal.as_ref()

@@ -296,3 +296,123 @@ fn t_403_logfile_guard_never_truncates() {
     assert!(reread.info().expect("info").logfile_size > 0);
     assert!(reread.info().expect("info").dirty);
 }
+
+/// A workload of five transactions, each one a distinct kind of mutation.
+fn workload(vol: &Volume) -> Vec<String> {
+    use ferrite_core::write::Writer;
+    let w = Writer::new(vol);
+    let big: Vec<u8> = (0..9000u32).map(|i| (i % 97) as u8).collect();
+    let mut log = Vec::new();
+    w.create_file("", "a.txt", b"one").expect("create a");
+    log.push("create a.txt=one".to_string());
+    w.append("a.txt", b"-two").expect("append");
+    log.push("append".to_string());
+    w.create_file("", "big.bin", &big).expect("create big");
+    log.push("create big.bin".to_string());
+    w.truncate("a.txt", 3).expect("truncate");
+    log.push("truncate a.txt=3".to_string());
+    w.unlink("big.bin").expect("unlink");
+    log.push("unlink big.bin".to_string());
+    log
+}
+
+/// What a reader can observe: every visible name with its bytes, plus cluster usage.
+fn signature(vol: &Volume) -> (Vec<(String, Vec<u8>)>, u64) {
+    let mut files = Vec::new();
+    for entry in vol.list("").expect("list") {
+        if entry.is_dir {
+            files.push((entry.name.clone(), vec![]));
+            continue;
+        }
+        let data = vol.read_file(&entry.name).expect("read visible file");
+        files.push((entry.name, data));
+    }
+    files.sort();
+
+    let bm = vol.bitmap_stream().expect("bitmap");
+    let info = vol.info().expect("info");
+    let used = (0..info.cluster_count)
+        .filter(|l| bm[(*l / 8) as usize] & (1 << (*l % 8)) != 0)
+        .count() as u64;
+    (files, used)
+}
+
+/// An image whose root index is still inline (v1 insert path) with enough `$MFT` records free.
+fn mutable_image() -> Vec<u8> {
+    use ferrite_core::mkfs::Node;
+    let filler: Vec<Node> = (0..40).map(|i| Node::file(&format!("f{i:03}.dat"), "x")).collect();
+    mkfs::build(&ImageOptions { tree: vec![Node::dir("filler", filler)], ..ImageOptions::default() })
+        .expect("image builds")
+}
+
+/// T-404: cut the power at every write barrier of a create/append/truncate/unlink workload.
+/// Every run must mount afterwards, and land exactly on a state the workload passed through.
+#[test]
+fn t_404_crash_replay_three_state() {
+    let original = mutable_image();
+
+    // Model: run the whole workload without interference and record each state it visited.
+    let model_dir = wal_dir("t404-model");
+    let model_dev = Arc::new(MemDevice::new(original.clone()));
+    let model_wal = Arc::new(Wal::open(&model_dir).expect("wal"));
+    let model_vol = Volume::open_rw(model_dev.clone(), model_wal).expect("open rw");
+    let mut states = vec![signature(&model_vol)];
+    {
+        use ferrite_core::write::Writer;
+        let w = Writer::new(&model_vol);
+        let big: Vec<u8> = (0..9000u32).map(|i| (i % 97) as u8).collect();
+        w.create_file("", "a.txt", b"one").expect("create a");
+        states.push(signature(&model_vol));
+        w.append("a.txt", b"-two").expect("append");
+        states.push(signature(&model_vol));
+        w.create_file("", "big.bin", &big).expect("create big");
+        states.push(signature(&model_vol));
+        w.truncate("a.txt", 3).expect("truncate");
+        states.push(signature(&model_vol));
+        w.unlink("big.bin").expect("unlink");
+        states.push(signature(&model_vol));
+    }
+    drop(model_vol);
+    let total_writes = {
+        // The number of barriers the workload hits, measured on an unconstrained device.
+        let counting = Arc::new(FailingDevice::new(original.clone(), usize::MAX));
+        let dir = wal_dir("t404-count");
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(counting.clone(), wal).expect("open rw");
+        workload(&vol);
+        drop(vol);
+        counting.writes.load(Ordering::SeqCst)
+    };
+    assert!(total_writes >= 5, "the workload must cross several barriers, got {total_writes}");
+
+    for crash_at in 0..=total_writes {
+        // Fresh volume, fresh log, power cut after `crash_at` device writes.
+        let dir = wal_dir(&format!("t404-{crash_at}"));
+        let dev = Arc::new(FailingDevice::new(original.clone(), crash_at));
+        {
+            let wal = Arc::new(Wal::open(&dir).expect("wal"));
+            let Ok(vol) = Volume::open_rw(dev.clone(), wal) else { continue };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                workload(&vol);
+            }));
+        }
+        let crashed = dev.inner.snapshot();
+
+        // Power on: a new device over the crashed bytes, and a new handle over the same log.
+        let rebooted = Arc::new(MemDevice::new(crashed));
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(rebooted.clone(), wal)
+            .unwrap_or_else(|e| panic!("crash at {crash_at}: volume must mount after replay: {e}"));
+
+        let seen = signature(&vol);
+        assert!(
+            states.contains(&seen),
+            "crash at {crash_at} landed outside every state the workload visited: {seen:?}",
+        );
+        assert!(
+            vol.verify_basic().is_empty(),
+            "crash at {crash_at} left structural damage: {:?}",
+            vol.verify_basic(),
+        );
+    }
+}

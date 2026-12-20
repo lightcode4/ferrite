@@ -21,6 +21,7 @@ pub mod runlist;
 pub mod txn;
 pub mod upcase;
 pub mod volume;
+pub mod write;
 
 pub mod mkfs;
 
