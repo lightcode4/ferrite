@@ -82,6 +82,7 @@ pub const INDEX_DUPLICATE_NAME: u32 = 0x7002;
 pub const INDEX_UNSORTED: u32 = 0x7003;
 pub const INDEX_CYCLE: u32 = 0x7004;
 pub const INDEX_NAME_MISMATCH: u32 = 0x7005;
+pub const INDEX_SEPARATOR_MISMATCH: u32 = 0x7006;
 
 /// `$UpCase`: wrong length, or it does not fold ASCII.
 pub const UPCASE_SIZE: u32 = 0x5001;
@@ -515,9 +516,12 @@ fn check_index(vol: &Volume, dir: u64, records: u64, out: &mut Vec<Finding>) {
         }
     };
 
-    let mut blocks: Vec<Vec<IndexEntry>> = Vec::new();
-    match index::parse_block(root, index::ROOT_HEADER_OFF) {
-        Ok(entries) => blocks.push(entries),
+    // Two shapes are legal. Either the root holds keys and its `END` links a chain of sibling
+    // blocks, or the root holds one *separator* per leaf block (each block's last key) and the
+    // leaves have no siblings. In the second shape the separators are pointers, not names, so the
+    // name checks below must not see them.
+    let root_entries = match index::parse_block(root, index::ROOT_HEADER_OFF) {
+        Ok(entries) => entries,
         Err(e) => {
             out.push(Finding::new(
                 INDEX_DANGLING,
@@ -526,14 +530,42 @@ fn check_index(vol: &Volume, dir: u64, records: u64, out: &mut Vec<Finding>) {
             ));
             return;
         }
+    };
+    let separators = root_entries.len() >= 2
+        && root_entries
+            .last()
+            .is_some_and(|e| e.is_last && e.child_vcn.is_none())
+        && root_entries[..root_entries.len() - 1]
+            .iter()
+            .all(|e| !e.is_last && e.child_vcn.is_some());
+
+    let mut blocks: Vec<Vec<IndexEntry>> = Vec::new();
+    let mut expected: std::collections::VecDeque<Option<Vec<u16>>> =
+        std::collections::VecDeque::new();
+    if separators {
+        for e in &root_entries[..root_entries.len() - 1] {
+            expected.push_back(Some(e.name.name.clone()));
+        }
+    } else {
+        blocks.push(root_entries.clone());
+        expected.push_back(None);
     }
 
     // Children are followed breadth-first with a visited set: a repeated VCN is a loop, and a
     // lookup would follow it until the step budget ran out.
     let mut queue: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
     let mut visited: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    push_children(&blocks[0], &mut queue);
+    if separators {
+        for e in &root_entries[..root_entries.len() - 1] {
+            if let Some(vcn) = e.child_vcn {
+                queue.push_back(vcn);
+            }
+        }
+    } else {
+        push_children(&blocks[0], &mut queue);
+    }
     while let Some(vcn) = queue.pop_front() {
+        let want = expected.pop_front().flatten();
         if !visited.insert(vcn) {
             out.push(Finding::new(
                 INDEX_CYCLE,
@@ -547,6 +579,23 @@ fn check_index(vol: &Volume, dir: u64, records: u64, out: &mut Vec<Finding>) {
             .and_then(|b| index::parse_block(&b, index::INDX_HEADER_OFF))
         {
             Ok(entries) => {
+                // A separator must be exactly the last key of the block it points at; anything
+                // else means a lookup can be routed to a block that cannot contain the key.
+                if let Some(want) = want {
+                    let last = entries.iter().rev().find(|e| !e.is_last);
+                    let agrees =
+                        last.is_some_and(|e| vol.upcase().cmp_name(&e.name.name, &want).is_eq());
+                    if !agrees {
+                        out.push(Finding::new(
+                            INDEX_SEPARATOR_MISMATCH,
+                            Class::Index,
+                            format!(
+                                "directory {dir} uses {:?} as the last key of block {vcn}, but the block ends elsewhere",
+                                crate::name::from_storage(&want)
+                            ),
+                        ));
+                    }
+                }
                 push_children(&entries, &mut queue);
                 blocks.push(entries);
             }

@@ -1273,8 +1273,29 @@ impl<'a> Writer<'a> {
             }
         };
         let mut out = Vec::new();
+        let root_entries = index::parse_block(value, ROOT_HEADER_OFF)?;
+        // Two shapes reach here. A separator root names each leaf block by that block's last key,
+        // so the keys live in the blocks it points at; a chained root carries one `END` that
+        // links to the first block, and the blocks link on from there.
+        let separators = root_entries.len() >= 2
+            && root_entries
+                .last()
+                .is_some_and(|e| e.is_last && e.child_vcn.is_none())
+            && root_entries[..root_entries.len() - 1]
+                .iter()
+                .all(|e| !e.is_last && e.child_vcn.is_some());
+        if separators {
+            for e in &root_entries[..root_entries.len() - 1] {
+                let vcn = e
+                    .child_vcn
+                    .ok_or(Error::Corrupt("separator has no block"))?;
+                let block = index::parse_block(&self.vol.read_indx(dir, vcn)?, INDX_HEADER_OFF)?;
+                out.extend(block.into_iter().filter(|k| !k.is_last));
+            }
+            return Ok(out);
+        }
         let mut next = None;
-        for e in index::parse_block(value, ROOT_HEADER_OFF)? {
+        for e in root_entries {
             if e.is_last {
                 next = e.child_vcn;
             } else {
@@ -1333,6 +1354,17 @@ impl<'a> Writer<'a> {
         // instead costs O(directory) per insert, which is what made a large directory quadratic
         // (F-210).
         if insert && rec.attr(ATTR_INDEX_ALLOCATION)?.is_some() {
+            if let Some(patched) = self.insert_into_separators(
+                parent,
+                &rec,
+                root_value,
+                raw.clone(),
+                &entry,
+                alloc,
+                plan,
+            )? {
+                return Ok(patched);
+            }
             if let Some(patched) =
                 self.insert_into_chain(parent, &rec, root_value, raw.clone(), &entry, alloc, plan)?
             {
@@ -1358,6 +1390,264 @@ impl<'a> Writer<'a> {
             entries.push(entry);
         }
         self.rebuild_dir(parent, &rec, root_value, raw, entries, alloc, plan)
+    }
+
+    /// Insert one key into a spilled index whose `$INDEX_ROOT` holds separator keys.
+    ///
+    /// The root names each leaf block by that block's last key, so the target block is chosen by
+    /// the first separator that is not below the key — no walk of the sibling chain, which is what
+    /// made a large directory's lookup linear in blocks. Only that block is rewritten, plus the
+    /// root when the block's own last key changed (a split adds one separator).
+    ///
+    /// Returns `None` when the root is not in this shape, or when a separator disagrees with its
+    /// block; the caller then falls back to a full rebuild, which recomputes the separators.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_into_separators(
+        &self,
+        parent: u64,
+        rec: &Record,
+        root_value: &[u8],
+        raw: Vec<u8>,
+        entry: &IndexEntry,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<Option<Vec<u8>>> {
+        let root = crate::index::parse_block(root_value, ROOT_HEADER_OFF)?;
+        let shape = root.len() >= 2
+            && root
+                .last()
+                .is_some_and(|e| e.is_last && e.child_vcn.is_none())
+            && root[..root.len() - 1]
+                .iter()
+                .all(|e| !e.is_last && e.child_vcn.is_some());
+        if !shape {
+            return Ok(None);
+        }
+        let mut seps: Vec<IndexEntry> = root[..root.len() - 1].to_vec();
+
+        let Some(alloc_attr) = rec.attr(ATTR_INDEX_ALLOCATION)? else {
+            return Ok(None);
+        };
+        let (mut runs, alloc_size) = match &alloc_attr.value {
+            crate::attr::Value::NonResident(nr) => (nr.runs.clone(), nr.alloc_size),
+            _ => return Ok(None),
+        };
+        let cs = self.vol.cluster_size() as u64;
+        let target = &entry.name.name;
+
+        // The block that covers the key: the first separator not below it.
+        let mut pick = seps.len() - 1;
+        for (i, s) in seps.iter().enumerate() {
+            if !self.vol.upcase().cmp_name(&s.name.name, target).is_lt() {
+                pick = i;
+                break;
+            }
+        }
+        let vcn = seps[pick]
+            .child_vcn
+            .ok_or(Error::Corrupt("separator has no block"))?;
+        let block = self.vol.read_indx(parent, vcn)?;
+        let entries = crate::index::parse_block(&block, crate::index::INDX_HEADER_OFF)?;
+        let mut keys: Vec<IndexEntry> = entries.iter().filter(|e| !e.is_last).cloned().collect();
+
+        let mut pos = keys.len();
+        let mut replace = false;
+        for (i, e) in keys.iter().enumerate() {
+            match self.vol.upcase().cmp_name(target, &e.name.name) {
+                std::cmp::Ordering::Greater => continue,
+                std::cmp::Ordering::Equal => {
+                    if e.file_ref != entry.file_ref {
+                        return Err(Error::InvalidArg(
+                            "name already exists in this directory".into(),
+                        ));
+                    }
+                    pos = i;
+                    replace = true;
+                    break;
+                }
+                std::cmp::Ordering::Less => {
+                    pos = i;
+                    break;
+                }
+            }
+        }
+        // Past every key in a block that is not the last one: the separator level is stale, so
+        // let the rebuild path recompute it rather than guess where the key belongs.
+        if pos == keys.len() && pick + 1 != seps.len() {
+            return Ok(None);
+        }
+        if replace {
+            keys[pos] = entry.clone();
+        } else {
+            keys.insert(pos, entry.clone());
+        }
+
+        let block_size = self.vol.info()?.index_block_size as usize;
+        let fits = index_block_used(&keys, self.vol.sector_size())
+            .map(|used| used <= block_size - 0x40)
+            .unwrap_or(false);
+        let prefix = index_root_prefix(self.vol.info()?.index_block_size);
+        let last_key = keys
+            .last()
+            .map(|e| e.name.clone())
+            .ok_or(Error::Corrupt("index block emptied by an insert"))?;
+
+        // The root is resident: before touching anything, prove the separators it would need
+        // still fit beside the record's other attributes. If they do not, the caller rebuilds —
+        // which either packs them tighter or drops to the chain shape.
+        // Space for `$INDEX_ROOT` alone: `$INDEX_ALLOCATION` keeps whatever it already holds.
+        let room = self.attr_room(&raw, ATTR_INDEX_ROOT)?;
+        let prospective = if fits {
+            keys.last().map(|last| {
+                let mut seps = seps.clone();
+                seps[pick].name = last.name.clone();
+                seps
+            })
+        } else {
+            let mut halves = keys.clone();
+            let upper = halves.split_off(halves.len() / 2);
+            let lower = halves;
+            lower.last().zip(upper.last()).map(|(low, high)| {
+                let mut seps = seps.clone();
+                seps[pick].name = low.name.clone();
+                let mut high_sep = IndexEntry {
+                    file_ref: 0,
+                    name: high.name.clone(),
+                    child_vcn: Some(0),
+                    is_last: false,
+                };
+                high_sep.child_vcn = Some(u64::MAX);
+                seps.insert(pick + 1, high_sep);
+                seps
+            })
+        };
+        let Some(prospective) = prospective else {
+            return Ok(None);
+        };
+        let prospective_value = rebuild_index_root(&prefix, &prospective, false)?;
+        if resident_attr(ATTR_INDEX_ROOT, &prospective_value).len() > room {
+            return Ok(None);
+        }
+
+        if fits {
+            let fresh = build_indx_block(vcn, &keys, None, self.vol.sector_size())?;
+            let off = block_offset(&runs, vcn, cs)?;
+            plan.writes.push((off, fresh));
+            if self
+                .vol
+                .upcase()
+                .cmp_name(&last_key.name, &seps[pick].name.name)
+                .is_ne()
+            {
+                seps[pick] = IndexEntry {
+                    file_ref: 0,
+                    name: last_key,
+                    child_vcn: Some(vcn),
+                    is_last: false,
+                };
+                let value = rebuild_index_root(&prefix, &seps, false)?;
+                return Ok(Some(self.repatch_index(&raw, Some(&value), None)?));
+            }
+            return Ok(Some(raw));
+        }
+
+        // Split: the lower half keeps the block, the upper half takes a fresh VCN at the tail.
+        // Both the grown run list and the extra separator have to fit the resident root; if they
+        // do not, the caller rebuilds instead, which can pack both tighter.
+        let new_vcn = alloc_size / cs;
+        let new_size = alloc_size + cs;
+        let mut sim = runs.clone();
+        sim.push(DataRun {
+            vcn: new_vcn,
+            length: 1,
+            lcn: None,
+        });
+        let sim_value = nonresident_typed(ATTR_INDEX_ALLOCATION, &sim, new_size, new_size);
+        if sim_value.len() > self.attr_room(&raw, ATTR_INDEX_ALLOCATION)? {
+            return Ok(None);
+        }
+        let mut added = alloc.alloc(1)?;
+        for r in &mut added {
+            r.vcn = new_vcn;
+        }
+        runs.extend(added.iter().copied());
+        let upper = keys.split_off(keys.len() / 2);
+        let lower = keys;
+        let low_last = lower
+            .last()
+            .map(|e| e.name.clone())
+            .ok_or(Error::Corrupt("index split left a block empty"))?;
+        let high_last = upper
+            .last()
+            .map(|e| e.name.clone())
+            .ok_or(Error::Corrupt("index split left a block empty"))?;
+
+        let low = build_indx_block(vcn, &lower, None, self.vol.sector_size())?;
+        let high = build_indx_block(new_vcn, &upper, None, self.vol.sector_size())?;
+        plan.writes.push((block_offset(&runs, vcn, cs)?, low));
+        plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
+
+        seps[pick] = IndexEntry {
+            file_ref: 0,
+            name: low_last,
+            child_vcn: Some(vcn),
+            is_last: false,
+        };
+        seps.insert(
+            pick + 1,
+            IndexEntry {
+                file_ref: 0,
+                name: high_last,
+                child_vcn: Some(new_vcn),
+                is_last: false,
+            },
+        );
+        let value = rebuild_index_root(&prefix, &seps, false)?;
+        let alloc_value = nonresident_typed(ATTR_INDEX_ALLOCATION, &runs, new_size, new_size);
+        Ok(Some(self.repatch_index(
+            &raw,
+            Some(&value),
+            Some(&alloc_value),
+        )?))
+    }
+
+    /// Bytes a record has left for a resident `$INDEX_ROOT` value: the record minus its other
+    /// attributes, the terminator, and this attribute's own header.
+    /// Bytes one attribute may occupy in this record, header included.
+    fn attr_room(&self, raw: &[u8], type_code: u32) -> Result<usize> {
+        let others: u32 = collect_attrs(raw)?
+            .iter()
+            .filter(|a| attr_type(a) != type_code)
+            .map(|a| a.len() as u32)
+            .sum();
+        Ok(self
+            .vol
+            .record_size()
+            .saturating_sub(others)
+            .saturating_sub(4) as usize)
+    }
+
+    /// Rewrite a directory record with a new `$INDEX_ROOT` and, when it grew, a new allocation.
+    fn repatch_index(
+        &self,
+        raw: &[u8],
+        root: Option<&[u8]>,
+        alloc_attr: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let mut patched = raw.to_vec();
+        let usn = unfix_record(&mut patched, self.vol.sector_size())?;
+        if let Some(value) = root {
+            replace_attr(
+                &mut patched,
+                ATTR_INDEX_ROOT,
+                &resident_attr(ATTR_INDEX_ROOT, value),
+            )?;
+        }
+        if let Some(value) = alloc_attr {
+            replace_attr(&mut patched, ATTR_INDEX_ALLOCATION, value)?;
+        }
+        Record::protect(&mut patched, self.vol.sector_size(), usn)?;
+        Ok(patched)
     }
 
     /// Insert one key into an already-spilled directory index by rewriting a single block.
@@ -1459,7 +1749,21 @@ impl<'a> Writer<'a> {
             }
 
             // Split in half: lower half stays, upper half moves to a fresh block at the tail VCN.
+            // A longer run list needs more record space than the current attribute takes, and the
+            // record may have none left; a rebuild can pack the runs differently, so hand it back
+            // rather than fail — and do so *before* allocating, or the cluster would leak.
             let new_vcn = alloc_size / cs;
+            let new_size = alloc_size + cs;
+            let mut sim = runs.clone();
+            sim.push(DataRun {
+                vcn: new_vcn,
+                length: 1,
+                lcn: None,
+            });
+            let sim_value = nonresident_typed(ATTR_INDEX_ALLOCATION, &sim, new_size, new_size);
+            if sim_value.len() > self.attr_room(&raw, ATTR_INDEX_ALLOCATION)? {
+                return Ok(None);
+            }
             let mut added = alloc.alloc(1)?;
             for r in &mut added {
                 r.vcn = new_vcn;
@@ -1474,7 +1778,6 @@ impl<'a> Writer<'a> {
             plan.writes.push((block_offset(&runs, low_vcn, cs)?, low));
             plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
 
-            let new_size = alloc_size + cs;
             let value = nonresident_typed(ATTR_INDEX_ALLOCATION, &runs, new_size, new_size);
             let mut patched = raw;
             let usn = unfix_record(&mut patched, self.vol.sector_size())?;
@@ -1540,9 +1843,57 @@ impl<'a> Writer<'a> {
         }
         let chunks = pack_blocks(&entries, block_size)?;
         let runs = alloc.alloc(chunks.len() as u64)?;
+        // Blocks are leaves: the root's separators are what orders them, so no `END` links a
+        // block to its sibling. One separator per block, keyed by the block's own last key, is
+        // exactly the "key and its subtree" shape the lookup already understands.
+        let separators: Vec<IndexEntry> = chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, chunk)| {
+                chunk.last().map(|last| IndexEntry {
+                    file_ref: 0,
+                    name: last.name.clone(),
+                    child_vcn: Some(i as u64),
+                    is_last: false,
+                })
+            })
+            .collect();
+        let prefix = index_root_prefix(self.vol.info()?.index_block_size);
+        let separator_value = rebuild_index_root(&prefix, &separators, false)?;
+        let alloc_value = nonresident_typed(
+            ATTR_INDEX_ALLOCATION,
+            &runs,
+            chunks.len() as u64 * cs as u64,
+            chunks.len() as u64 * cs as u64,
+        );
+
+        // Which shape this directory gets is decided *before* its blocks are written: a separator
+        // root is resident and has a ceiling, and a directory past that ceiling needs the blocks
+        // chained instead, or its later blocks would be unreachable.
+        let separated = if separators.is_empty() {
+            false
+        } else {
+            let mut probe = without_root.clone();
+            probe.push(resident_attr(ATTR_INDEX_ROOT, &separator_value));
+            probe.push(alloc_value.clone());
+            assemble(
+                self.vol.record_size(),
+                self.vol.sector_size(),
+                parent,
+                rec.sequence,
+                rec.flags,
+                &probe,
+            )
+            .is_ok()
+        };
+
         for (i, chunk) in chunks.iter().enumerate() {
             let vcn = i as u64;
-            let next_vcn = (i + 1 < chunks.len()).then_some(vcn + 1);
+            let next_vcn = if separated {
+                None
+            } else {
+                (i + 1 < chunks.len()).then_some(vcn + 1)
+            };
             let block = build_indx_block(vcn, chunk, next_vcn, self.vol.sector_size())?;
             // The block's device offset is where its VCN actually maps — a run list split by
             // fragmentation does not start every run at VCN 0.
@@ -1556,15 +1907,13 @@ impl<'a> Writer<'a> {
             plan.writes.push((off, block));
         }
 
-        let spilled_value = rebuild_index_root(root_value, &[], true)?;
-        let alloc_value = nonresident_typed(
-            ATTR_INDEX_ALLOCATION,
-            &runs,
-            chunks.len() as u64 * cs as u64,
-            chunks.len() as u64 * cs as u64,
-        );
+        let root_value = if separated {
+            separator_value
+        } else {
+            rebuild_index_root(&prefix, &[], true)?
+        };
         let mut final_attrs = without_root;
-        final_attrs.push(resident_attr(ATTR_INDEX_ROOT, &spilled_value));
+        final_attrs.push(resident_attr(ATTR_INDEX_ROOT, &root_value));
         final_attrs.push(alloc_value);
         assemble(
             self.vol.record_size(),
@@ -3303,7 +3652,10 @@ fn encode_index_entry(e: &IndexEntry) -> Result<Vec<u8>> {
     for u in units {
         key.extend_from_slice(&u.to_le_bytes());
     }
-    let total = align8(16 + key.len());
+    // A separator entry carries the block it covers, right after the key; dropping those eight
+    // bytes would make every separator point at VCN 0.
+    let child_bytes = if e.child_vcn.is_some() { 8 } else { 0 };
+    let total = align8(16 + key.len() + child_bytes);
     v[8..10].copy_from_slice(&(total as u16).to_le_bytes());
     v[10..12].copy_from_slice(&(key.len() as u16).to_le_bytes());
     let flags: u16 = if e.child_vcn.is_some() {
@@ -3313,6 +3665,9 @@ fn encode_index_entry(e: &IndexEntry) -> Result<Vec<u8>> {
     };
     v[12..14].copy_from_slice(&flags.to_le_bytes());
     v.extend_from_slice(&key);
+    if let Some(vcn) = e.child_vcn {
+        v.extend_from_slice(&vcn.to_le_bytes());
+    }
     v.resize(total, 0);
     Ok(v)
 }

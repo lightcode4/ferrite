@@ -160,6 +160,24 @@ Writing filesystem metadata can destroy user data. Any change under `src/mft`, `
 5. **Never "fix" a volume to make a test pass.** A failing check means the engine is wrong or the
    fixture is unrealistic. Repair logic exists only behind `T-406`'s narrow bitmap scope.
 
+### 6.1 The two directory-index shapes (F-219)
+
+A spilled directory may be written in either shape, and every reader, writer and verifier must
+handle both:
+
+- **Chain** — `$INDEX_ROOT` is one `END` entry with a child VCN; each INDX block's `END` links to
+  the next block. Lookup is linear in blocks.
+- **Separators** — `$INDEX_ROOT` holds one key per leaf block (record 0, that block's *last* key,
+  pointing at its VCN) and ends with an `END` that has no child. Lookup picks the first separator
+  not below the wanted key. The root is resident, so a directory past the resident ceiling falls
+  back to the chain; choose the shape *before* writing the blocks, or later blocks end up
+  unreachable.
+
+Rules that follow: a key with `file_ref == 0` is a separator, never an entry — it must not be
+listed, matched by lookup, or counted as a name; `all_entries`, `DirIter`, `search_block` and
+`check_index` all branch on the shape, and `INDEX_SEPARATOR_MISMATCH` (0x7006) reports a separator
+that is not its block's last key.
+
 ---
 
 ## 7. Code rules

@@ -111,10 +111,8 @@ fn t_506_nonlatin_names_roundtrip() {
         assert!(vol.lookup("/sub/МАЛФА").is_err());
         assert!(vol.lookup(&format!("/sub/{}", NAMES[4].0)).is_ok());
 
-        assert!(
-            ferrite_core::verify::verify_deep(&vol).is_empty(),
-            "volume verifies"
-        );
+        let f = ferrite_core::verify::verify_deep(&vol);
+        assert!(f.is_empty(), "volume verifies: {:?}", f);
         vol.set_dirty(false).expect("clean unmount");
     }
 
@@ -809,4 +807,150 @@ fn t_213_move_children_is_one_transaction() {
     );
     assert!(ferrite_core::verify::verify_deep(&vol).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+/// T-219 / F-219: a spilled directory's root names each block by its last key, so a lookup picks
+/// the block it needs instead of walking the sibling chain.
+///
+/// The property under test is the shape, not the speed: the root must hold one separator per
+/// leaf block, every lookup — including one for a name that *is* some block's last key — must
+/// return the record that owns the name, and the directory must still list and verify clean.
+#[test]
+fn t_219_separator_root_picks_the_block() {
+    const COUNT: usize = 40;
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        mft_records: (COUNT as u64) + 128,
+        tree: Vec::new(),
+        ..ImageOptions::default()
+    };
+    let dev = Arc::new(CountingDevice::new(
+        mkfs::build(&opts).expect("image builds"),
+    ));
+    let dir = wal_dir("separators");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    // Long names so the index spills after a handful of entries and splits several times.
+    let name_of = |n: usize| format!("entry-{n:03}-with-a-longish-name.txt");
+    for n in 0..COUNT {
+        vol.create_file("/", &name_of(n), b"x").expect("create");
+    }
+
+    let root = vol.record(vol.root_record()).expect("root record");
+    let ferrite_core::attr::Value::Resident(value) =
+        &root.attr(0x90).expect("index root").expect("present").value
+    else {
+        panic!("$INDEX_ROOT must be resident");
+    };
+    let value = *value;
+    let entries = ferrite_core::index::parse_block(value, 0x10).expect("parse root");
+
+    // Shape: separators first, then one `END` with no child of its own.
+    assert!(
+        entries.len() >= 3,
+        "a {COUNT}-name directory should hold several separators, got {}",
+        entries.len()
+    );
+    let last = entries.last().expect("last entry");
+    assert!(
+        last.is_last && last.child_vcn.is_none(),
+        "root ends with END"
+    );
+    for (i, e) in entries[..entries.len() - 1].iter().enumerate() {
+        assert!(!e.is_last, "separator {i} is marked last");
+        assert_eq!(e.file_ref, 0, "separator {i} is a key, not a record");
+        assert_eq!(
+            e.child_vcn,
+            Some(i as u64),
+            "separator {i} points at its block"
+        );
+    }
+
+    // Each separator's name is the last key of the block it points at, which is what makes the
+    // "first separator not below the wanted key" rule choose the right block.
+    for (i, sep) in entries[..entries.len() - 1].iter().enumerate() {
+        let block = vol.read_indx(vol.root_record(), i as u64).expect("block");
+        let keys = ferrite_core::index::parse_block(&block, 0x18).expect("parse block");
+        let last_key = keys
+            .iter()
+            .rev()
+            .find(|k| !k.is_last)
+            .expect("block has keys");
+        assert_eq!(
+            last_key.name.name, sep.name.name,
+            "separator {i} is not its block's last key"
+        );
+    }
+
+    // A lookup reads the record and one block — it does not walk the chain.
+    for n in [0, COUNT / 2, COUNT - 1] {
+        let hit = vol.lookup(&format!("/{}", name_of(n))).expect("lookup");
+        assert!(
+            hit.record >= 16,
+            "{} resolved to {}",
+            name_of(n),
+            hit.record
+        );
+        dev.reset();
+        let again = vol
+            .lookup(&format!("/{}", name_of(n)))
+            .expect("second lookup");
+        assert_eq!(again.record, hit.record);
+        let ops = dev.ops.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            ops <= 6,
+            "looking up {} in a {COUNT}-name directory took {ops} reads",
+            name_of(n)
+        );
+    }
+
+    // Every name is one listing, no separator leaking through as an entry, and the volume is
+    // still consistent by the verifier's own tests.
+    let listed: Vec<String> = vol
+        .list("/")
+        .expect("list")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(listed.len(), COUNT, "listed {listed:?}");
+    for n in 0..COUNT {
+        assert!(
+            listed.iter().any(|l| *l == name_of(n)),
+            "{} missing",
+            name_of(n)
+        );
+    }
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies"
+    );
+
+    // Past the resident ceiling the directory falls back to the chained shape, and that still
+    // reads and writes: the two shapes coexist on disk.
+    let many = ImageOptions {
+        size_bytes: 64 << 20,
+        mft_records: 512,
+        tree: Vec::new(),
+        ..ImageOptions::default()
+    };
+    let dev2 = Arc::new(CountingDevice::new(mkfs::build(&many).expect("image")));
+    let dir2 = wal_dir("separators-chain");
+    let wal2 = Arc::new(Wal::open(&dir2).expect("wal"));
+    let vol2 = Volume::open_rw(dev2.clone(), wal2).expect("open rw");
+    let batch: Vec<String> = (0..300).map(|n| format!("many-{n:03}.txt")).collect();
+    for n in &batch {
+        vol2.create_file("/", n, b"y").expect("create many");
+    }
+    assert_eq!(vol2.list("/").expect("list").len(), 300);
+    assert!(vol2.lookup("/many-299.txt").is_ok());
+    assert!(vol2.lookup("/many-000.txt").is_ok());
+    assert!(
+        ferrite_core::verify::verify_deep(&vol2).is_empty(),
+        "chained directory verifies"
+    );
+
+    drop(vol);
+    drop(vol2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
 }

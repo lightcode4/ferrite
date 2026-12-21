@@ -449,7 +449,14 @@ impl Volume {
                         break;
                     }
                     std::cmp::Ordering::Equal => {
-                        found = Some(Entry::from_index(e));
+                        // `file_ref` 0 marks a separator: the root's copy of a leaf block's last
+                        // key. It has no record behind it, so an equal name still lives one level
+                        // down, in the block it names.
+                        if e.file_ref == 0 {
+                            next = e.child_vcn;
+                        } else {
+                            found = Some(Entry::from_index(e));
+                        }
                         break;
                     }
                     std::cmp::Ordering::Greater => continue,
@@ -496,10 +503,34 @@ impl Volume {
             Value::NonResident(_) => return Err(Error::Corrupt("$INDEX_ROOT must be resident")),
         };
         let entries = index::parse_block(value, ROOT_HEADER_OFF)?;
+
+        // A root holding one separator per leaf block is a pointer level: the separators repeat
+        // keys that the leaves already hold, so the walk starts at the leaves, in block order,
+        // and never emits a separator as an entry.
+        let separators = entries.len() >= 2
+            && entries
+                .last()
+                .is_some_and(|e| e.is_last && e.child_vcn.is_none())
+            && entries[..entries.len() - 1]
+                .iter()
+                .all(|e| !e.is_last && e.child_vcn.is_some());
+        if separators {
+            return Ok(DirIter {
+                vol: self,
+                dir,
+                stack: Vec::new(),
+                pending: entries[..entries.len() - 1]
+                    .iter()
+                    .filter_map(|e| e.child_vcn)
+                    .collect(),
+            });
+        }
+
         Ok(DirIter {
             vol: self,
             dir,
             stack: vec![Frame { entries, pos: 0 }],
+            pending: std::collections::VecDeque::new(),
         })
     }
 
@@ -547,6 +578,9 @@ pub struct DirIter<'a> {
     vol: &'a Volume,
     dir: u64,
     stack: Vec<Frame>,
+    /// Leaf blocks still to open, in index order, when the root holds separators. One at a time,
+    /// so a directory of a thousand blocks still costs one parsed block of memory.
+    pending: std::collections::VecDeque<u64>,
 }
 
 impl DirIter<'_> {
@@ -566,6 +600,14 @@ impl Iterator for DirIter<'_> {
 
     fn next(&mut self) -> Option<Result<Entry>> {
         loop {
+            if self.stack.is_empty() {
+                let vcn = self.pending.pop_front()?;
+                if let Err(err) = self.descend(vcn) {
+                    self.stack.clear();
+                    return Some(Err(err));
+                }
+                continue;
+            }
             let next = {
                 let frame = self.stack.last_mut()?;
                 if frame.pos >= frame.entries.len() {

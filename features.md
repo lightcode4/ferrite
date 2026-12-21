@@ -47,6 +47,7 @@ architecture does not preclude it.
 | F-207 | Full timestamp fidelity | `birthtime` from NTFS creation time, mtime/atime to 100 ns, `utimensat` writes back, `atime` updates not amplified to every read. | P1 | Better: `birthtime` is usually lost or faked elsewhere |
 | F-208 | Finder metadata round-trip | Resource forks, FinderInfo, tags, and custom icons live in `com.apple.*` alternative data streams and come back when the volume returns to a Mac. | P0 | Parity (modern products do this; naive NTFS-3G does not) |
 | F-209 | Extended attributes ⇄ ADS | `xattr`/`listxattr`/`removexattr` map to named streams with a documented prefix, so `tar`/`rsync`/`git` behave. | P1 | Better: explicit, documented mapping instead of silent drops |
+| F-219 | Separator-key index root | A spilled directory's `$INDEX_ROOT` holds one separator per leaf block — that block's last key — so a lookup picks the block it needs instead of walking the sibling chain: reads stay at one record plus one block as a folder fills up, and a directory past the resident ceiling still falls back to the chain. | P1 | Better: NTFS-3G re-reads the chain per lookup |
 | F-210 | Large-directory streaming readdir | Batched, resumable enumeration: the cursor holds compact keys, never parsed records, so `ls` stays responsive and cookies are stable (validated at 5,000 entries). Growing a directory rewrites one index block, not the whole index, so inserts stay flat as a folder fills up. | P1 | Better: this is a common complaint against small vendors |
 
 ## 3. Data path (F-3xx)
