@@ -170,3 +170,63 @@ fn t_234_info_reports_free_space() {
     assert!(text.contains("free:"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-235 / F-235: a write that does not fit fails as "out of space" (exit 6), leaves no half-made
+/// file, allocates nothing, and the volume still verifies clean.
+#[test]
+fn t_235_running_out_of_space_leaves_no_debris() {
+    let dir = scratch("nospace");
+    let img = dir.join("small.img");
+    let img = img.to_str().expect("path");
+    let wal = dir.to_str().expect("path");
+    assert_eq!(ferrite(&["image", "create", img, "--size", "8388608"]).0, 0);
+
+    let free = || -> u64 {
+        let (code, out) = ferrite(&["info", img, "--json"]);
+        assert_eq!(code, 0, "{out}");
+        json_field(&out, "free_bytes").parse().expect("free bytes")
+    };
+    let before = free();
+
+    let host = dir.join("too-big.bin");
+    std::fs::write(&host, vec![0x77u8; 64 << 20]).expect("payload");
+    let (code, out) = ferrite(&[
+        "put",
+        img,
+        host.to_str().unwrap(),
+        "/too-big.bin",
+        "--wal",
+        wal,
+    ]);
+    assert_eq!(code, 6, "out of space is exit 6: {out}");
+    assert!(out.contains("no space"), "{out}");
+
+    assert_eq!(free(), before, "the failed write stored nothing");
+    let (code, out) = ferrite(&["ls", img, "/", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("too-big.bin"), "no half-made file: {out}");
+
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    // The volume is still usable: a file that fits goes in afterwards.
+    let small = dir.join("fits.bin");
+    std::fs::write(&small, b"still writable").expect("payload");
+    assert_eq!(
+        ferrite(&[
+            "put",
+            img,
+            small.to_str().unwrap(),
+            "/fits.bin",
+            "--wal",
+            wal
+        ])
+        .0,
+        0
+    );
+    let (code, out) = ferrite(&["cat", img, "/fits.bin"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "still writable");
+    let _ = std::fs::remove_dir_all(&dir);
+}

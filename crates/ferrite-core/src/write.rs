@@ -89,7 +89,7 @@ impl Allocator {
         let mut lcn_cursor = 0u64;
         while done < clusters {
             let Some(start) = (lcn_cursor..self.cluster_count).find(|l| !self.used(*l)) else {
-                return Err(Error::InvalidArg("volume is full".into()));
+                return Err(Error::NoSpace);
             };
             let mut len = 1u64;
             while start + len < self.cluster_count && !self.used(start + len) {
@@ -2603,10 +2603,7 @@ fn allocate_at(runs: &mut Vec<DataRun>, vcn: u64, alloc: &mut Allocator) -> Resu
         return Ok(());
     }
     let made = alloc.alloc(1)?;
-    let lcn = made
-        .first()
-        .and_then(|r| r.lcn)
-        .ok_or(Error::InvalidArg("volume is full".into()))?;
+    let lcn = made.first().and_then(|r| r.lcn).ok_or(Error::NoSpace)?;
     let mut split: Vec<DataRun> = Vec::with_capacity(3);
     if vcn > hole.vcn {
         split.push(DataRun {

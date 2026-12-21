@@ -17,6 +17,9 @@ pub enum Error {
     InvalidArg(String),
     /// Volume is mounted read-only.
     ReadOnly,
+    /// The volume has no free cluster left for this write (F-235). Distinct from `InvalidArg`
+    /// because it is not the caller's mistake and needs its own exit code and errno.
+    NoSpace,
     /// Well-formed request we deliberately do not support in this build.
     Unsupported(&'static str),
     /// Policy refusal: the volume is readable but we will not mount it this way (F-403).
@@ -37,6 +40,7 @@ impl fmt::Display for Error {
             Error::NotDir => write!(f, "not a directory"),
             Error::InvalidArg(m) => write!(f, "invalid argument: {m}"),
             Error::ReadOnly => write!(f, "volume is read-only"),
+            Error::NoSpace => write!(f, "no space left on the volume"),
             Error::Unsupported(w) => write!(f, "unsupported: {w}"),
             Error::Refused(w) => write!(f, "refused: {w}"),
             Error::Fault { code, detail } => write!(f, "fail-stop [{code}]: {detail}"),
@@ -62,6 +66,7 @@ impl Error {
             Error::NotDir => 20,         // ENOTDIR
             Error::InvalidArg(_) => 22,  // EINVAL
             Error::ReadOnly => 30,       // EROFS
+            Error::NoSpace => 28,        // ENOSPC
             Error::Unsupported(_) => 45, // EOPNOTSUPP
             Error::Refused(_) => 16,     // EBUSY
             Error::Fault { .. } => 5,    // EIO

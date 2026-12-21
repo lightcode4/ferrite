@@ -17,6 +17,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_NOT_FOUND: u8 = 3;
 const EXIT_PERMISSION: u8 = 4;
 const EXIT_REFUSED: u8 = 5;
+const EXIT_NO_SPACE: u8 = 6;
 
 /// Version of the `--json` envelope. Bumping it is a breaking change for scripts (F-504).
 const JSON_SCHEMA: u32 = 1;
@@ -47,6 +48,8 @@ fn main() -> ExitCode {
 fn exit_code_for(e: &Error) -> u8 {
     match e {
         Error::NotFound => EXIT_NOT_FOUND,
+        // Out of room is its own answer: not a usage mistake and nothing was changed.
+        Error::NoSpace => EXIT_NO_SPACE,
         Error::InvalidArg(_) | Error::NotDir => EXIT_USAGE,
         Error::ReadOnly => EXIT_PERMISSION,
         Error::Unsupported(_) | Error::Corrupt(_) | Error::Refused(_) | Error::Fault { .. } => {
@@ -116,6 +119,7 @@ exit codes:
   3  not found
   4  permission denied
   5  volume refused the operation (read-only, corrupt, fail-stopped)
+  6  the volume is out of space
 
 every --json object carries \"schema\": 1"
     );

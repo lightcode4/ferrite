@@ -59,6 +59,10 @@ output rather than internal state. A verb added to `usage()` without a case in t
 have not shipped; a failure that only shows up there is a wiring bug, not a core bug — those belong
 in the core suites instead.
 
+An error the caller cannot fix by changing arguments gets its own `Error` variant and exit code:
+`NoSpace` is exit 6 and `ENOSPC` (F-235), not `InvalidArg`. A failed write must allocate nothing, so
+the plan is discarded whole and the volume still verifies clean.
+
 ---
 
 ## 1. What this repo is
