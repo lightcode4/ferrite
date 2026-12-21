@@ -161,6 +161,7 @@ cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
 cargo run -p ferrite-cli -- mv      <image> <from> <to> [--wal DIR]
 cargo run -p ferrite-cli -- cp      <image> <from> <to> [--wal DIR]
 cargo run -p ferrite-cli -- ln      <image> <existing> <new> [--wal DIR]   # a second name (F-233)
+cargo run -p ferrite-cli -- truncate <image> <path> <size> [--wal DIR]     # resize (F-236)
 cargo run -p ferrite-cli -- get     <image> <path> <host-file>
 cargo run -p ferrite-cli -- stat    <image> <path>
 cargo run -p ferrite-cli -- rollback <image> [--wal DIR]

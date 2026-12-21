@@ -111,6 +111,7 @@ fn usage() -> u8 {
   ferrite stat <image> <path> [--json]
   ferrite cp <image> <from> <to> [--wal DIR] [--json]
   ferrite ln <image> <existing> <new> [--wal DIR] [--json]
+  ferrite truncate <image> <path> <size> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
 exit codes:
@@ -822,6 +823,38 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     println!("  xattrs     {}", xattrs.join(", "));
                 }
             }
+            Ok(EXIT_OK)
+        }
+        "truncate" => {
+            // `ferrite truncate <image> <path> <size>` — shrink frees clusters, growing is sparse
+            // (F-305, F-236): the size the caller asks for is the size the file reports.
+            let (Some(path), Some(target), Some(size)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let Some(size) = parse_size(size) else {
+                return Ok(usage());
+            };
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            vol.truncate(target, size)?;
+            let entry = vol.lookup(target)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"truncate\",\"path\":{},\"size\":{},\"alloc_size\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(target),
+                    entry.size,
+                    entry.alloc_size
+                );
+            } else {
+                println!(
+                    "{target}: {} bytes ({} allocated)",
+                    entry.size, entry.alloc_size
+                );
+            }
+            vol.close_clean()?;
             Ok(EXIT_OK)
         }
         "cp" => {

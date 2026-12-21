@@ -230,3 +230,67 @@ fn t_235_running_out_of_space_leaves_no_debris() {
     assert_eq!(out, "still writable");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-236 / F-236: `truncate` from the shell — shrinking gives clusters back, growing is sparse —
+/// and the file's reported size and stored size agree with what a read returns.
+#[test]
+fn t_236_truncate_shrinks_and_grows_sparse() {
+    let dir = scratch("trunc");
+    let img = dir.join("trunc.img");
+    let img = img.to_str().expect("path");
+    let wal = dir.to_str().expect("path");
+    assert_eq!(
+        ferrite(&["image", "create", img, "--size", "16777216"]).0,
+        0
+    );
+
+    let free = |img: &str| -> u64 {
+        let (code, out) = ferrite(&["info", img, "--json"]);
+        assert_eq!(code, 0, "{out}");
+        json_field(&out, "free_bytes").parse().expect("free")
+    };
+    let before = free(img);
+
+    let host = dir.join("four-mib.bin");
+    std::fs::write(&host, vec![0x33u8; 4 << 20]).expect("payload");
+    assert_eq!(
+        ferrite(&["put", img, host.to_str().unwrap(), "/f.bin", "--wal", wal]).0,
+        0
+    );
+
+    let (code, out) = ferrite(&["truncate", img, "/f.bin", "4096", "--wal", wal, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(json_field(&out, "size"), "4096");
+    assert_eq!(json_field(&out, "alloc_size"), "4096", "{out}");
+    let shrunk = free(img);
+    let kept = before - shrunk;
+    assert!(
+        (4096..=4 * 4096).contains(&kept),
+        "shrinking kept {kept} bytes, not the one 4 KiB cluster"
+    );
+
+    let (code, out) = ferrite(&["cat", img, "/f.bin"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.len(), 4096, "the file really is 4 KiB");
+
+    // Growing is sparse: the size grows, no cluster is spent, and the tail reads as zeros.
+    let (code, out) = ferrite(&["truncate", img, "/f.bin", "2MiB", "--wal", wal, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(json_field(&out, "size"), "2097152");
+    assert_eq!(json_field(&out, "alloc_size"), "4096", "{out}");
+    assert_eq!(free(img), shrunk, "growing stored nothing");
+
+    let (code, out) = ferrite(&["cat", img, "/f.bin"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.len(), 2 << 20);
+    assert!(
+        out.starts_with(&"3".repeat(4096)),
+        "the 4 KiB of data survived"
+    );
+    assert!(out[4096..].bytes().all(|b| b == 0), "the tail is zeros");
+
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

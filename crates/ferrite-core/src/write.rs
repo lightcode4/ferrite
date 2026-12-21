@@ -1057,6 +1057,17 @@ impl<'a> Writer<'a> {
                 let old = self.vol.read_file(path)?;
                 stage_stream(&runs, cs, 0, &old, &mut plan)?;
             }
+            // The run list has to span the new size, or the file claims bytes it cannot map: the
+            // extra clusters are a sparse tail, which stores nothing (F-236).
+            let covered = runlist::total_clusters(&runs);
+            let need = size.div_ceil(cs);
+            if need > covered {
+                runs.push(DataRun {
+                    vcn: covered,
+                    lcn: None,
+                    length: need - covered,
+                });
+            }
             (runs, old_init, alloc_size)
         } else {
             // Shrink: keep only the clusters that still hold valid data.
@@ -1089,8 +1100,12 @@ impl<'a> Writer<'a> {
                 alloc.free(&dropped);
                 plan.freed.extend(dropped);
             }
-            let alloc_size = keep_clusters * cs;
-            (kept, new_init, alloc_size)
+            let kept_stored: u64 = kept
+                .iter()
+                .filter(|r| r.lcn.is_some())
+                .map(|r| r.length)
+                .sum();
+            (kept, new_init, kept_stored * cs)
         };
 
         let times = now_filetime();
