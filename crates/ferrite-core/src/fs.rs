@@ -203,6 +203,13 @@ impl Volume {
         self.record_data(&rec)
     }
 
+    /// Read a file's unnamed `$DATA` by record number, for callers that already have the record
+    /// (export walks the tree by record, F-227).
+    pub fn read_record_data(&self, record: u64) -> Result<Vec<u8>> {
+        let rec = self.record(record)?;
+        self.record_data(&rec)
+    }
+
     /// Every extended attribute on a file, in the order they sit in its record (F-209).
     ///
     /// Streams the volume keeps to itself — anything introduced with `$`, plus the unnamed

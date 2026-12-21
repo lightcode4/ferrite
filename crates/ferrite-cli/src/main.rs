@@ -98,7 +98,8 @@ fn usage() -> u8 {
   ferrite verify <image> [--deep] [--json]
   ferrite repair <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
-  ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
+  ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--from DIR] [--json]
+  ferrite export <image> <dest> [--json]
   ferrite mkdir <image> <path> [--wal DIR] [--json]
   ferrite put <image> <host-file> <path> [--wal DIR] [--json]
   ferrite rm <image> <path> [--recursive] [--wal DIR] [--json]
@@ -992,6 +993,35 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             }
             Ok(EXIT_OK)
         }
+        "export" => {
+            // `ferrite export <image> <dest>` writes the tree out as files and directories (F-227).
+            let (Some(path), Some(dest)) = (positional.get(1), positional.get(2)) else {
+                return Ok(usage());
+            };
+            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
+            let vol = Volume::open(dev)?;
+            let report = ferrite_core::host::export(&vol, std::path::Path::new(dest))?;
+            if json {
+                let skipped: Vec<String> = report.skipped.iter().map(|s| json_string(s)).collect();
+                println!(
+                    "{{\"schema\":{},\"command\":\"export\",\"files\":{},\"dirs\":{},\"bytes\":{},\"skipped\":[{}]}}",
+                    JSON_SCHEMA,
+                    report.files,
+                    report.dirs,
+                    report.bytes,
+                    skipped.join(",")
+                );
+            } else {
+                for s in &report.skipped {
+                    println!("{path}: skipped {s}");
+                }
+                println!(
+                    "{path}: {} file(s), {} dir(s), {} bytes exported to {dest}",
+                    report.files, report.dirs, report.bytes
+                );
+            }
+            Ok(EXIT_OK)
+        }
         "image" => {
             if positional.get(1).map(|s| s.as_str()) != Some("create") {
                 return Ok(usage());
@@ -1000,9 +1030,14 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 return Ok(usage());
             };
             let mut opts = ImageOptions::default();
+            let mut from: Option<String> = None;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--from" => {
+                        from = args.get(i + 1).cloned();
+                        i += 2;
+                    }
                     "--size" => {
                         if let Some(v) = args.get(i + 1).and_then(|v| parse_size(v)) {
                             opts.size_bytes = v;
@@ -1024,9 +1059,25 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     _ => i += 1,
                 }
             }
+            // `--from DIR` puts a real directory into the image (F-226): the usable path on a
+            // machine where the FSKit extension cannot be built.
+            let mut imported = None;
+            if let Some(dir) = &from {
+                let (tree, report) = ferrite_core::host::tree_from_dir(std::path::Path::new(dir))?;
+                opts.tree = tree;
+                opts.mft_records = ((report.files + report.dirs + 64) as u64).max(64);
+                imported = Some(report);
+            }
             // Sparse: only the metadata clusters are written, so an 8 GiB image costs megabytes
             // on disk until data lands in it (F-502).
             mkfs::build_sparse(out, &opts)?;
+            if let Some(report) = &imported {
+                if !json && !report.skipped.is_empty() {
+                    for s in &report.skipped {
+                        println!("{dir}: skipped {s}", dir = from.clone().unwrap_or_default());
+                    }
+                }
+            }
             if json {
                 println!(
                     "{{\"schema\":{},\"command\":\"image create\",\"path\":{},\"size_bytes\":{},\"cluster_size\":{},\"label\":{}}}",

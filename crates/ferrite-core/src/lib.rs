@@ -14,6 +14,7 @@ pub mod checkpoint;
 pub mod diag;
 pub mod error;
 pub mod fs;
+pub mod host;
 pub mod index;
 pub mod lznt1;
 pub mod mft;

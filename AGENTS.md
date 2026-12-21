@@ -5,6 +5,14 @@ Read it fully before your first edit. `SPEC.md` is the technical source of truth
 `features.md` is the product truth; this file is *how we are allowed to work*.
 If the three disagree, stop and fix the disagreement — do not pick a side silently.
 
+### 6.3 Host directories are copied literally
+
+`host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an
+image. Neither follows a symlink: importing one would claim the image contains data it does not have,
+and exporting one would write a link where a file was expected. Both report what they skipped, by
+name, and both sort entries so the same directory always produces the same image. These two
+directions are the usable path when the FSKit extension cannot be built on the machine.
+
 ---
 
 ## 1. What this repo is
@@ -95,6 +103,8 @@ cargo run -p ferrite-cli -- ls      <image> [dir] [-R] [--depth N] [-l] [--json]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
 cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror]
+cargo run -p ferrite-cli -- image create <out> --from DIR   # a real directory into an image
+cargo run -p ferrite-cli -- export <image> <dest>          # and back out again
 cargo run -p ferrite-cli -- mkdir   <image> <path> [--wal DIR]
 cargo run -p ferrite-cli -- put     <image> <host-file> <path> [--wal DIR]
 cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
