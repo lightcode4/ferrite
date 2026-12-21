@@ -1,6 +1,6 @@
-//! Three narrow repairs: the bitmap against record ownership (F-406), a directory index against
-//! the records that name it (F-215), and `$MFT`'s own record map against the records it names
-//! (F-221).
+//! Four narrow repairs: the bitmap against record ownership (F-406), a directory index against the
+//! records that name it (F-215), `$MFT`'s own record map against the records it names (F-221), and
+//! `$MFTMirr` against `$MFT` (F-222).
 //!
 //! Scope is narrow on purpose: we reconcile `$Bitmap` against what the records actually own, and
 //! nothing else. We refuse outright when the records themselves disagree — repairing an MFT we do
@@ -312,6 +312,87 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
 
     for f in verify::verify_deep(vol) {
         if f.code != verify::MFT_BITMAP_MISMATCH {
+            report
+                .findings_after
+                .push(format!("{:#06x} {}", f.code, f.detail));
+        }
+    }
+    Ok(report)
+}
+
+/// What a mirror repair did, or why it declined.
+#[derive(Debug, Clone, Default)]
+pub struct MirrorReport {
+    pub refused: Option<String>,
+    /// Mirrored slots that were rewritten.
+    pub repaired: Vec<u64>,
+    pub findings_before: usize,
+    /// Findings left after the repair (should be empty outside the mirror; extra ones are not ours).
+    pub findings_after: Vec<String>,
+}
+
+/// `$MFTMirr` holds records 0–3 verbatim. Rewrite those four slots from `$MFT` (F-222).
+///
+/// This is the one repair that copies bytes rather than interpreting them, so it does not consult
+/// the other layers: whatever `$MFT` says is what the mirror must say. It refuses only when a
+/// source record cannot be read or does not start with the `FILE` magic — copying a zeroed or
+/// truncated record over the backup is how a backup stops being one.
+pub fn repair_mft_mirror(vol: &Volume) -> Result<MirrorReport> {
+    let findings = verify::verify_deep(vol);
+    let mut report = MirrorReport {
+        refused: None,
+        repaired: Vec::new(),
+        findings_before: findings.len(),
+        findings_after: Vec::new(),
+    };
+
+    let rec_size = vol.record_size() as u64;
+    let mirror_at = vol.mft_mirror_offset();
+
+    // Gather the source bytes first: a refusal must not have written anything.
+    let mut slots: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+    for n in 0..4u64 {
+        let raw = match vol.mft_record_raw(n) {
+            Ok(raw) => raw,
+            Err(e) => {
+                report.refused = Some(format!(
+                    "refusing to repair the mirror: $MFT record {n} is unreadable ({e})"
+                ));
+                return Ok(report);
+            }
+        };
+        if raw.len() < 4 || &raw[0..4] != b"FILE" {
+            report.refused = Some(format!(
+                "refusing to repair the mirror: $MFT record {n} is not a record"
+            ));
+            return Ok(report);
+        }
+        let mut have = vec![0u8; raw.len()];
+        if vol
+            .dev()
+            .read_at(mirror_at + n * rec_size, &mut have)
+            .is_err()
+        {
+            have.clear();
+        }
+        if have != raw {
+            slots.push((n, have, raw));
+        }
+    }
+
+    if slots.is_empty() {
+        return Ok(report);
+    }
+
+    let mut txn = vol.txn()?;
+    for (n, _, raw) in &slots {
+        txn.write(mirror_at + n * rec_size, raw)?;
+        report.repaired.push(*n);
+    }
+    txn.commit()?;
+
+    for f in verify::verify_deep(vol) {
+        if f.code != verify::RECORD_MIRROR_MISMATCH {
             report
                 .findings_after
                 .push(format!("{:#06x} {}", f.code, f.detail));

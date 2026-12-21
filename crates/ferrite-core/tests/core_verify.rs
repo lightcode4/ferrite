@@ -1498,3 +1498,143 @@ fn t_221_repair_mft_bitmap_from_the_records() {
     vol.close_clean().expect("clean unmount");
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
+
+/// T-222 / F-222: `ferrite repair --mirror` copies `$MFT` records 0–3 back over `$MFTMirr`, so a
+/// stale backup stops blocking the repairs that come after it.
+#[test]
+fn t_222_repair_rewrites_the_mirror_from_the_mft() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let clean = image();
+    let (mirror_at, rec_size) = {
+        let vol = open(&clean);
+        (vol.mft_mirror_offset(), vol.record_size() as u64)
+    };
+
+    // A stale backup: slots 0 and 2 carry different bytes.
+    let mut broken = clean.clone();
+    write_at(&mut broken, mirror_at, b"JUNK");
+    write_at(&mut broken, mirror_at + 2 * rec_size, b"JUNK");
+
+    let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
+    let stale: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code == verify::RECORD_MIRROR_MISMATCH)
+        .collect();
+    assert_eq!(
+        stale.len(),
+        2,
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    let dev = Arc::new(MemDevice::new(broken));
+    let wal_dir = std::env::temp_dir().join(format!(
+        "ferrite-mirror-repair-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let report = repair::repair_mft_mirror(&vol).expect("repair runs");
+    assert!(report.refused.is_none(), "{:?}", report.refused);
+    assert_eq!(report.repaired, vec![0, 2], "{:?}", report.repaired);
+    assert!(
+        report.findings_after.is_empty(),
+        "{:?}",
+        report.findings_after
+    );
+    vol.close_clean().expect("clean unmount");
+
+    // Byte-for-byte the mirror now equals the source records.
+    let fixed = dev.snapshot();
+    for n in 0..4u64 {
+        let src = {
+            let vol = open(&fixed);
+            vol.mft_record_raw(n).expect("raw")
+        };
+        assert_eq!(
+            record_bytes_at(&fixed, mirror_at + n * rec_size, rec_size as usize),
+            src,
+            "mirror slot {n} must match"
+        );
+    }
+    let findings = verify::verify_device(Arc::new(MemDevice::new(fixed.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // A second run has nothing to do.
+    let wal2 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal2).expect("open rw");
+    let report = repair::repair_mft_mirror(&vol).expect("repair runs");
+    assert!(report.repaired.is_empty(), "{:?}", report.repaired);
+    vol.close_clean().expect("clean unmount");
+
+    // The mirror repair is what unblocks the record-map repair: a map lie shows up twice (both
+    // copies) until the backup is stale, and once the mirror is fresh the map repair can act.
+    let vol = open(&clean);
+    let info = vol.info().expect("info");
+    let capacity = info.record_capacity;
+    let rec_off = info.mft_lcn * info.cluster_size as u64;
+    let raw = record_bytes_at(&clean, rec_off, vol.record_size() as usize);
+    let pos = attr_offset(&raw, 0xb0);
+    let value_rel = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+    let stray = (16..capacity)
+        .find(|n| vol.record(*n).map_or(true, |r| !r.in_use()))
+        .expect("a free slot");
+    drop(vol);
+
+    let mut lying = clean.clone();
+    write_at(&mut lying, mirror_at, b"JUNK");
+    let at = rec_off + (pos + value_rel) as u64 + stray / 8;
+    let mask = 1u8 << (stray % 8);
+    lying[at as usize] |= mask; // only $MFT's copy lies; the mirror stays stale
+
+    let dev = Arc::new(MemDevice::new(lying));
+    let wal3 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal3).expect("open rw");
+    let map = repair::repair_mft_bitmap(&vol).expect("map repair runs");
+    assert!(
+        map.refused.is_some(),
+        "a stale mirror must stop the map repair"
+    );
+    let mirror = repair::repair_mft_mirror(&vol).expect("mirror repair runs");
+    assert_eq!(mirror.repaired, vec![0], "{:?}", mirror.repaired);
+    let map = repair::repair_mft_bitmap(&vol).expect("map repair runs again");
+    assert!(map.refused.is_none(), "{:?}", map.refused);
+    assert_eq!(map.changes.len(), 1, "{:?}", map.changes);
+    vol.close_clean().expect("clean unmount");
+
+    // A source record that is not a record is refused, not copied over the backup. (Record 0
+    // itself cannot be the example: without it there is no volume to open in the first place.)
+    let logfile_at = {
+        let vol = open(&clean);
+        vol.mft_record_offset(2).expect("$LogFile offset")
+    };
+    let mut headless = clean.clone();
+    write_at(&mut headless, logfile_at, b"JUNK");
+    let dev = Arc::new(MemDevice::new(headless));
+    let wal4 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal4).expect("open rw");
+    let before = dev.snapshot();
+    let report = repair::repair_mft_mirror(&vol).expect("repair runs");
+    assert!(report.refused.is_some(), "$MFT record 2 is not a record");
+    assert!(report.repaired.is_empty());
+    assert_eq!(dev.snapshot(), before, "a refusal must not write");
+    vol.close_clean().expect("clean unmount");
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}

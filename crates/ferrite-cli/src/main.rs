@@ -96,7 +96,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [-R|--recursive] [--depth N] [-l|--long] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
-  ferrite repair <image> [--wal DIR] [--index | --mft-bitmap] [--json]
+  ferrite repair <image> [--wal DIR] [--index | --mft-bitmap | --mirror] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
   ferrite mkdir <image> <path> [--wal DIR] [--json]
@@ -499,6 +499,42 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                         println!("{path}: rebuilt the index of record {dir} ({keys} keys)");
                     }
                     println!("{path}: {} index(es) rebuilt", report.rebuilt.len());
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_OK);
+            }
+
+            // `repair --mirror` copies `$MFT` records 0–3 back over their `$MFTMirr` slots (F-222).
+            if args.iter().any(|a| a == "--mirror") {
+                let report = ferrite_core::repair::repair_mft_mirror(&vol)?;
+                if let Some(reason) = &report.refused {
+                    if json {
+                        println!(
+                            "{{\"schema\":{},\"command\":\"repair\",\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                            JSON_SCHEMA,
+                            json_string(reason)
+                        );
+                    } else {
+                        println!("{path}: {reason}");
+                    }
+                    vol.close_clean()?;
+                    return Ok(EXIT_REFUSED);
+                }
+                if json {
+                    let items: Vec<String> =
+                        report.repaired.iter().map(|n| n.to_string()).collect();
+                    println!(
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":true,\"slots\":[{}]}}",
+                        JSON_SCHEMA,
+                        items.join(",")
+                    );
+                } else if report.repaired.is_empty() {
+                    println!("{path}: $MFTMirr already matches");
+                } else {
+                    for n in &report.repaired {
+                        println!("{path}: mirrored slot {n} rewritten from $MFT");
+                    }
+                    println!("{path}: {} slot(s) mirrored", report.repaired.len());
                 }
                 vol.close_clean()?;
                 return Ok(EXIT_OK);

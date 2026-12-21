@@ -94,7 +94,7 @@ cargo run -p ferrite-cli -- info    <image>
 cargo run -p ferrite-cli -- ls      <image> [dir] [-R] [--depth N] [-l] [--json]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
-cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--index]
+cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--index | --mft-bitmap | --mirror]
 cargo run -p ferrite-cli -- mkdir   <image> <path> [--wal DIR]
 cargo run -p ferrite-cli -- put     <image> <host-file> <path> [--wal DIR]
 cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
@@ -189,6 +189,12 @@ covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either dire
 `ferrite repair --mft-bitmap` (F-221) rebuilds the map from the records — but only the map: any other
 finding makes it refuse with zero writes, because a map derived from broken records would bless the
 damage. A slot whose record lacks the `FILE` magic is empty, not corrupt.
+
+`$MFTMirr` holds records 0–3 verbatim; `ferrite repair --mirror` (F-222) copies those four records
+from `$MFT` over the backup. It is the only repair that copies bytes without interpreting them, so it
+ignores every other layer — but it refuses when a source record is unreadable or lacks the `FILE`
+magic, because a mirror of a zeroed record is worse than a stale one. Repair order on a volume with
+both defects is therefore mirror first, then map.
 
 ---
 
