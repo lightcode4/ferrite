@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::attr::{ATTR_DATA, ATTR_FILE_NAME, Value};
+use crate::attr::{ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, Value};
 use crate::error::Result;
 use crate::runlist::{self, DataRun};
 use crate::volume::Volume;
@@ -64,6 +64,8 @@ pub const BOOT_MFT_POINTER: u32 = 0x1003;
 pub const RECORD_UNREADABLE: u32 = 0x2001;
 pub const RECORD_MIRROR_MISMATCH: u32 = 0x2002;
 pub const RECORD_ORPHANED: u32 = 0x2003;
+/// `$MFT`'s own `$BITMAP` disagrees with the records it describes (F-220).
+pub const MFT_BITMAP_MISMATCH: u32 = 0x2004;
 
 /// Run lists: out of range, overlapping (double allocation), or short of the declared size.
 pub const RUNS_OUT_OF_RANGE: u32 = 0x3001;
@@ -345,6 +347,62 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
             BITMAP_LEAK,
             Class::Bitmap,
             format!("$Bitmap unreadable: {e}"),
+        )),
+    }
+
+    // `$MFT`'s own `$BITMAP` must agree with the records it describes: one bit per slot, the way
+    // `$Bitmap` speaks for clusters (F-220). A volume from another tool that omits it is not a
+    // defect of ours, so a missing map is silent.
+    let mut used_slot = vec![false; records as usize];
+    for n in &in_use {
+        if let Some(slot) = used_slot.get_mut(*n as usize) {
+            *slot = true;
+        }
+    }
+    // The bytes are copied out: a `Record` owns its buffer, and the map outlives this borrow.
+    let mft_map = match vol.record(0) {
+        Ok(rec) => match rec.attr(ATTR_BITMAP) {
+            Ok(Some(attr)) => match &attr.value {
+                Value::Resident(b) => Ok(Some(Ok(b.to_vec()))),
+                Value::NonResident(_) => Ok(Some(Err(()))),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    match mft_map {
+        Ok(Some(Ok(bits))) => {
+            let covered = (bits.len() as u64 * 8).min(records);
+            for n in 0..covered {
+                let byte = bits.get((n / 8) as usize).copied().unwrap_or(0);
+                let marked = byte & (1 << (n % 8)) != 0;
+                let used = used_slot.get(n as usize).copied().unwrap_or(false);
+                match (marked, used) {
+                    (true, false) => out.push(Finding::new(
+                        MFT_BITMAP_MISMATCH,
+                        Class::Record,
+                        format!("$MFT's bitmap marks record {n} in use, but the record is free"),
+                    )),
+                    (false, true) => out.push(Finding::new(
+                        MFT_BITMAP_MISMATCH,
+                        Class::Record,
+                        format!("record {n} is in use, but $MFT's bitmap marks it free"),
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        Ok(Some(Err(()))) => out.push(Finding::new(
+            MFT_BITMAP_MISMATCH,
+            Class::Record,
+            "$MFT's $BITMAP must be resident",
+        )),
+        Ok(None) => {}
+        Err(e) => out.push(Finding::new(
+            MFT_BITMAP_MISMATCH,
+            Class::Record,
+            format!("$MFT's $BITMAP is unreadable: {e}"),
         )),
     }
 

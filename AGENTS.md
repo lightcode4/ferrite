@@ -178,6 +178,15 @@ listed, matched by lookup, or counted as a name; `all_entries`, `DirIter`, `sear
 `check_index` all branch on the shape, and `INDEX_SEPARATOR_MISMATCH` (0x7006) reports a separator
 that is not its block's last key.
 
+### 6.2 `$MFT::$BITMAP` is the record allocator
+
+`$MFT` (record 0) carries a resident `$BITMAP` with one bit per record slot. It is authoritative the way
+`$Bitmap` is for clusters: `Writer::free_record` takes the first clear bit (checking the record itself
+first, because a bitmap can lie), every transaction that claims or releases a slot records the change in
+`Plan::mft_bits`, and `commit` folds them into record 0 and its `$MFTMirr` copy in the same commit. The
+map is resident, so it speaks for at most `MFT_BITMAP_BYTES * 8` = 3,840 slots; past that the record scan
+covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction.
+
 ---
 
 ## 7. Code rules

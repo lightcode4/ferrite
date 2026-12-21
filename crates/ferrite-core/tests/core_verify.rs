@@ -1150,3 +1150,172 @@ fn t_218_cli_get_stat_cp() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// T-220 / F-220: `$MFT` speaks for its own slots in `$BITMAP`, and verify checks the claim.
+///
+/// The record allocator reads the map before scanning records, every commit that claims or
+/// releases a slot rewrites it together with the `$MFTMirr` copy, and a flipped bit is named as
+/// `MFT_BITMAP_MISMATCH` rather than silently trusted.
+#[test]
+fn t_220_mft_bitmap_tracks_its_slots() {
+    use ferrite_core::attr::Value;
+    use ferrite_core::txn::Wal;
+
+    fn bits_of(vol: &Volume) -> Vec<u8> {
+        let rec = vol.record(0).expect("record 0");
+        match &rec.attr(0xb0).expect("attr lookup").expect("$BITMAP").value {
+            Value::Resident(v) => v.to_vec(),
+            Value::NonResident(_) => panic!("$MFT's $BITMAP must be resident"),
+        }
+    }
+    fn set(bits: &[u8], n: u64) -> bool {
+        bits[(n / 8) as usize] >> (n % 8) & 1 == 1
+    }
+    /// Where record 0's `$BITMAP` value starts in the raw image.
+    fn bitmap_value_at(bytes: &[u8]) -> u64 {
+        let vol = open(bytes);
+        let info = vol.info().expect("info");
+        let rec_off = info.mft_lcn * info.cluster_size as u64;
+        let raw = record_bytes_at(bytes, rec_off, vol.record_size() as usize);
+        let pos = attr_offset(&raw, 0xb0);
+        let value_rel = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+        rec_off + (pos + value_rel) as u64
+    }
+
+    let clean = mkfs::build(&ImageOptions {
+        mft_records: 32,
+        tree: Vec::new(),
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
+    let dev = Arc::new(MemDevice::new(clean));
+    let dir = std::env::temp_dir().join(format!(
+        "ferrite-mftmap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    // A fresh image names slots 0..15 (the system records) and nothing else.
+    let capacity = vol.info().expect("info").record_capacity;
+    let fresh = bits_of(&vol);
+    assert_eq!(
+        fresh.len() as u64,
+        capacity.div_ceil(8),
+        "{capacity} slots need that many bytes"
+    );
+    for n in 0..capacity {
+        assert_eq!(set(&fresh, n), n < 16, "fresh bit {n} is wrong");
+    }
+
+    // Creating names the slots it hands out, in one transaction each.
+    for i in 0..5 {
+        let number = vol
+            .create_file("/", &format!("f{i}.txt"), b"x")
+            .expect("create");
+        assert_eq!(number, 16 + i as u64);
+        let bits = bits_of(&vol);
+        for n in 0..capacity {
+            assert_eq!(
+                set(&bits, n),
+                n <= number,
+                "after create {i}, bit {n} is wrong"
+            );
+        }
+    }
+
+    // Unlinking clears them, and the next create reuses the lowest free slot — the map is the
+    // allocator, not a log of what happened.
+    vol.unlink("/f1.txt").expect("unlink");
+    vol.unlink("/f3.txt").expect("unlink");
+    let after = bits_of(&vol);
+    assert!(
+        !set(&after, 17) && !set(&after, 19),
+        "unlink must clear bits"
+    );
+    assert_eq!(vol.create_file("/", "g0.txt", b"y").expect("create"), 17);
+    assert_eq!(vol.create_file("/", "g1.txt", b"y").expect("create"), 19);
+
+    // Everything above agrees with the verifier, and `$MFTMirr` carries the same record 0.
+    let good = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(good.clone())));
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.code == verify::MFT_BITMAP_MISMATCH),
+        "clean volume must not report a bitmap mismatch: {:?}",
+        findings.iter().map(|f| f.code).collect::<Vec<_>>()
+    );
+    let mirror = {
+        let mut buf = vec![0u8; vol.record_size() as usize];
+        dev.read_at(vol.mft_mirror_offset(), &mut buf)
+            .expect("mirror");
+        buf
+    };
+    assert_eq!(
+        mirror,
+        record_bytes_at(
+            &good,
+            vol.mft_record_offset(0).expect("offset"),
+            vol.record_size() as usize
+        ),
+        "$MFTMirr record 0 must match"
+    );
+
+    // A bit set for a slot no record occupies is named, and so is a used slot marked free.
+    let value_at = bitmap_value_at(&good);
+    let mut stray = good.clone();
+    stray[(value_at + 25 / 8) as usize] |= 1 << (25 % 8);
+    let findings = verify::verify_device(Arc::new(MemDevice::new(stray.clone())));
+    let hit = findings
+        .iter()
+        .find(|f| f.code == verify::MFT_BITMAP_MISMATCH)
+        .unwrap_or_else(|| panic!("stray bit 25 must be reported: {findings:?}"));
+    assert!(
+        hit.detail.contains("25"),
+        "detail names the slot: {}",
+        hit.detail
+    );
+    assert_eq!(hit.class, Class::Record);
+
+    let mut missing = good.clone();
+    missing[(value_at + 16 / 8) as usize] &= !(1 << (16 % 8));
+    let findings = verify::verify_device(Arc::new(MemDevice::new(missing)));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == verify::MFT_BITMAP_MISMATCH && f.detail.contains("16")),
+        "a used slot marked free must be reported: {findings:?}"
+    );
+
+    // Growing `$MFT` extends the map's coverage, and the slots it adds are free by construction.
+    for i in 0..(capacity + 8) {
+        vol.create_file("/", &format!("h{i}.txt"), b"z")
+            .expect("create after growth");
+    }
+    assert!(
+        vol.info().expect("info").record_capacity > capacity,
+        "$MFT must have grown past {capacity}"
+    );
+    let grown = dev.snapshot();
+    let vol2 = open(&grown);
+    let covered = bits_of(&vol2).len() as u64 * 8;
+    assert!(
+        covered >= vol2.info().expect("info").record_capacity,
+        "the map must cover the grown $MFT ({covered})"
+    );
+    let findings = verify::verify_device(Arc::new(MemDevice::new(grown)));
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.code == verify::MFT_BITMAP_MISMATCH),
+        "grown volume must verify: {findings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

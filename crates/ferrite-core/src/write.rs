@@ -16,7 +16,8 @@
 //! - `truncate` still rebuilds a file's content instead of trimming its run list (F-305).
 
 use crate::attr::{
-    ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION,
+    ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT,
+    ATTR_STANDARD_INFORMATION,
 };
 use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
@@ -32,6 +33,10 @@ const RESIDENT_LIMIT: usize = 600;
 
 /// How much to extend `$MFT` by when it fills up. Larger chunks keep growth transactions rare.
 const MFT_GROW_CLUSTERS: u64 = 64;
+
+/// Ceiling on the resident `$MFT::$BITMAP`: one bit per slot, so 480 bytes names 3,840 records.
+/// Past that the map simply stops speaking for the tail — documented, and the record scan covers it.
+const MFT_BITMAP_BYTES: usize = 480;
 
 const MASK48: u64 = 0x0000_FFFF_FFFF_FFFF;
 
@@ -141,6 +146,24 @@ struct Plan {
     freed: Vec<DataRun>,
     /// Set when this transaction grew `$MFT`; published to the volume after the commit lands.
     mft_runs: Option<Vec<DataRun>>,
+    /// Record numbers whose in-use bit changed, as (record, in use). `$MFT`'s own `$BITMAP`
+    /// carries one bit per slot, and Windows trusts it as much as it trusts the record itself.
+    mft_bits: Vec<(u64, bool)>,
+    /// Record 0 already rewritten by this transaction (a `$MFT` growth); the commit folds the
+    /// bitmap into it rather than reading a stale copy back.
+    mft0: Option<Vec<u8>>,
+}
+
+impl Plan {
+    fn new() -> Self {
+        Self {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+            mft_bits: Vec::new(),
+            mft0: None,
+        }
+    }
 }
 
 impl<'a> Writer<'a> {
@@ -190,11 +213,7 @@ impl<'a> Writer<'a> {
             .map_err(|_| Error::InvalidArg(format!("invalid directory name {dir_name:?}")))?;
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         let mut entries = self.all_entries(parent.record)?;
         if entries
@@ -287,11 +306,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         // One walk of the directory, then names are checked against it and against the batch.
         let mut entries = self.all_entries(parent.record)?;
@@ -435,6 +450,7 @@ impl<'a> Writer<'a> {
             let free =
                 &raw[0..4] != b"FILE" || !Record::parse(raw, n, self.vol.sector_size())?.in_use();
             if free {
+                plan.mft_bits.push((n, true));
                 out.push(n);
             }
             n += 1;
@@ -453,11 +469,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         let number = self.free_record(&mut alloc, &mut plan)?;
         let data_attr = self.build_data_attr(data, &mut alloc, &mut plan)?;
         let alloc_size = if data.len() <= RESIDENT_LIMIT {
@@ -547,11 +559,7 @@ impl<'a> Writer<'a> {
             .count();
         if names > 1 {
             let mut alloc = Allocator::load(self.vol)?;
-            let mut plan = Plan {
-                writes: Vec::new(),
-                freed: Vec::new(),
-                mft_runs: None,
-            };
+            let mut plan = Plan::new();
             let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
             let usn = unfix_record(&mut raw, self.vol.sector_size())?;
             drop_file_name(&mut raw, entry.parent, &entry.name_units)?;
@@ -580,17 +588,15 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
                 plan.freed.extend(nr.runs.clone());
             }
         }
+
+        plan.mft_bits.push((entry.record, false));
 
         // Clear the record in place: same slot, no attributes, not in use.
         let cleared = assemble(
@@ -655,11 +661,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         let src_rec = self.vol.record(src.record)?;
         let src_raw = self.vol.mft_record_raw(src.record)?;
@@ -808,11 +810,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         // The new root prefix is canonical rather than copied: a corrupt index may have a garbage
         // header, and `rebuild_dir` only needs the geometry to lay keys out again.
         let prefix = index_root_prefix(self.vol.info()?.index_block_size);
@@ -864,11 +862,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         let rec_size = self.vol.record_size();
         let sector = self.vol.sector_size();
 
@@ -892,6 +886,7 @@ impl<'a> Writer<'a> {
                 }
             }
             let cleared = assemble(rec_size, sector, entry.record, rec.sequence, 0, &[])?;
+            plan.mft_bits.push((entry.record, false));
             plan.writes
                 .push((self.vol.mft_record_offset(entry.record)?, cleared));
         }
@@ -993,11 +988,7 @@ impl<'a> Writer<'a> {
 
         let cs = self.vol.cluster_size() as u64;
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         let (new_runs, new_init, new_alloc) = if size > old_size {
             // Sparse growth: clusters that were never written stay unallocated. A file that was
@@ -1101,11 +1092,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
@@ -1173,6 +1160,25 @@ impl<'a> Writer<'a> {
         plan: Plan,
     ) -> Result<()> {
         let mut txn = self.vol.txn()?;
+
+        // 0. Record 0 carries `$MFT`'s own `$BITMAP`. Any transaction that claims or releases a
+        //    record rewrites it here, together with its `$MFTMirr` copy, so the two never diverge.
+        let mft0 = if plan.mft0.is_none() && plan.mft_bits.is_empty() {
+            None
+        } else {
+            let base = match plan.mft0.clone() {
+                Some(raw) => raw,
+                None => {
+                    let (_, raw) = self.vol.mft().read_record_raw(0)?;
+                    raw
+                }
+            };
+            Some(self.patch_mft_bitmap(base, &plan.mft_bits, plan.mft_runs.as_deref())?)
+        };
+        if let Some(raw) = &mft0 {
+            txn.write(self.vol.mft_record_offset(0)?, raw)?;
+            txn.write(self.vol.mft_mirror_offset(), raw)?;
+        }
 
         // 1. Clusters for the new content, then the bitmap that blesses them.
         for (off, bytes) in &plan.writes {
@@ -1934,9 +1940,104 @@ impl<'a> Writer<'a> {
         Ok(self.file_name_of(rec)?.name)
     }
 
+    /// `$MFT`'s own `$BITMAP`, as (record, in use) pairs for every slot it covers.
+    fn mft_bitmap(&self) -> Result<Vec<(u64, bool)>> {
+        let rec = self.vol.record(0)?;
+        let Some(attr) = rec.attr(ATTR_BITMAP)? else {
+            return Ok(Vec::new());
+        };
+        let bytes = match &attr.value {
+            crate::attr::Value::Resident(v) => *v,
+            crate::attr::Value::NonResident(_) => {
+                return Err(Error::Corrupt("$MFT $BITMAP must be resident"));
+            }
+        };
+        let capacity = self.vol.info()?.record_capacity;
+        let covered = capacity.min(bytes.len() as u64 * 8);
+        let mut out = Vec::with_capacity(covered as usize);
+        for n in 0..covered {
+            let byte = bytes.get((n / 8) as usize).copied().unwrap_or(0);
+            out.push((n, (byte >> (n % 8)) & 1 == 1));
+        }
+        Ok(out)
+    }
+
+    /// Apply a transaction's record-usage changes to record 0's `$BITMAP`.
+    ///
+    /// The attribute is resident, so its coverage is the record's ceiling — a volume that outgrows
+    /// it keeps working (the bitmap simply stops speaking for the tail) instead of failing a write
+    /// over bookkeeping.
+    fn patch_mft_bitmap(
+        &self,
+        raw: Vec<u8>,
+        bits: &[(u64, bool)],
+        grown: Option<&[DataRun]>,
+    ) -> Result<Vec<u8>> {
+        let capacity = match grown {
+            Some(runs) => {
+                runlist::total_clusters(runs) * self.vol.cluster_size() as u64
+                    / self.vol.record_size() as u64
+            }
+            None => self.vol.info()?.record_capacity,
+        };
+        let mut raw = raw;
+        // Parse the protected copy first — the parser owns its fixups — then unfix in place to edit.
+        let value = {
+            let rec = Record::parse(raw.clone(), 0, self.vol.sector_size())?;
+            match rec.attr(ATTR_BITMAP)? {
+                Some(attr) => match &attr.value {
+                    crate::attr::Value::Resident(v) => Some(v.to_vec()),
+                    crate::attr::Value::NonResident(_) => {
+                        return Err(Error::Corrupt("$MFT $BITMAP must be resident"));
+                    }
+                },
+                None => None,
+            }
+        };
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        let Some(mut value) = value else {
+            Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+            return Ok(raw);
+        };
+        // Cover the new capacity, never past the resident ceiling; slots that appear this way are
+        // zeroed, which is what "free" means.
+        let covered = (capacity.div_ceil(8) as usize).min(MFT_BITMAP_BYTES);
+        value.resize(covered.max(value.len().min(MFT_BITMAP_BYTES)), 0);
+
+        for (n, in_use) in bits {
+            if *n >= value.len() as u64 * 8 {
+                continue; // past what the resident map can speak for
+            }
+            let byte = (n / 8) as usize;
+            let mask = 1u8 << (n % 8);
+            if *in_use {
+                value[byte] |= mask;
+            } else {
+                value[byte] &= !mask;
+            }
+        }
+
+        replace_attr(&mut raw, ATTR_BITMAP, &resident_attr(ATTR_BITMAP, &value))?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        Ok(raw)
+    }
+
     /// The next record number that is not in use, growing `$MFT` when the current extent is full.
     fn free_record(&self, alloc: &mut Allocator, plan: &mut Plan) -> Result<u64> {
         let capacity = self.vol.info()?.record_capacity;
+        // `$MFT`'s own `$BITMAP` is the record allocator, exactly as `$Bitmap` is the cluster
+        // allocator: the first clear bit in the covered range is the free slot, and the record
+        // itself is checked before it is handed out, because a bitmap can be wrong.
+        for (n, used) in self.mft_bitmap()? {
+            if used || n < 16 {
+                continue;
+            }
+            let raw = self.vol.mft_record_raw(n)?;
+            if &raw[0..4] != b"FILE" || !Record::parse(raw, n, self.vol.sector_size())?.in_use() {
+                plan.mft_bits.push((n, true));
+                return Ok(n);
+            }
+        }
         for n in 16..capacity {
             let raw = self.vol.mft_record_raw(n)?;
             if &raw[0..4] != b"FILE" {
@@ -1944,6 +2045,7 @@ impl<'a> Writer<'a> {
             }
             let rec = Record::parse(raw, n, self.vol.sector_size())?;
             if !rec.in_use() {
+                plan.mft_bits.push((n, true));
                 return Ok(n);
             }
         }
@@ -1953,6 +2055,7 @@ impl<'a> Writer<'a> {
         if grown <= capacity {
             return Err(Error::InvalidArg("$MFT cannot grow further".into()));
         }
+        plan.mft_bits.push((capacity, true));
         Ok(capacity)
     }
 
@@ -1994,15 +2097,14 @@ impl<'a> Writer<'a> {
         let size = alloc_size;
         let new_attr = nonresident_attr(&runs, alloc_size, size, size);
 
-        let (dev_off, mut raw) = self.vol.mft().read_record_raw(0)?;
+        let (_, mut raw) = self.vol.mft().read_record_raw(0)?;
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
         replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
 
-        // `$MFTMirr` copies records 0–3 verbatim; record 0 just changed, so its copy must too.
-        plan.writes
-            .push((self.vol.mft_mirror_offset(), raw.clone()));
-        plan.writes.push((dev_off, raw));
+        // The commit folds this record's new `$BITMAP` coverage in and writes record 0 with its
+        // `$MFTMirr` copy.
+        plan.mft0 = Some(raw);
         let capacity = size / rec_size;
         plan.mft_runs = Some(runs);
         Ok(capacity)
@@ -2046,11 +2148,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         // A resident file has no clusters yet: its bytes move out before anything is reserved.
         let mut runs = old_runs;
@@ -2172,11 +2270,7 @@ impl<'a> Writer<'a> {
 
         let cs = self.vol.cluster_size() as u64;
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         let mut runs = old_runs;
         let mut alloc_size = runlist::total_clusters(&runs) * cs;
@@ -2867,11 +2961,7 @@ impl Writer<'_> {
         let new_name_attr = file_name_attr(parent.record, &units, alloc_size, size, flags, times);
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
@@ -2958,11 +3048,7 @@ impl Writer<'_> {
         }
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         // 1. The record's own `$FILE_NAME`, rewritten to the new parent and name. Other names the
         //    record may have (hard links) are left exactly as they are.
@@ -3031,6 +3117,7 @@ impl Writer<'_> {
                 0,
                 &[],
             )?;
+            plan.mft_bits.push((t.record, false));
             let toff = self.vol.mft_record_offset(t.record)?;
             plan.writes.push((toff, cleared));
         }
@@ -3194,11 +3281,7 @@ impl Writer<'_> {
 
         let cs = self.vol.cluster_size() as u64;
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
 
         // Anything the old version of this stream owned goes back first.
         if let Some(old) = rec
@@ -3264,11 +3347,7 @@ impl Writer<'_> {
             .ok_or(Error::NotFound)?;
 
         let mut alloc = Allocator::load(self.vol)?;
-        let mut plan = Plan {
-            writes: Vec::new(),
-            freed: Vec::new(),
-            mft_runs: None,
-        };
+        let mut plan = Plan::new();
         if let crate::attr::Value::NonResident(nr) = &old.value {
             alloc.free(&nr.runs);
             plan.freed.extend(nr.runs.clone());

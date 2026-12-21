@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 
 use crate::attr::{
-    ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT,
-    ATTR_STANDARD_INFORMATION, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME,
+    ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT,
+    ATTR_REPARSE_POINT, ATTR_STANDARD_INFORMATION, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME,
 };
 use crate::error::{Error, Result};
 use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_READONLY};
@@ -379,6 +379,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         0x4665_7272_6974_6501,
     );
 
+    // `$MFT` names its own slots in `$BITMAP`, one bit per record. Windows and chkdsk read it, and
+    // it is the record allocator the write path consults before scanning records.
+    let mft_bitmap_bytes = ((total_records.div_ceil(8)) as usize).min(480);
+    let mut mft_bitmap = vec![0u8; mft_bitmap_bytes];
+    for n in 0..(16 + user_records).min(mft_bitmap_bytes as u64 * 8) {
+        mft_bitmap[(n / 8) as usize] |= 1 << (n % 8);
+    }
+
     let mut records: Vec<Vec<u8>> = Vec::with_capacity(total_records as usize);
     // 0..15: system records.
     records.push(system_record(
@@ -403,6 +411,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
                 ATTR_DATA,
                 false,
             ),
+            attr_resident(ATTR_BITMAP, 0, &mft_bitmap),
         ],
     )?);
     records.push(system_record(
