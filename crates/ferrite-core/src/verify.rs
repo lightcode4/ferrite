@@ -360,19 +360,17 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         }
     }
     // The bytes are copied out: a `Record` owns its buffer, and the map outlives this borrow.
+    // Resident on a small table, in clusters on a large one (F-223); both are read the same way.
     let mft_map = match vol.record(0) {
         Ok(rec) => match rec.attr(ATTR_BITMAP) {
-            Ok(Some(attr)) => match &attr.value {
-                Value::Resident(b) => Ok(Some(Ok(b.to_vec()))),
-                Value::NonResident(_) => Ok(Some(Err(()))),
-            },
+            Ok(Some(attr)) => vol.attr_bytes(&attr).map(Some),
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         },
         Err(e) => Err(e),
     };
     match mft_map {
-        Ok(Some(Ok(bits))) => {
+        Ok(Some(bits)) => {
             let covered = (bits.len() as u64 * 8).min(records);
             for n in 0..covered {
                 let byte = bits.get((n / 8) as usize).copied().unwrap_or(0);
@@ -393,11 +391,6 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
                 }
             }
         }
-        Ok(Some(Err(()))) => out.push(Finding::new(
-            MFT_BITMAP_MISMATCH,
-            Class::Record,
-            "$MFT's $BITMAP must be resident",
-        )),
         Ok(None) => {}
         Err(e) => out.push(Finding::new(
             MFT_BITMAP_MISMATCH,

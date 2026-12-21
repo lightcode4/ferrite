@@ -1638,3 +1638,183 @@ fn t_222_repair_rewrites_the_mirror_from_the_mft() {
     vol.close_clean().expect("clean unmount");
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
+
+/// T-223 / F-223: a table too large for a resident map keeps `$MFT`'s `$BITMAP` in clusters, and
+/// every path — allocation, verification, repair — reads and writes that stream.
+#[test]
+fn t_223_mft_bitmap_in_clusters() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let big = {
+        let payload = "0123456789abcdef".repeat(600);
+        ferrite_core::mkfs::build(&ferrite_core::mkfs::ImageOptions {
+            mft_records: 4_000,
+            tree: vec![
+                ferrite_core::mkfs::Node::file("notes.txt", "hello verifier"),
+                ferrite_core::mkfs::Node::file("big.bin", payload),
+            ],
+            ..ferrite_core::mkfs::ImageOptions::default()
+        })
+        .expect("image builds")
+    };
+
+    let vol = open(&big);
+    let info = vol.info().expect("info");
+    let capacity = info.record_capacity;
+    assert!(
+        capacity.div_ceil(8) > 480,
+        "{capacity} slots must not fit a resident map"
+    );
+    let mft_record = vol.record(0).expect("$MFT");
+    let map_attr = mft_record
+        .attr(0xb0)
+        .expect("attr")
+        .expect("$MFT has a $BITMAP");
+    assert!(
+        matches!(map_attr.value, ferrite_core::attr::Value::NonResident(_)),
+        "a large table's map lives in clusters"
+    );
+    let runs = match &map_attr.value {
+        ferrite_core::attr::Value::NonResident(nr) => nr.runs.clone(),
+        _ => unreachable!(),
+    };
+    assert!(!runs.is_empty() && runs.iter().all(|r| r.lcn.is_some()));
+    let map_bytes = vol.attr_bytes(&map_attr).expect("map bytes");
+    assert_eq!(map_bytes.len() as u64, capacity.div_ceil(8));
+
+    let cs = info.cluster_size as u64;
+    let map_at = runs[0].lcn.expect("mapped") * cs;
+    let mut used: Vec<u64> = Vec::new();
+    for n in 0..capacity {
+        if vol.record(n).is_ok_and(|r| r.in_use()) {
+            used.push(n);
+        }
+    }
+    assert!(used.iter().all(|n| *n < 16 + 2), "{used:?}");
+    for n in &used {
+        let byte = map_bytes[(n / 8) as usize];
+        assert!(byte & (1 << (n % 8)) != 0, "bit {n} names its record");
+    }
+    drop(vol);
+
+    let findings = verify::verify_device(Arc::new(MemDevice::new(big.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // Allocation goes through the map: the lowest free slot is handed out, and its bit moves.
+    let dev = Arc::new(MemDevice::new(big.clone()));
+    let wal_dir = std::env::temp_dir().join(format!(
+        "ferrite-cluster-map-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let base = *used.iter().max().expect("a used slot") + 1;
+    let mut made = Vec::new();
+    for i in 0..3 {
+        made.push(
+            vol.create_file("/", &format!("c{i}.txt"), b"x")
+                .expect("create"),
+        );
+    }
+    made.sort();
+    assert_eq!(made, vec![base, base + 1, base + 2], "slots in order");
+
+    let map_of = |vol: &Volume| -> Vec<u8> {
+        let rec = vol.record(0).expect("$MFT");
+        let attr = rec.attr(0xb0).expect("attr").expect("$BITMAP");
+        vol.attr_bytes(&attr).expect("map bytes")
+    };
+    let bits = map_of(&vol);
+    for n in &made {
+        assert!(
+            bits[(n / 8) as usize] & (1 << (n % 8)) != 0,
+            "bit {n} is set"
+        );
+    }
+
+    vol.unlink("/c1.txt").expect("unlink");
+    let bits = map_of(&vol);
+    assert_eq!(
+        bits[((base + 1) / 8) as usize] & (1 << ((base + 1) % 8)),
+        0,
+        "freed"
+    );
+    assert_eq!(
+        vol.create_file("/", "again.txt", b"y").expect("create"),
+        base + 1,
+        "the cleared slot is the next one handed out"
+    );
+
+    // The record still names the same clusters: writes never moved the map.
+    let rec = vol.record(0).expect("$MFT");
+    let attr = rec.attr(0xb0).expect("attr").expect("$BITMAP");
+    match &attr.value {
+        ferrite_core::attr::Value::NonResident(nr) => {
+            assert_eq!(nr.runs.len(), runs.len());
+            assert_eq!(nr.runs[0].lcn, runs[0].lcn);
+        }
+        _ => panic!("the map must stay non-resident"),
+    }
+    vol.close_clean().expect("clean unmount");
+
+    let after = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(after.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // A stray bit in the cluster stream is a finding, and the map repair clears it there too.
+    let stray = capacity - 1; // far above anything this image has used
+    let mut lying = after.clone();
+    lying[(map_at + stray / 8) as usize] |= 1u8 << (stray % 8);
+    let codes: Vec<u32> = verify::verify_device(Arc::new(MemDevice::new(lying.clone())))
+        .iter()
+        .map(|f| f.code)
+        .collect();
+    assert_eq!(codes, vec![verify::MFT_BITMAP_MISMATCH], "{codes:?}");
+
+    let dev = Arc::new(MemDevice::new(lying));
+    let wal2 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal2).expect("open rw");
+    let report = repair::repair_mft_bitmap(&vol).expect("repair runs");
+    assert!(report.refused.is_none(), "{:?}", report.refused);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].slot, stray);
+    assert!(!report.changes[0].now_used);
+    assert!(
+        report.findings_after.is_empty(),
+        "{:?}",
+        report.findings_after
+    );
+    vol.close_clean().expect("clean unmount");
+
+    let fixed = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(fixed)));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}

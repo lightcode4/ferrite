@@ -1163,8 +1163,38 @@ impl<'a> Writer<'a> {
 
         // 0. Record 0 carries `$MFT`'s own `$BITMAP`. Any transaction that claims or releases a
         //    record rewrites it here, together with its `$MFTMirr` copy, so the two never diverge.
+        let record0 = self.vol.record(0)?;
+        let map = record0.attr(ATTR_BITMAP)?;
+        let map_in_clusters = map
+            .as_ref()
+            .is_some_and(|a| matches!(a.value, crate::attr::Value::NonResident(_)));
+        let mut map_cluster_write: Option<(Vec<DataRun>, Vec<u8>)> = None;
         let mft0 = if plan.mft0.is_none() && plan.mft_bits.is_empty() {
             None
+        } else if map_in_clusters {
+            // Large table: the map is a cluster stream, so the deltas are applied to that stream
+            // and record 0 is only rewritten when the transaction itself grew `$MFT`.
+            if !plan.mft_bits.is_empty() {
+                let attr = map.as_ref().ok_or(Error::Corrupt("$MFT has no $BITMAP"))?;
+                let runs = match &attr.value {
+                    crate::attr::Value::NonResident(nr) => nr.runs.clone(),
+                    _ => Vec::new(),
+                };
+                let mut bytes = self.vol.attr_bytes(attr)?;
+                for (n, in_use) in &plan.mft_bits {
+                    let Some(byte) = bytes.get_mut((n / 8) as usize) else {
+                        continue;
+                    };
+                    let mask = 1u8 << (n % 8);
+                    if *in_use {
+                        *byte |= mask;
+                    } else {
+                        *byte &= !mask;
+                    }
+                }
+                map_cluster_write = Some((runs, bytes));
+            }
+            plan.mft0.clone()
         } else {
             let base = match plan.mft0.clone() {
                 Some(raw) => raw,
@@ -1178,6 +1208,21 @@ impl<'a> Writer<'a> {
         if let Some(raw) = &mft0 {
             txn.write(self.vol.mft_record_offset(0)?, raw)?;
             txn.write(self.vol.mft_mirror_offset(), raw)?;
+        }
+        if let Some((runs, bytes)) = map_cluster_write {
+            let cs = self.vol.cluster_size() as u64;
+            let mut full = vec![0u8; runlist::total_clusters(&runs) as usize * cs as usize];
+            let taken = full.len().min(bytes.len());
+            full[..taken].copy_from_slice(&bytes[..taken]);
+            for r in &runs {
+                let Some(lcn) = r.lcn else { continue };
+                let start = r.vcn * cs;
+                let end = ((r.vcn + r.length) * cs).min(full.len() as u64);
+                if start >= end {
+                    continue;
+                }
+                txn.write(lcn * cs, &full[start as usize..end as usize])?;
+            }
         }
 
         // 1. Clusters for the new content, then the bitmap that blesses them.
@@ -1946,12 +1991,8 @@ impl<'a> Writer<'a> {
         let Some(attr) = rec.attr(ATTR_BITMAP)? else {
             return Ok(Vec::new());
         };
-        let bytes = match &attr.value {
-            crate::attr::Value::Resident(v) => *v,
-            crate::attr::Value::NonResident(_) => {
-                return Err(Error::Corrupt("$MFT $BITMAP must be resident"));
-            }
-        };
+        // Resident on a small table, in clusters on a large one (F-223); `attr_bytes` reads both.
+        let bytes = self.vol.attr_bytes(&attr)?;
         let capacity = self.vol.info()?.record_capacity;
         let covered = capacity.min(bytes.len() as u64 * 8);
         let mut out = Vec::with_capacity(covered as usize);

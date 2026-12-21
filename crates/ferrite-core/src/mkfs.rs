@@ -28,6 +28,9 @@ pub const FIXTURE_FILETIME: u64 = 133_000_000_000_000_000;
 /// Soft cap on entries per index block; the real limit is bytes (`split_children`).
 const ENTRIES_PER_BLOCK: usize = 40;
 
+/// The most a resident `$MFT` map may be; past this the map lives in clusters.
+const RESIDENT_MAP_LIMIT: usize = 480;
+
 #[derive(Debug, Clone)]
 pub struct Node {
     pub name: String,
@@ -366,6 +369,22 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         None
     };
 
+    // `$MFT` names its own slots in `$BITMAP`, one bit per record. Windows and chkdsk read it, and
+    // it is the record allocator the write path consults before scanning records. A table too large
+    // for a resident value keeps its map in clusters instead (F-223).
+    let mft_map_bytes = total_records.div_ceil(8) as usize;
+    let mut mft_bitmap = vec![0u8; mft_map_bytes];
+    for n in 0..16 + user_records {
+        mft_bitmap[(n / 8) as usize] |= 1 << (n % 8);
+    }
+    let mft_map_runs: Option<(u64, u64)> = if mft_map_bytes > RESIDENT_MAP_LIMIT {
+        let clusters = (mft_map_bytes as u64).div_ceil(cs);
+        let lcn = alloc(clusters, &mut used, &mut next_free)?;
+        Some((lcn, clusters))
+    } else {
+        None
+    };
+
     // 4. Build records.
     let upcase = UpCase::synthesize();
     let upcase_bytes_vec = upcase.to_bytes();
@@ -378,14 +397,6 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         mirr_lcn,
         0x4665_7272_6974_6501,
     );
-
-    // `$MFT` names its own slots in `$BITMAP`, one bit per record. Windows and chkdsk read it, and
-    // it is the record allocator the write path consults before scanning records.
-    let mft_bitmap_bytes = ((total_records.div_ceil(8)) as usize).min(480);
-    let mut mft_bitmap = vec![0u8; mft_bitmap_bytes];
-    for n in 0..(16 + user_records).min(mft_bitmap_bytes as u64 * 8) {
-        mft_bitmap[(n / 8) as usize] |= 1 << (n % 8);
-    }
 
     let mut records: Vec<Vec<u8>> = Vec::with_capacity(total_records as usize);
     // 0..15: system records.
@@ -411,7 +422,17 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
                 ATTR_DATA,
                 false,
             ),
-            attr_resident(ATTR_BITMAP, 0, &mft_bitmap),
+            match mft_map_runs {
+                Some((lcn, clusters)) => data_nonresident(
+                    &[(Some(lcn), clusters)],
+                    clusters * cs,
+                    mft_map_bytes as u64,
+                    mft_map_bytes as u64,
+                    ATTR_BITMAP,
+                    false,
+                ),
+                None => attr_resident(ATTR_BITMAP, 0, &mft_bitmap),
+            },
         ],
     )?);
     records.push(system_record(
@@ -659,6 +680,9 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     }
     put(upcase_lcn * cs, &upcase_bytes_vec)?;
     put(bitmap_lcn * cs, &bitmap)?;
+    if let Some((lcn, _)) = mft_map_runs {
+        put(lcn * cs, &mft_bitmap)?;
+    }
 
     // File data.
     for plan in plans.iter() {

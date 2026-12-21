@@ -236,16 +236,24 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
         report.refused = Some("refusing to repair: $MFT has no $BITMAP".to_string());
         return Ok(report);
     };
-    let current = match &attr.value {
-        Value::Resident(v) => v.to_vec(),
-        Value::NonResident(_) => {
-            report.refused = Some("refusing to repair: $MFT's $BITMAP is not resident".to_string());
-            return Ok(report);
+    // Resident on a small table, in clusters on a large one (F-223). Either way the value is the
+    // same bit array; only where it is written differs.
+    let in_clusters = match &attr.value {
+        Value::Resident(v) => {
+            let _ = v;
+            None
         }
+        Value::NonResident(nr) => Some(nr.runs.clone()),
     };
+    let current = vol.attr_bytes(&attr)?;
 
     // What the records say. An unreadable record is a record-layer defect: refuse, do not guess.
-    let covered = (capacity.div_ceil(8) as usize).min(MFT_BITMAP_BYTES);
+    let ceiling = if in_clusters.is_some() {
+        current.len()
+    } else {
+        MFT_BITMAP_BYTES
+    };
+    let covered = (capacity.div_ceil(8) as usize).min(ceiling);
     let mut want = vec![0u8; covered];
     for n in 0..covered as u64 * 8 {
         // An empty slot is not damage: a record that does not start with the `FILE` magic has
@@ -274,7 +282,7 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
     }
 
     let mut value = current.clone();
-    value.resize(covered.max(value.len().min(MFT_BITMAP_BYTES)), 0);
+    value.resize(covered.max(value.len().min(ceiling)), 0);
     for (i, byte) in want.iter().enumerate() {
         value[i] = *byte;
     }
@@ -297,17 +305,37 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
         return Ok(report);
     }
 
-    // One transaction: record 0 and its mirror, or neither.
-    let mut raw = vol.mft_record_raw(0)?;
-    let usa_off = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-    let usn = u16::from_le_bytes([raw[usa_off], raw[usa_off + 1]]);
-    crate::mft::Record::unfix(&mut raw, vol.sector_size())?;
-    replace_attr(&mut raw, ATTR_BITMAP, &resident_attr(ATTR_BITMAP, &value))?;
-    crate::mft::Record::protect(&mut raw, vol.sector_size(), usn)?;
-
+    // One transaction: the whole map, or neither copy of it.
     let mut txn = vol.txn()?;
-    txn.write(vol.mft_record_offset(0)?, &raw)?;
-    txn.write(vol.mft_mirror_offset(), &raw)?;
+    match &in_clusters {
+        Some(runs) => {
+            // The value keeps its own length, so the run list does not move: only its bytes change.
+            let cs = vol.cluster_size() as u64;
+            let mut full = vec![0u8; runlist::total_clusters(runs) as usize * cs as usize];
+            let taken = full.len().min(value.len());
+            full[..taken].copy_from_slice(&value[..taken]);
+            for r in runs {
+                let Some(lcn) = r.lcn else { continue };
+                let start = r.vcn * cs;
+                let end = ((r.vcn + r.length) * cs).min(full.len() as u64);
+                if start >= end {
+                    continue;
+                }
+                txn.write(lcn * cs, &full[start as usize..end as usize])?;
+            }
+        }
+        None => {
+            let mut raw = vol.mft_record_raw(0)?;
+            let usa_off = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+            let usn = u16::from_le_bytes([raw[usa_off], raw[usa_off + 1]]);
+            crate::mft::Record::unfix(&mut raw, vol.sector_size())?;
+            replace_attr(&mut raw, ATTR_BITMAP, &resident_attr(ATTR_BITMAP, &value))?;
+            crate::mft::Record::protect(&mut raw, vol.sector_size(), usn)?;
+            txn.write(vol.mft_record_offset(0)?, &raw)?;
+            // The mirror keeps records 0–3 verbatim, so record 0's twin moves with it.
+            txn.write(vol.mft_mirror_offset(), &raw)?;
+        }
+    }
     txn.commit()?;
 
     for f in verify::verify_deep(vol) {

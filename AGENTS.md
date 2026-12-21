@@ -184,8 +184,10 @@ that is not its block's last key.
 `$Bitmap` is for clusters: `Writer::free_record` takes the first clear bit (checking the record itself
 first, because a bitmap can lie), every transaction that claims or releases a slot records the change in
 `Plan::mft_bits`, and `commit` folds them into record 0 and its `$MFTMirr` copy in the same commit. The
-map is resident, so it speaks for at most `MFT_BITMAP_BYTES * 8` = 3,840 slots; past that the record scan
-covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
+map is resident on a table of up to 3,840 slots (`MFT_BITMAP_BYTES * 8`); a larger table keeps the same
+bit array in a cluster stream owned by record 0 (F-223), so `attr_bytes` reads both forms and the write
+path applies its deltas wherever the value lives — one transaction either way. Past whatever the map
+covers, the record scan still covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
 `ferrite repair --mft-bitmap` (F-221) rebuilds the map from the records — but only the map: any other
 finding makes it refuse with zero writes, because a map derived from broken records would bless the
 damage. A slot whose record lacks the `FILE` magic is empty, not corrupt.
