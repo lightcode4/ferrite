@@ -13,6 +13,8 @@ pub enum Error {
     NotFound,
     /// Expected a directory, got a file (or the reverse).
     NotDir,
+    /// `rmdir` on a directory that still has entries (F-240).
+    NotEmpty,
     /// Caller supplied something invalid (name, size, geometry).
     InvalidArg(String),
     /// Volume is mounted read-only.
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
             Error::Corrupt(code) => write!(f, "corrupt volume: {code}"),
             Error::NotFound => write!(f, "not found"),
             Error::NotDir => write!(f, "not a directory"),
+            Error::NotEmpty => write!(f, "directory is not empty"),
             Error::InvalidArg(m) => write!(f, "invalid argument: {m}"),
             Error::ReadOnly => write!(f, "volume is read-only"),
             Error::NoSpace => write!(f, "no space left on the volume"),
@@ -61,15 +64,16 @@ impl Error {
     pub fn errno(&self) -> i32 {
         match self {
             Error::Io(e) => e.raw_os_error().unwrap_or(5),
-            Error::Corrupt(_) => 5,      // EIO
-            Error::NotFound => 2,        // ENOENT
-            Error::NotDir => 20,         // ENOTDIR
-            Error::InvalidArg(_) => 22,  // EINVAL
-            Error::ReadOnly => 30,       // EROFS
-            Error::NoSpace => 28,        // ENOSPC
-            Error::Unsupported(_) => 45, // EOPNOTSUPP
-            Error::Refused(_) => 16,     // EBUSY
-            Error::Fault { .. } => 5,    // EIO
+            Error::Corrupt(_) => 5,       // EIO
+            Error::NotFound => 2,         // ENOENT
+            Error::NotDir => 20,          // ENOTDIR
+            Error::NotEmpty => 66,        // ENOTEMPTY (macOS and Linux agree)
+            Error::InvalidArg(_) => 22,   // EINVAL
+            Error::ReadOnly => 30,        // EROFS
+            Error::NoSpace => 28,         // ENOSPC
+            Error::Unsupported(_) => 102, // EOPNOTSUPP on macOS
+            Error::Refused(_) => 16,      // EBUSY
+            Error::Fault { .. } => 5,     // EIO
         }
     }
 }

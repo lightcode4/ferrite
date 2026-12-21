@@ -271,6 +271,18 @@ impl Volume {
         crate::write::Writer::new(self).create_files_in(dir_path, files)
     }
 
+    /// Delete an empty directory (F-240). A non-empty one is `NotEmpty`, the way `rmdir` is.
+    pub fn remove_dir(&self, path: &str) -> Result<()> {
+        let entry = self.lookup(path)?;
+        if !entry.is_dir {
+            return Err(Error::NotDir);
+        }
+        if !self.list(path)?.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        self.remove_tree(path).map(|_| ())
+    }
+
     /// Delete a directory and everything under it in one transaction (F-212).
     pub fn remove_tree(&self, path: &str) -> Result<u64> {
         crate::write::Writer::new(self).remove_tree(path)

@@ -50,7 +50,7 @@ fn exit_code_for(e: &Error) -> u8 {
         Error::NotFound => EXIT_NOT_FOUND,
         // Out of room is its own answer: not a usage mistake and nothing was changed.
         Error::NoSpace => EXIT_NO_SPACE,
-        Error::InvalidArg(_) | Error::NotDir => EXIT_USAGE,
+        Error::InvalidArg(_) | Error::NotDir | Error::NotEmpty => EXIT_USAGE,
         Error::ReadOnly => EXIT_PERMISSION,
         Error::Unsupported(_) | Error::Corrupt(_) | Error::Refused(_) | Error::Fault { .. } => {
             EXIT_REFUSED

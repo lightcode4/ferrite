@@ -248,6 +248,82 @@ pub unsafe extern "C" fn frt_write(
     }
 }
 
+/// Create a directory at `path`.
+///
+/// # Safety
+/// `h` must be a live writable handle and `path` a NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_mkdir(h: *mut FrtVolume, path: *const c_char) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    let Some(path) = (unsafe { c_str(path) }) else {
+        return 22;
+    };
+    let (parent, name) = match path.rsplit_once('/') {
+        Some(("", n)) => ("/".to_string(), n.to_string()),
+        Some((p, n)) => (p.to_string(), n.to_string()),
+        None => return 22,
+    };
+    match vol.vol.create_dir(&parent, &name) {
+        Ok(_) => 0,
+        Err(e) => errno_of(&e),
+    }
+}
+
+/// Remove `path`; `recursive != 0` removes a whole tree.
+///
+/// # Safety
+/// `h` must be a live writable handle and `path` a NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_unlink(h: *mut FrtVolume, path: *const c_char, recursive: i32) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    let Some(path) = (unsafe { c_str(path) }) else {
+        return 22;
+    };
+    let is_dir = match vol.vol.lookup(path) {
+        Ok(e) => e.is_dir,
+        Err(e) => return errno_of(&e),
+    };
+    let result = if is_dir {
+        if recursive != 0 {
+            vol.vol.remove_tree(path).map(|_| ())
+        } else {
+            vol.vol.remove_dir(path)
+        }
+    } else {
+        vol.vol.unlink(path)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => errno_of(&e),
+    }
+}
+
+/// Rename or move `from` to `to`, replacing an existing file at the destination.
+///
+/// # Safety
+/// `h` must be a live writable handle and both paths NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_rename(
+    h: *mut FrtVolume,
+    from: *const c_char,
+    to: *const c_char,
+) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    let (Some(from), Some(to)) = (unsafe { c_str(from) }, unsafe { c_str(to) }) else {
+        return 22;
+    };
+    match vol.vol.rename(from, to) {
+        Ok(()) => 0,
+        Err(e) => errno_of(&e),
+    }
+}
+
 /// Free a string from `frt_list`.
 ///
 /// # Safety
