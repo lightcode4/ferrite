@@ -324,6 +324,69 @@ pub unsafe extern "C" fn frt_rename(
     }
 }
 
+/// Read one batch of a directory: at most `max` entries starting at `cookie_in`, written to
+/// `out_json` as `[{"name":…,"dir":…,"size":…,"record":…}, …]`, with `*out_cookie` set to the
+/// cookie that resumes after the batch (F-241).
+///
+/// Stateless on purpose: the caller keeps the cookie, so an interrupted enumeration costs nothing
+/// and a stale cookie is a new read rather than a dangling handle. An empty batch means the
+/// directory ended, and the cookie does not move.
+///
+/// # Safety
+/// `h` must be a live handle, `path` a C string, and the three out parameters writable; free the
+/// JSON with `frt_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_readdir(
+    h: *mut FrtVolume,
+    path: *const c_char,
+    cookie_in: u64,
+    max: usize,
+    out_json: *mut *mut c_char,
+    out_cookie: *mut u64,
+) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    if out_json.is_null() || out_cookie.is_null() {
+        return 22;
+    }
+    let Some(path) = (unsafe { c_str(path) }) else {
+        return 22;
+    };
+    let mut cursor = match vol.vol.open_dir(path) {
+        Ok(c) => c,
+        Err(e) => return errno_of(&e),
+    };
+    cursor.seek(cookie_in);
+    let batch = cursor.next_batch(max.max(1));
+    let cookie = cursor.cookie();
+    let mut out = String::from("[");
+    for (i, e) in batch.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"dir\":{},\"size\":{},\"record\":{}}}",
+            escape(&e.name),
+            e.is_dir,
+            e.size,
+            e.record
+        ));
+    }
+    out.push(']');
+    match CString::new(out) {
+        Ok(text) => {
+            // SAFETY: both pointers were checked; ownership of the string passes to the caller.
+            unsafe {
+                *out_json = text.into_raw();
+                *out_cookie = cookie;
+            }
+            0
+        }
+        Err(_) => 22,
+    }
+}
+
 /// Free a string from `frt_list`.
 ///
 /// # Safety
