@@ -1054,3 +1054,115 @@ fn t_230_four_kn_records() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-231 / F-231: a cluster of zeros is a hole — a file that stores zeros costs no clusters, keeps
+/// its size, and reads back as zeros, in a run list whose sparse run is real.
+#[test]
+fn t_231_zeros_cost_no_clusters() {
+    let opts = ImageOptions {
+        size_bytes: 64 << 20,
+        cluster_size: 4096,
+        tree: vec![],
+        ..ImageOptions::default()
+    };
+    let img = mkfs::build(&opts).expect("image");
+    let dir = wal_dir("t231");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dev = Arc::new(MemDevice::new(img));
+
+    let cs = 4096u64;
+    let used = |dev: &Arc<MemDevice>| -> u64 {
+        let vol = Volume::open(dev.clone()).expect("open");
+        vol.bitmap_stream()
+            .expect("bitmap")
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    };
+    let runs_of = |dev: &Arc<MemDevice>, path: &str| -> Vec<ferrite_core::runlist::DataRun> {
+        let vol = Volume::open(dev.clone()).expect("open");
+        let rec = vol.lookup(path).expect("lookup").record;
+        let r = vol.record(rec).expect("record");
+        match r.attr(0x80).expect("attr").expect("data").value {
+            ferrite_core::attr::Value::NonResident(nr) => nr.runs.to_vec(),
+            ferrite_core::attr::Value::Resident(_) => Vec::new(),
+        }
+    };
+
+    let before = used(&dev);
+    let zeros = vec![0u8; 8 << 20];
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        vol.create_file("/", "holes.bin", &zeros).expect("create");
+        vol.close_clean().expect("unmount");
+    }
+    let after = used(&dev);
+    assert!(
+        after <= before + 2,
+        "an 8 MiB file of zeros grew the bitmap by {} clusters",
+        after - before
+    );
+
+    let runs = runs_of(&dev, "/holes.bin");
+    assert!(!runs.is_empty(), "the file needs a run list");
+    assert!(
+        runs.iter().all(|r| r.lcn.is_none()),
+        "every cluster of a zero file is a hole: {runs:?}"
+    );
+    assert_eq!(runs.iter().map(|r| r.length).sum::<u64>(), (8 << 20) / cs);
+
+    let vol = Volume::open(dev.clone()).expect("ro");
+    assert_eq!(vol.read_file("/holes.bin").expect("read"), zeros);
+
+    // A file with a real tail keeps one allocated cluster and one hole in front of it.
+    let mut mixed = vec![0u8; 4 * cs as usize];
+    mixed.extend_from_slice(&[0xABu8; 4096]);
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        vol.create_file("/", "mixed.bin", &mixed).expect("create");
+        vol.close_clean().expect("unmount");
+    }
+    let runs = runs_of(&dev, "/mixed.bin");
+    assert_eq!(
+        runs.iter().filter(|r| r.lcn.is_some()).count(),
+        1,
+        "{runs:?}"
+    );
+    assert_eq!(runs.first().and_then(|r| r.lcn), None, "{runs:?}");
+    let vol = Volume::open(dev.clone()).expect("ro");
+    assert_eq!(vol.read_file("/mixed.bin").expect("read"), mixed);
+
+    // Writing into a hole materialises exactly the clusters it touches.
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        Writer::new(&vol)
+            .overwrite_at("/holes.bin", cs, &[0xCDu8; 4096])
+            .expect("overwrite into a hole");
+        vol.close_clean().expect("unmount");
+    }
+    let runs = runs_of(&dev, "/holes.bin");
+    assert_eq!(
+        runs.iter().filter(|r| r.lcn.is_some()).count(),
+        1,
+        "{runs:?}"
+    );
+    let vol = Volume::open(dev.clone()).expect("ro");
+    let mut expect = zeros.clone();
+    expect[cs as usize..(2 * cs) as usize].fill(0xCD);
+    assert_eq!(vol.read_file("/holes.bin").expect("read"), expect);
+
+    let findings = ferrite_core::verify::verify_device(dev.clone());
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    drop(vol);
+    let _ = std::fs::remove_dir_all(&dir);
+}

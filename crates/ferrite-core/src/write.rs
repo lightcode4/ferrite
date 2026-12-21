@@ -1350,20 +1350,55 @@ impl<'a> Writer<'a> {
 
         let cs = alloc.cluster_size() as u64;
         let clusters = (content.len() as u64).div_ceil(cs);
-        let runs = alloc.alloc(clusters)?;
-        // Stage the bytes cluster by cluster so the content is durable in the same transaction.
-        for run in &runs {
-            let lcn = run.lcn.expect("allocator never returns sparse runs");
-            let start = run.vcn * cs;
-            let end = ((run.vcn + run.length) * cs).min(content.len() as u64);
-            let mut chunk = vec![0u8; (run.length * cs) as usize];
-            if start < content.len() as u64 {
-                chunk[..(end - start) as usize]
-                    .copy_from_slice(&content[start as usize..end as usize]);
-            }
-            plan.writes.push((lcn * cs, chunk));
+        // A cluster of zeros is a hole: a sparse run reads back as zeros, costs no cluster and shows
+        // up in no bitmap, so a file that is mostly zeros occupies only what it actually stores.
+        let mut zero = Vec::with_capacity(clusters as usize);
+        for c in 0..clusters {
+            let start = (c * cs) as usize;
+            let end = (((c + 1) * cs) as usize).min(content.len());
+            zero.push(content[start..end].iter().all(|b| *b == 0));
         }
-        let alloc_size = clusters * cs;
+        let mut runs: Vec<DataRun> = Vec::new();
+        let mut allocated = 0u64;
+        let mut vcn = 0u64;
+        let mut c = 0u64;
+        while c < clusters {
+            let is_zero = zero[c as usize];
+            let mut length = 1u64;
+            while c + length < clusters && zero[(c + length) as usize] == is_zero {
+                length += 1;
+            }
+            if is_zero {
+                runs.push(DataRun {
+                    vcn,
+                    lcn: None,
+                    length,
+                });
+            } else {
+                // The allocator may split a request into several runs; keep their VCNs.
+                for run in alloc.alloc(length)? {
+                    let run_vcn = vcn + run.vcn;
+                    let lcn = run.lcn.expect("allocator never returns sparse runs");
+                    let start = run_vcn * cs;
+                    let end = ((run_vcn + run.length) * cs).min(content.len() as u64);
+                    let mut chunk = vec![0u8; (run.length * cs) as usize];
+                    if start < content.len() as u64 {
+                        chunk[..(end - start) as usize]
+                            .copy_from_slice(&content[start as usize..end as usize]);
+                    }
+                    plan.writes.push((lcn * cs, chunk));
+                    allocated += run.length;
+                    runs.push(DataRun {
+                        vcn: run_vcn,
+                        lcn: Some(lcn),
+                        length: run.length,
+                    });
+                }
+            }
+            c += length;
+            vcn += length;
+        }
+        let alloc_size = allocated * cs;
         Ok(nonresident_attr(
             &runs,
             alloc_size,
@@ -2456,8 +2491,15 @@ impl<'a> Writer<'a> {
                 break;
             }
             let hi = lo + cs;
-            let lcn = runlist::map_offset(&runs, cs as u32, lo)
-                .ok_or(Error::Corrupt("cluster outside the run list"))?;
+            let lcn = match runlist::map_offset(&runs, cs as u32, lo) {
+                Some(off) => off,
+                None => {
+                    // The cluster is a hole: a write has to give it storage of its own.
+                    allocate_at(&mut runs, lo / cs, &mut alloc)?;
+                    runlist::map_offset(&runs, cs as u32, lo)
+                        .ok_or(Error::Corrupt("cluster outside the run list"))?
+                }
+            };
             let slot = plan.writes.iter().position(|(off, _)| *off == lcn);
             let mut buf = match slot {
                 Some(i) => plan.writes[i].1.clone(),
@@ -2492,6 +2534,13 @@ impl<'a> Writer<'a> {
 
         let new_size = old_size.max(end);
         let new_init = old_init.max(end);
+        let alloc_size = runlist::total_clusters(&runs) * cs
+            - runs
+                .iter()
+                .filter(|r| r.lcn.is_none())
+                .map(|r| r.length)
+                .sum::<u64>()
+                * cs;
         let new_attr = nonresident_attr(&runs, alloc_size, new_size, new_init);
         let times = now_filetime();
         let mut fn_value = self.vol.attr_bytes(
@@ -2532,6 +2581,45 @@ impl<'a> Writer<'a> {
             plan,
         )
     }
+}
+
+/// Give the hole at `vcn` a cluster of its own, splitting the sparse run around it.
+fn allocate_at(runs: &mut Vec<DataRun>, vcn: u64, alloc: &mut Allocator) -> Result<()> {
+    let i = runs
+        .iter()
+        .position(|r| r.vcn <= vcn && vcn < r.end_vcn())
+        .ok_or(Error::Corrupt("cluster outside the run list"))?;
+    let hole = runs[i];
+    if hole.lcn.is_some() {
+        return Ok(());
+    }
+    let made = alloc.alloc(1)?;
+    let lcn = made
+        .first()
+        .and_then(|r| r.lcn)
+        .ok_or(Error::InvalidArg("volume is full".into()))?;
+    let mut split: Vec<DataRun> = Vec::with_capacity(3);
+    if vcn > hole.vcn {
+        split.push(DataRun {
+            vcn: hole.vcn,
+            lcn: None,
+            length: vcn - hole.vcn,
+        });
+    }
+    split.push(DataRun {
+        vcn,
+        lcn: Some(lcn),
+        length: 1,
+    });
+    if hole.end_vcn() > vcn + 1 {
+        split.push(DataRun {
+            vcn: vcn + 1,
+            lcn: None,
+            length: hole.end_vcn() - vcn - 1,
+        });
+    }
+    runs.splice(i..i + 1, split);
+    Ok(())
 }
 
 /// Append `more` runs to a run list, merging when the clusters happen to be adjacent.

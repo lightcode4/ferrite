@@ -33,6 +33,14 @@ shape by name instead of writing a volume that cannot be read. Nothing sizes a `
 block or a fixup array from a hard-coded 1024. A 4Kn volume has 4096-byte records *and* 4096-byte
 sectors; 4096-byte sectors with 1024-byte records is the one combination we reject outright.
 
+### 6.2d A cluster of zeros is a hole
+
+`build_data_attr` decides sparsity per cluster (F-231): a cluster whose bytes are all zero becomes a
+sparse run, which stores nothing and appears in no bitmap. The cluster-count arithmetic follows — the
+attribute's allocated size counts *stored* clusters, not mapped ones — and any write that lands in a
+hole must give it storage first (`allocate_at` splits the sparse run) instead of mapping a VCN and
+finding no LCN.
+
 ### 6.3 Host directories are copied literally
 
 `host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an
