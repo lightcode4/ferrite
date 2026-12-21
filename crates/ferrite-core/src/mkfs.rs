@@ -21,8 +21,6 @@ use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_READONLY};
 use crate::runlist;
 use crate::upcase::UpCase;
 
-const RECORD_SIZE: usize = 1024;
-const SECTOR_SIZE: usize = 512;
 /// Fixed timestamp for every fixture: 2026-01-01T00:00:00Z in FILETIME.
 pub const FIXTURE_FILETIME: u64 = 133_000_000_000_000_000;
 /// Soft cap on entries per index block; the real limit is bytes (`split_children`).
@@ -123,6 +121,10 @@ impl Node {
 pub struct ImageOptions {
     pub size_bytes: u64,
     pub cluster_size: u32,
+    /// Bytes per sector: 512 on most disks, 4096 on a 4Kn disk (F-230).
+    pub sector_size: u32,
+    /// `$MFT` record size: 1024 normally, 4096 on a 4Kn volume.
+    pub record_size: u32,
     pub label: String,
     pub dirty: bool,
     /// Give `$LogFile` real content, i.e. "Windows did not finish" (T-403 fixture).
@@ -138,6 +140,8 @@ impl Default for ImageOptions {
         Self {
             size_bytes: 32 * 1024 * 1024,
             cluster_size: 4096,
+            sector_size: 512,
+            record_size: 1024,
             label: "FerriteTest".to_string(),
             dirty: false,
             busy_logfile: false,
@@ -195,6 +199,14 @@ struct Plan {
     children: Vec<usize>,
 }
 
+/// The geometry every record and index block is cut with (F-230).
+#[derive(Clone, Copy)]
+struct Geo {
+    record: usize,
+    sector: usize,
+    block: usize,
+}
+
 pub fn build(opts: &ImageOptions) -> Result<Vec<u8>> {
     let mut image = vec![0u8; opts.size_bytes as usize];
     assemble(opts, &mut |off, bytes| {
@@ -224,9 +236,21 @@ pub fn build_sparse(path: impl AsRef<std::path::Path>, opts: &ImageOptions) -> R
 
 /// Lay out one volume image and send every region to `put`.
 fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
-    if opts.cluster_size < 512 || opts.cluster_size % 512 != 0 {
+    let sector = opts.sector_size as usize;
+    let rec = opts.record_size as usize;
+    if !matches!(sector, 512 | 1024 | 2048 | 4096) {
         return Err(Error::InvalidArg(
-            "cluster size must be a multiple of 512".into(),
+            "sector size must be 512, 1024, 2048 or 4096".into(),
+        ));
+    }
+    if !rec.is_power_of_two() || rec < sector || rec > 4096 {
+        return Err(Error::InvalidArg(
+            "record size must be a power of two, at least one sector, at most 4096".into(),
+        ));
+    }
+    if opts.cluster_size < 512 || opts.cluster_size as usize % sector != 0 {
+        return Err(Error::InvalidArg(
+            "cluster size must be a multiple of the sector size".into(),
         ));
     }
     if opts.size_bytes % opts.cluster_size as u64 != 0 {
@@ -241,7 +265,12 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             "image must be at least 64 clusters".into(),
         ));
     }
-    let sectors_per_cluster = opts.cluster_size / SECTOR_SIZE as u32;
+    let geo = Geo {
+        record: rec,
+        sector,
+        block: opts.cluster_size as usize,
+    };
+    let sectors_per_cluster = opts.cluster_size / sector as u32;
 
     // 1. Flatten the tree into numbered plans (record 16 onward; root is 5).
     let mut plans: Vec<Plan> = Vec::new();
@@ -251,9 +280,9 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
 
     let user_records = plans.len() as u64;
     let total_records = 16 + user_records.max(opts.mft_records);
-    let mft_bytes = total_records * RECORD_SIZE as u64;
+    let mft_bytes = total_records * rec as u64;
     let mft_clusters = mft_bytes.div_ceil(cs).max(1);
-    let mirr_clusters = (4 * RECORD_SIZE as u64).div_ceil(cs).max(1);
+    let mirr_clusters = (4 * rec as u64).div_ceil(cs).max(1);
     let upcase_bytes = crate::upcase::TABLE_BYTES as u64;
     let upcase_clusters = upcase_bytes.div_ceil(cs);
 
@@ -302,8 +331,8 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             continue;
         }
         let children: Vec<&Plan> = p.children.iter().map(|c| &plans[*c]).collect();
-        if !index_fits_inline(&children, opts.cluster_size, &upcase) {
-            block_plan.push((i, split_children(&children).len()));
+        if !index_fits_inline(&children, geo, &upcase) {
+            block_plan.push((i, split_children(&children, geo.block).len()));
         }
     }
 
@@ -361,8 +390,8 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
 
     // Root directory index blocks, if its children do not fit inline.
     let root_children_plans: Vec<&Plan> = plans.iter().filter(|p| p.parent == 5).collect();
-    let root_blocks_needed = !index_fits_inline(&root_children_plans, opts.cluster_size, &upcase);
-    let root_block_count = split_children(&root_children_plans).len();
+    let root_blocks_needed = !index_fits_inline(&root_children_plans, geo, &upcase);
+    let root_block_count = split_children(&root_children_plans, geo.block).len();
     let root_index_lcn = if root_blocks_needed {
         Some(alloc(root_block_count as u64, &mut used, &mut next_free)?)
     } else {
@@ -390,12 +419,13 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     let upcase_bytes_vec = upcase.to_bytes();
     let bitmap = build_bitmap(&used, total_clusters);
     let boot = crate::boot::BootSector::build(
-        SECTOR_SIZE as u16,
+        sector as u16,
         sectors_per_cluster as u8,
-        opts.size_bytes / SECTOR_SIZE as u64,
+        opts.size_bytes / sector as u64,
         mft_lcn,
         mirr_lcn,
         0x4665_7272_6974_6501,
+        -((rec.trailing_zeros()) as i8),
     );
 
     let mut records: Vec<Vec<u8>> = Vec::with_capacity(total_records as usize);
@@ -434,30 +464,24 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
                 None => attr_resident(ATTR_BITMAP, 0, &mft_bitmap),
             },
         ],
+        geo,
     )?);
     records.push(system_record(
         1,
         "$MFTMirr",
         vec![
             std_info(FILE_ATTR_ARCHIVE),
-            file_name(
-                5,
-                "$MFTMirr",
-                4 * RECORD_SIZE as u64,
-                4 * RECORD_SIZE as u64,
-                0,
-                &[],
-                false,
-            ),
+            file_name(5, "$MFTMirr", 4 * rec as u64, 4 * rec as u64, 0, &[], false),
             data_nonresident(
                 &[(Some(mirr_lcn), mirr_clusters)],
                 mirr_clusters * cs,
-                4 * RECORD_SIZE as u64,
-                4 * RECORD_SIZE as u64,
+                4 * rec as u64,
+                4 * rec as u64,
                 ATTR_DATA,
                 false,
             ),
         ],
+        geo,
     )?);
 
     let mut logfile_record = vec![
@@ -475,7 +499,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         )),
         None => logfile_record.push(data_resident(&[])),
     }
-    records.push(system_record(2, "$LogFile", logfile_record)?);
+    records.push(system_record(2, "$LogFile", logfile_record, geo)?);
 
     let mut vol_info = vec![0u8; 12];
     vol_info[0] = 3; // major
@@ -492,6 +516,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             attr_resident(ATTR_VOLUME_NAME, 0, &utf16_bytes(&opts.label)),
             attr_resident(ATTR_VOLUME_INFORMATION, 0, &vol_info),
         ],
+        geo,
     )?);
     records.push(system_record(
         4,
@@ -501,18 +526,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             file_name(5, "$AttrDef", 0, 0, 0, &[], false),
             data_resident(&attr_def_table()),
         ],
+        geo,
     )?);
 
     // Root directory (record 5).
     let mut root_attrs = vec![
         std_info(FILE_ATTR_DIRECTORY),
         file_name(5, ".", 0, 0, FILE_ATTR_DIRECTORY, &[], true),
-        index_root_for(
-            &root_children_plans,
-            root_index_lcn,
-            opts.cluster_size,
-            &upcase,
-        )?,
+        index_root_for(&root_children_plans, root_index_lcn, geo, &upcase)?,
     ];
     if let Some(lcn) = root_index_lcn {
         let bytes = root_block_count as u64 * cs;
@@ -525,7 +546,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             false,
         ));
     }
-    records.push(system_record(5, ".", root_attrs)?);
+    records.push(system_record(5, ".", root_attrs, geo)?);
 
     records.push(system_record(
         6,
@@ -551,6 +572,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
                 false,
             ),
         ],
+        geo,
     )?);
     records.push(system_record(
         7,
@@ -560,6 +582,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             file_name(5, "$Boot", cs, cs, 0, &[], false),
             data_nonresident(&[(Some(0), 1)], cs, cs, cs, ATTR_DATA, false),
         ],
+        geo,
     )?);
     records.push(system_record(
         8,
@@ -569,6 +592,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             file_name(5, "$BadClus", 0, 0, 0, &[], false),
             data_resident(&[]),
         ],
+        geo,
     )?);
     records.push(system_record(
         9,
@@ -578,6 +602,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             file_name(5, "$Secure", 0, 0, 0, &[], false),
             data_resident(&[]),
         ],
+        geo,
     )?);
     records.push(system_record(
         10,
@@ -594,6 +619,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
                 false,
             ),
         ],
+        geo,
     )?);
     records.push(system_record(
         11,
@@ -601,13 +627,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         vec![
             std_info(FILE_ATTR_DIRECTORY),
             file_name(5, "$Extend", 0, 0, FILE_ATTR_DIRECTORY, &[], true),
-            index_root_for(&[], None, opts.cluster_size, &upcase)?,
+            index_root_for(&[], None, geo, &upcase)?,
         ],
+        geo,
     )?);
 
     // 5. Records 12-15 are reserved in NTFS; user records must therefore start at index 16.
     for n in 12..16u64 {
-        records.push(build_record(n, 1, &[std_info(0)])?);
+        records.push(build_record(n, 1, &[std_info(0)], geo)?);
     }
 
     // 6. User records, in plan order (number - 16).
@@ -626,12 +653,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             ),
         ];
         if plan.is_dir {
-            attrs.push(index_root_for(
-                &children,
-                plan.index_lcn,
-                opts.cluster_size,
-                &upcase,
-            )?);
+            attrs.push(index_root_for(&children, plan.index_lcn, geo, &upcase)?);
             if let Some(lcn) = plan.index_lcn {
                 attrs.push(data_nonresident(
                     &[(Some(lcn), plan.index_blocks as u64)],
@@ -665,18 +687,19 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             plan.number,
             if plan.is_dir { 3 } else { 1 },
             &attrs,
+            geo,
         )?);
     }
 
     // 7. Assemble the image.
     put(0, &boot)?;
     let mft_off = mft_lcn * cs;
-    for (i, rec) in records.iter().enumerate() {
-        put(mft_off + i as u64 * RECORD_SIZE as u64, rec)?;
+    for (i, record) in records.iter().enumerate() {
+        put(mft_off + i as u64 * rec as u64, record)?;
     }
     let mirr_off = mirr_lcn * cs;
-    for (i, rec) in records.iter().take(4).enumerate() {
-        put(mirr_off + i as u64 * RECORD_SIZE as u64, rec)?;
+    for (i, record) in records.iter().take(4).enumerate() {
+        put(mirr_off + i as u64 * rec as u64, record)?;
     }
     put(upcase_lcn * cs, &upcase_bytes_vec)?;
     put(bitmap_lcn * cs, &bitmap)?;
@@ -704,7 +727,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
 
     // Directory index blocks (root first, then every directory that needed allocation).
     if let Some(lcn) = root_index_lcn {
-        let blocks = build_blocks(&root_children_plans, root_block_count, &upcase)?;
+        let blocks = build_blocks(&root_children_plans, root_block_count, &upcase, geo)?;
         for (i, block) in blocks.iter().enumerate() {
             put(lcn * cs + i as u64 * cs, block)?;
         }
@@ -714,7 +737,7 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
             continue;
         }
         let children: Vec<&Plan> = plans[i].children.iter().map(|c| &plans[*c]).collect();
-        let blocks = build_blocks(&children, plans[i].index_blocks, &upcase)?;
+        let blocks = build_blocks(&children, plans[i].index_blocks, &upcase, geo)?;
         let base = plans[i].index_lcn.unwrap_or(0);
         for (b, block) in blocks.iter().enumerate() {
             put(base * cs + b as u64 * cs, block)?;
@@ -761,20 +784,25 @@ fn entry_bytes(plan: &Plan) -> usize {
 
 /// Build the real index root and see whether the record still fits. Exact beats estimated:
 /// an optimistic budget here is what produces "attributes overflow" at write time.
-fn index_fits_inline(children: &[&Plan], cluster_size: u32, upcase: &UpCase) -> bool {
-    let Ok(root) = index_root_for(children, None, cluster_size, upcase) else {
+fn index_fits_inline(children: &[&Plan], geo: Geo, upcase: &UpCase) -> bool {
+    let Ok(root) = index_root_for(children, None, geo, upcase) else {
         return false;
     };
     let attrs = std_info(FILE_ATTR_DIRECTORY).len()
         + file_name(5, ".", 0, 0, FILE_ATTR_DIRECTORY, &[], true).len()
         + root.len();
-    0x38 + attrs + 4 <= RECORD_SIZE
+    0x38 + attrs + 4 <= geo.record
 }
 
-fn build_blocks(children: &[&Plan], blocks: usize, upcase: &UpCase) -> Result<Vec<Vec<u8>>> {
+fn build_blocks(
+    children: &[&Plan],
+    blocks: usize,
+    upcase: &UpCase,
+    geo: Geo,
+) -> Result<Vec<Vec<u8>>> {
     let mut sorted: Vec<&Plan> = children.to_vec();
     sorted.sort_by(|a, b| upcase.cmp_name(&utf16_units(&a.name), &utf16_units(&b.name)));
-    let mut chunks = split_children(&sorted);
+    let mut chunks = split_children(&sorted, geo.block);
     let blocks = blocks.max(1);
     while chunks.len() > blocks {
         // Overflow into the last block rather than failing: block layout is an optimisation.
@@ -793,20 +821,20 @@ fn build_blocks(children: &[&Plan], blocks: usize, upcase: &UpCase) -> Result<Ve
         } else {
             None
         };
-        out.push(build_indx_block(i as u64, chunk, next_vcn)?);
+        out.push(build_indx_block(i as u64, chunk, next_vcn, geo)?);
     }
     Ok(out)
 }
 
 /// Pack entries into blocks by bytes, not by count: an index block is 4 KiB of `$FILE_NAME` keys.
-fn split_children<'a>(children: &[&'a Plan]) -> Vec<Vec<&'a Plan>> {
-    const BLOCK_CAPACITY: usize = RECORD_SIZE * 4 - 0x40;
+fn split_children<'a>(children: &[&'a Plan], block: usize) -> Vec<Vec<&'a Plan>> {
+    let block_capacity = block - 0x40;
     let mut out: Vec<Vec<&Plan>> = Vec::new();
     let mut cur: Vec<&Plan> = Vec::new();
     let mut bytes = 0usize;
     for c in children {
         let e = entry_bytes(c);
-        if !cur.is_empty() && (bytes + e + 16 > BLOCK_CAPACITY || cur.len() >= ENTRIES_PER_BLOCK) {
+        if !cur.is_empty() && (bytes + e + 16 > block_capacity || cur.len() >= ENTRIES_PER_BLOCK) {
             out.push(std::mem::take(&mut cur));
             bytes = 0;
         }
@@ -845,11 +873,11 @@ fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
-fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; RECORD_SIZE];
+fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>], geo: Geo) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; geo.record];
     buf[0..4].copy_from_slice(b"FILE");
     let usa_off = 0x30usize;
-    let usa_count = 1 + RECORD_SIZE / SECTOR_SIZE;
+    let usa_count = 1 + geo.record / geo.sector;
     buf[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
     buf[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
     buf[0x10..0x12].copy_from_slice(&1u16.to_le_bytes()); // sequence
@@ -857,9 +885,9 @@ fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut off = 0x38usize;
     buf[0x14..0x16].copy_from_slice(&(off as u16).to_le_bytes());
     buf[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
-    buf[0x1C..0x20].copy_from_slice(&(RECORD_SIZE as u32).to_le_bytes());
+    buf[0x1C..0x20].copy_from_slice(&(geo.record as u32).to_le_bytes());
     for a in attrs {
-        if off + a.len() > RECORD_SIZE - 8 {
+        if off + a.len() > geo.record - 8 {
             return Err(Error::InvalidArg(format!(
                 "record {number} attributes overflow"
             )));
@@ -876,7 +904,7 @@ fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
     let usn = 1u16.to_le_bytes();
     buf[usa_off..usa_off + 2].copy_from_slice(&usn);
     for i in 1..usa_count {
-        let end = i * SECTOR_SIZE;
+        let end = i * geo.sector;
         let saved = [buf[end - 2], buf[end - 1]];
         buf[usa_off + i * 2] = saved[0];
         buf[usa_off + i * 2 + 1] = saved[1];
@@ -885,13 +913,13 @@ fn build_record(number: u64, flags: u16, attrs: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn system_record(number: u64, name: &str, attrs: Vec<Vec<u8>>) -> Result<Vec<u8>> {
+fn system_record(number: u64, name: &str, attrs: Vec<Vec<u8>>, geo: Geo) -> Result<Vec<u8>> {
     let flags = if matches!(name, "." | "$Extend") {
         3
     } else {
         1
     };
-    build_record(number, flags, &attrs)
+    build_record(number, flags, &attrs, geo)
 }
 
 fn attr_resident(type_code: u32, id: u16, value: &[u8]) -> Vec<u8> {
@@ -1044,7 +1072,7 @@ fn last_entry_bytes(child_vcn: Option<u64>) -> Vec<u8> {
 fn index_root_for(
     children: &[&Plan],
     index_lcn: Option<u64>,
-    cluster_size: u32,
+    geo: Geo,
     upcase: &UpCase,
 ) -> Result<Vec<u8>> {
     let mut sorted: Vec<&Plan> = children.to_vec();
@@ -1063,7 +1091,7 @@ fn index_root_for(
     let mut v = vec![0u8; 0x20];
     v[0x00..0x04].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
     v[0x04..0x08].copy_from_slice(&1u32.to_le_bytes()); // COLLATION_FILE_NAME
-    v[0x08..0x0C].copy_from_slice(&cluster_size.to_le_bytes());
+    v[0x08..0x0C].copy_from_slice(&(geo.block as u32).to_le_bytes());
     v[0x0C] = 1; // clusters per index block
     // Index header at 0x10: entries_offset (relative to 0x10), index_length, alloc_size, flags.
     v[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
@@ -1074,11 +1102,16 @@ fn index_root_for(
     Ok(attr_resident(ATTR_INDEX_ROOT, 0, &v))
 }
 
-fn build_indx_block(vcn: u64, children: &[&Plan], next_vcn: Option<u64>) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; RECORD_SIZE * 4];
+fn build_indx_block(
+    vcn: u64,
+    children: &[&Plan],
+    next_vcn: Option<u64>,
+    geo: Geo,
+) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; geo.block];
     buf[0..4].copy_from_slice(b"INDX");
     let usa_off = 0x28usize;
-    let usa_count = 1 + buf.len() / SECTOR_SIZE;
+    let usa_count = 1 + buf.len() / geo.sector;
     buf[4..6].copy_from_slice(&(usa_off as u16).to_le_bytes());
     buf[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
     buf[0x10..0x18].copy_from_slice(&vcn.to_le_bytes());
@@ -1104,7 +1137,7 @@ fn build_indx_block(vcn: u64, children: &[&Plan], next_vcn: Option<u64>) -> Resu
     let usn = 1u16.to_le_bytes();
     buf[usa_off..usa_off + 2].copy_from_slice(&usn);
     for i in 1..usa_count {
-        let end = i * SECTOR_SIZE;
+        let end = i * geo.sector;
         let saved = [buf[end - 2], buf[end - 1]];
         buf[usa_off + i * 2] = saved[0];
         buf[usa_off + i * 2 + 1] = saved[1];

@@ -974,3 +974,83 @@ fn t_309_geometry_matrix() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// T-230 / F-230: a 4Kn volume — 4096-byte sectors, 4096-byte FILE records — mounts, writes and
+/// verifies like any other, which is what the record-size check in F-309 was waiting for.
+#[test]
+fn t_230_four_kn_records() {
+    let opts = ImageOptions {
+        size_bytes: 16 << 20,
+        cluster_size: 4096,
+        sector_size: 4096,
+        record_size: 4096,
+        tree: vec![
+            mkfs::Node::file("hello.txt", b"four kilobyte sectors".to_vec()),
+            mkfs::Node::dir("sub", Vec::new()),
+        ],
+        ..ImageOptions::default()
+    };
+    let img = mkfs::build(&opts).expect("4Kn image builds");
+    let dir = std::env::temp_dir().join(format!(
+        "ferrite-4kn-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dev = Arc::new(MemDevice::new(img));
+
+    {
+        let vol = Volume::open(dev.clone()).expect("4Kn volume opens");
+        assert_eq!(vol.record_size(), 4096);
+        assert_eq!(vol.info().expect("info").cluster_size, 4096);
+        assert_eq!(
+            vol.read_file("/hello.txt").expect("read"),
+            b"four kilobyte sectors"
+        );
+        assert!(vol.list("/").expect("list").len() >= 2);
+    }
+
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+        vol.create_file("/sub", "big.bin", &vec![0xABu8; 20_000])
+            .expect("create");
+        vol.append("/hello.txt", b" and a write").expect("append");
+        assert_eq!(
+            vol.read_file("/sub/big.bin").expect("read"),
+            vec![0xABu8; 20_000]
+        );
+        vol.close_clean().expect("clean unmount");
+    }
+
+    let findings = ferrite_core::verify::verify_device(dev.clone());
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    let vol = Volume::open(dev).expect("remount");
+    assert_eq!(
+        vol.read_file("/hello.txt").expect("read"),
+        b"four kilobyte sectors and a write"
+    );
+
+    // The contradictory shape F-309 names is still refused by name, not parsed.
+    let bad = ImageOptions {
+        sector_size: 4096,
+        record_size: 1024,
+        ..ImageOptions::default()
+    };
+    assert!(
+        mkfs::build(&bad).is_err(),
+        "1024-byte records in 4096-byte sectors must be refused"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -144,6 +144,7 @@ impl BootSector {
         mft_lcn: u64,
         mftmirr_lcn: u64,
         serial: u64,
+        record_log2: i8,
     ) -> [u8; BOOT_SECTOR_SIZE] {
         let mut b = [0u8; BOOT_SECTOR_SIZE];
         b[0] = 0xEB;
@@ -159,7 +160,7 @@ impl BootSector {
         b[0x28..0x30].copy_from_slice(&total_sectors.to_le_bytes());
         b[0x30..0x38].copy_from_slice(&mft_lcn.to_le_bytes());
         b[0x38..0x40].copy_from_slice(&mftmirr_lcn.to_le_bytes());
-        b[0x40] = (-10i8) as u8; // 1024-byte records
+        b[0x40] = record_log2 as u8; // negative: record size is 2^-n bytes
         b[0x44] = 1; // one-cluster index buffers
         b[0x48..0x50].copy_from_slice(&serial.to_le_bytes());
         b[510] = 0x55;
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn parses_geometry_it_built() {
-        let raw = BootSector::build(512, 8, 32768, 1, 33, 0xDEAD_BEEF);
+        let raw = BootSector::build(512, 8, 32768, 1, 33, 0xDEAD_BEEF, -10);
         let b = BootSector::parse(&raw).expect("parse");
         assert_eq!(b.cluster_size(), 4096);
         assert_eq!(b.cluster_count(), 4096);
@@ -185,14 +186,14 @@ mod tests {
 
     #[test]
     fn rejects_missing_signature() {
-        let mut raw = BootSector::build(512, 8, 32768, 1, 33, 1);
+        let mut raw = BootSector::build(512, 8, 32768, 1, 33, 1, -10);
         raw[510] = 0;
         assert!(matches!(BootSector::parse(&raw), Err(Error::Corrupt(_))));
     }
 
     #[test]
     fn rejects_zero_sectors_per_cluster() {
-        let mut raw = BootSector::build(512, 8, 32768, 1, 33, 1);
+        let mut raw = BootSector::build(512, 8, 32768, 1, 33, 1, -10);
         raw[0x0D] = 0;
         assert!(matches!(BootSector::parse(&raw), Err(Error::Corrupt(_))));
     }

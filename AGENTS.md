@@ -24,6 +24,15 @@ with header `base record` set to the base. Three rules follow, and all three are
   entry names a record that is not that base's live extension, or an attribute that record does not
   hold. Freeing a record frees its extensions in the same transaction.
 
+### 6.2c Geometry is data, never a constant
+
+Sector size, record size and cluster size are read from the boot sector and carried in one `Geo`
+value (F-230). `mkfs` validates them — sector in {512, 1024, 2048, 4096}, record a power of two,
+`record >= sector`, record `<= 4096`, cluster a multiple of the sector — and refuses a contradictory
+shape by name instead of writing a volume that cannot be read. Nothing sizes a `$FILE_NAME`, an index
+block or a fixup array from a hard-coded 1024. A 4Kn volume has 4096-byte records *and* 4096-byte
+sectors; 4096-byte sectors with 1024-byte records is the one combination we reject outright.
+
 ### 6.3 Host directories are copied literally
 
 `host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an
