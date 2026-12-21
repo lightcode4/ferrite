@@ -185,7 +185,10 @@ that is not its block's last key.
 first, because a bitmap can lie), every transaction that claims or releases a slot records the change in
 `Plan::mft_bits`, and `commit` folds them into record 0 and its `$MFTMirr` copy in the same commit. The
 map is resident, so it speaks for at most `MFT_BITMAP_BYTES * 8` = 3,840 slots; past that the record scan
-covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction.
+covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
+`ferrite repair --mft-bitmap` (F-221) rebuilds the map from the records — but only the map: any other
+finding makes it refuse with zero writes, because a map derived from broken records would bless the
+damage. A slot whose record lacks the `FILE` magic is empty, not corrupt.
 
 ---
 

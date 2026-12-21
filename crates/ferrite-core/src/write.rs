@@ -36,7 +36,7 @@ const MFT_GROW_CLUSTERS: u64 = 64;
 
 /// Ceiling on the resident `$MFT::$BITMAP`: one bit per slot, so 480 bytes names 3,840 records.
 /// Past that the map simply stops speaking for the tail — documented, and the record scan covers it.
-const MFT_BITMAP_BYTES: usize = 480;
+pub(crate) const MFT_BITMAP_BYTES: usize = 480;
 
 const MASK48: u64 = 0x0000_FFFF_FFFF_FFFF;
 

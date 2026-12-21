@@ -1319,3 +1319,182 @@ fn t_220_mft_bitmap_tracks_its_slots() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-221 / F-221: `ferrite repair --mft-bitmap` rewrites `$MFT`'s own record map to say exactly
+/// what the records say, in one transaction with its mirror, and refuses when a record is wrong.
+#[test]
+fn t_221_repair_mft_bitmap_from_the_records() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let clean = image();
+    let vol = open(&clean);
+    let info = vol.info().expect("info");
+    let capacity = info.record_capacity;
+    let rec_size = vol.record_size() as usize;
+    let rec_off = info.mft_lcn * info.cluster_size as u64;
+
+    // Where record 0's resident `$BITMAP` value lives on disk.
+    let raw = record_bytes_at(&clean, rec_off, rec_size);
+    let pos = attr_offset(&raw, 0xb0);
+    let value_rel = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+    let value_at = rec_off + (pos + value_rel) as u64;
+
+    let mut used: Vec<u64> = Vec::new();
+    for n in 0..capacity {
+        if vol.record(n).is_ok_and(|r| r.in_use()) {
+            used.push(n);
+        }
+    }
+    let lost = *used
+        .iter()
+        .filter(|n| **n >= 16)
+        .min()
+        .expect("a user slot");
+    let stray = (16..capacity)
+        .find(|n| !used.contains(n))
+        .expect("a free slot");
+    drop(vol);
+
+    // The mirror carries a copy of record 0, so a map lie is written to both copies — anything
+    // else would be a mirror defect, which is a different finding.
+    let mirror_value_at = {
+        let vol = open(&clean);
+        vol.mft_mirror_offset() + (pos + value_rel) as u64
+    };
+    let flip = |bytes: &mut Vec<u8>, slot: u64, on: bool| {
+        for base in [value_at, mirror_value_at] {
+            let off = base + slot / 8;
+            let mask = 1u8 << (slot % 8);
+            let cur = bytes[off as usize];
+            bytes[off as usize] = if on { cur | mask } else { cur & !mask };
+        }
+    };
+
+    // Two lies in the map: a bit for a free slot, and no bit for a used one.
+    let mut broken = clean.clone();
+    flip(&mut broken, stray, true);
+    flip(&mut broken, lost, false);
+
+    let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
+    let map: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code == verify::MFT_BITMAP_MISMATCH)
+        .collect();
+    assert_eq!(
+        map.len(),
+        2,
+        "one stray and one cleared bit: {:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    assert!(map.iter().any(|f| f.detail.contains(&stray.to_string())));
+    assert!(map.iter().any(|f| f.detail.contains(&lost.to_string())));
+
+    let dev = Arc::new(MemDevice::new(broken));
+    let wal_dir = std::env::temp_dir().join(format!(
+        "ferrite-mft-map-repair-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let report = repair::repair_mft_bitmap(&vol).expect("repair runs");
+    assert!(report.refused.is_none(), "{:?}", report.refused);
+    assert_eq!(report.changes.len(), 2, "{:?}", report.changes);
+    assert_eq!(
+        report
+            .changes
+            .iter()
+            .find(|c| c.slot == stray)
+            .map(|c| c.now_used),
+        Some(false),
+        "the stray bit is cleared"
+    );
+    assert_eq!(
+        report
+            .changes
+            .iter()
+            .find(|c| c.slot == lost)
+            .map(|c| c.now_used),
+        Some(true),
+        "the used slot is named again"
+    );
+    assert!(
+        report.findings_after.is_empty(),
+        "{:?}",
+        report.findings_after
+    );
+    vol.close_clean().expect("clean unmount");
+
+    // The repaired image verifies clean, the mirror agrees, and the data still reads.
+    let fixed = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(fixed.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    let mirror_at = {
+        let vol = open(&fixed);
+        vol.mft_mirror_offset()
+    };
+    assert_eq!(
+        record_bytes_at(&fixed, rec_off, rec_size),
+        record_bytes_at(&fixed, mirror_at, rec_size),
+        "$MFTMirr record 0 must match"
+    );
+    let vol = open(&fixed);
+    assert_eq!(
+        vol.read_file("/big.bin").expect("read big.bin").len(),
+        9_600
+    );
+    assert!(vol.record(lost).expect("record").in_use());
+    drop(vol);
+
+    // A second run has nothing to do.
+    let wal2 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal2).expect("open rw");
+    let report = repair::repair_mft_bitmap(&vol).expect("repair runs");
+    assert!(report.changes.is_empty(), "{:?}", report.changes);
+    vol.close_clean().expect("clean unmount");
+
+    // A record-layer defect is a refusal, not a rewrite: never bless damage with a fresh map.
+    let mut worse = clean.clone();
+    flip(&mut worse, stray, true);
+    let big = {
+        let vol = open(&clean);
+        let big = vol.lookup("/big.bin").expect("big.bin");
+        (
+            vol.mft_record_offset(big.record).expect("offset"),
+            big.record,
+        )
+    };
+    let raw = record_bytes_at(&worse, big.0, rec_size);
+    let data_at = attr_offset(&raw, 0x80);
+    write_at(
+        &mut worse,
+        big.0 + data_at as u64 + 0x30,
+        &(1u64 << 33).to_le_bytes(),
+    );
+
+    let dev = Arc::new(MemDevice::new(worse));
+    let wal3 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal3).expect("open rw");
+    let before = dev.snapshot();
+    let report = repair::repair_mft_bitmap(&vol).expect("repair runs");
+    assert!(report.refused.is_some(), "a broken run list must stop it");
+    assert!(report.changes.is_empty(), "a refusal must change nothing");
+    assert_eq!(dev.snapshot(), before, "a refusal must not write");
+    vol.close_clean().expect("clean unmount");
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}

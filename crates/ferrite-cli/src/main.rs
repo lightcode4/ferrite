@@ -96,7 +96,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [-R|--recursive] [--depth N] [-l|--long] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
-  ferrite repair <image> [--wal DIR] [--index] [--json]
+  ferrite repair <image> [--wal DIR] [--index | --mft-bitmap] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
   ferrite mkdir <image> <path> [--wal DIR] [--json]
@@ -499,6 +499,56 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                         println!("{path}: rebuilt the index of record {dir} ({keys} keys)");
                     }
                     println!("{path}: {} index(es) rebuilt", report.rebuilt.len());
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_OK);
+            }
+
+            // `repair --mft-bitmap` reconciles `$MFT`'s own record map against the records it
+            // names (F-221). Its own scope, so a caller can say exactly what it will touch.
+            if args.iter().any(|a| a == "--mft-bitmap") {
+                let report = ferrite_core::repair::repair_mft_bitmap(&vol)?;
+                if let Some(reason) = &report.refused {
+                    if json {
+                        println!(
+                            "{{\"schema\":{},\"command\":\"repair\",\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                            JSON_SCHEMA,
+                            json_string(reason)
+                        );
+                    } else {
+                        println!("{path}: {reason}");
+                    }
+                    vol.close_clean()?;
+                    return Ok(EXIT_REFUSED);
+                }
+                if json {
+                    let items: Vec<String> = report
+                        .changes
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{{\"slot\":{},\"was_used\":{},\"now_used\":{}}}",
+                                c.slot, c.was_used, c.now_used
+                            )
+                        })
+                        .collect();
+                    println!(
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":true,\"slots\":[{}]}}",
+                        JSON_SCHEMA,
+                        items.join(",")
+                    );
+                } else if report.changes.is_empty() {
+                    println!("{path}: $MFT map already consistent");
+                } else {
+                    for c in &report.changes {
+                        println!(
+                            "{path}: record slot {} {} -> {}",
+                            c.slot,
+                            if c.was_used { "used" } else { "free" },
+                            if c.now_used { "used" } else { "free" }
+                        );
+                    }
+                    println!("{path}: {} slot(s) reconciled", report.changes.len());
                 }
                 vol.close_clean()?;
                 return Ok(EXIT_OK);

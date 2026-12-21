@@ -1,15 +1,17 @@
-//! Two narrow repairs: the bitmap against record ownership (F-406), and a directory index
-//! against the records that name it (F-215).
+//! Three narrow repairs: the bitmap against record ownership (F-406), a directory index against
+//! the records that name it (F-215), and `$MFT`'s own record map against the records it names
+//! (F-221).
 //!
 //! Scope is narrow on purpose: we reconcile `$Bitmap` against what the records actually own, and
 //! nothing else. We refuse outright when the records themselves disagree — repairing an MFT we do
 //! not understand is how "repair" tools lose data. Every change is reported by name.
 
-use crate::attr::Value;
+use crate::attr::{ATTR_BITMAP, Value};
 use crate::error::{Error, Result};
 use crate::runlist;
 use crate::verify::{self, Class};
 use crate::volume::Volume;
+use crate::write::{MFT_BITMAP_BYTES, replace_attr, resident_attr};
 
 /// One cluster whose bit moved, with the reason.
 #[derive(Debug, Clone)]
@@ -175,6 +177,147 @@ fn write_bitmap(vol: &Volume, bits: &[u8], txn: &mut crate::txn::Txn<'_>) -> Res
             Ok(())
         }
     }
+}
+
+/// One record slot whose bit moved, with the reason.
+#[derive(Debug, Clone)]
+pub struct SlotChange {
+    pub slot: u64,
+    pub was_used: bool,
+    pub now_used: bool,
+}
+
+/// What a `$MFT` bitmap repair did, or why it declined to act.
+#[derive(Debug, Clone, Default)]
+pub struct MftBitmapReport {
+    pub refused: Option<String>,
+    pub changes: Vec<SlotChange>,
+    pub findings_before: usize,
+    /// Findings left after the repair (should be empty outside the map; a non-empty list is a bug).
+    pub findings_after: Vec<String>,
+}
+
+/// Reconcile `$MFT`'s own `$BITMAP` with the records it is supposed to name (F-221).
+///
+/// The observed state is the records themselves: a slot is "used" when the record there parses, has
+/// the `FILE` magic, and says it is in use. The map is then rewritten to say exactly that, in one
+/// transaction, together with its `$MFTMirr` copy — never one without the other.
+///
+/// Scope is the map and nothing else. Any finding outside `MFT_BITMAP_MISMATCH` means a record is
+/// wrong, and a map built from wrong records would bless the damage, so we refuse.
+pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
+    let findings = verify::verify_deep(vol);
+    let mut report = MftBitmapReport {
+        refused: None,
+        changes: Vec::new(),
+        findings_before: findings.len(),
+        findings_after: Vec::new(),
+    };
+
+    if let Some(blocking) = findings
+        .iter()
+        .find(|f| f.code != verify::MFT_BITMAP_MISMATCH)
+    {
+        report.refused = Some(format!(
+            "refusing to repair the $MFT map: a finding in {} layer ({:#06x} {})",
+            blocking.class.as_str(),
+            blocking.code,
+            blocking.detail
+        ));
+        return Ok(report);
+    }
+
+    let info = vol.info()?;
+    let capacity = info.record_capacity;
+
+    // The current value, which the repair keeps everywhere the records do not disagree.
+    let rec0 = vol.record(0)?;
+    let Some(attr) = rec0.attr(ATTR_BITMAP)? else {
+        report.refused = Some("refusing to repair: $MFT has no $BITMAP".to_string());
+        return Ok(report);
+    };
+    let current = match &attr.value {
+        Value::Resident(v) => v.to_vec(),
+        Value::NonResident(_) => {
+            report.refused = Some("refusing to repair: $MFT's $BITMAP is not resident".to_string());
+            return Ok(report);
+        }
+    };
+
+    // What the records say. An unreadable record is a record-layer defect: refuse, do not guess.
+    let covered = (capacity.div_ceil(8) as usize).min(MFT_BITMAP_BYTES);
+    let mut want = vec![0u8; covered];
+    for n in 0..covered as u64 * 8 {
+        // An empty slot is not damage: a record that does not start with the `FILE` magic has
+        // never been written, which is exactly what "free" means.
+        let used = match vol.mft_record_raw(n) {
+            Ok(raw) if raw.len() >= 4 && &raw[0..4] != b"FILE" => false,
+            Ok(raw) => match crate::mft::Record::parse(raw, n, vol.sector_size()) {
+                Ok(rec) => rec.in_use(),
+                Err(e) => {
+                    report.refused = Some(format!(
+                        "refusing to repair: record {n} is unreadable ({e})"
+                    ));
+                    return Ok(report);
+                }
+            },
+            Err(e) => {
+                report.refused = Some(format!(
+                    "refusing to repair: record {n} is unreadable ({e})"
+                ));
+                return Ok(report);
+            }
+        };
+        if used {
+            want[(n / 8) as usize] |= 1u8 << (n % 8);
+        }
+    }
+
+    let mut value = current.clone();
+    value.resize(covered.max(value.len().min(MFT_BITMAP_BYTES)), 0);
+    for (i, byte) in want.iter().enumerate() {
+        value[i] = *byte;
+    }
+
+    for n in 0..covered as u64 * 8 {
+        let byte = (n / 8) as usize;
+        let mask = 1u8 << (n % 8);
+        let was = current.get(byte).is_some_and(|b| b & mask != 0);
+        let now = want[byte] & mask != 0;
+        if was != now {
+            report.changes.push(SlotChange {
+                slot: n,
+                was_used: was,
+                now_used: now,
+            });
+        }
+    }
+
+    if report.changes.is_empty() {
+        return Ok(report);
+    }
+
+    // One transaction: record 0 and its mirror, or neither.
+    let mut raw = vol.mft_record_raw(0)?;
+    let usa_off = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    let usn = u16::from_le_bytes([raw[usa_off], raw[usa_off + 1]]);
+    crate::mft::Record::unfix(&mut raw, vol.sector_size())?;
+    replace_attr(&mut raw, ATTR_BITMAP, &resident_attr(ATTR_BITMAP, &value))?;
+    crate::mft::Record::protect(&mut raw, vol.sector_size(), usn)?;
+
+    let mut txn = vol.txn()?;
+    txn.write(vol.mft_record_offset(0)?, &raw)?;
+    txn.write(vol.mft_mirror_offset(), &raw)?;
+    txn.commit()?;
+
+    for f in verify::verify_deep(vol) {
+        if f.code != verify::MFT_BITMAP_MISMATCH {
+            report
+                .findings_after
+                .push(format!("{:#06x} {}", f.code, f.detail));
+        }
+    }
+    Ok(report)
 }
 
 /// What an index repair did, or why it declined.
