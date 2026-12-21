@@ -294,3 +294,81 @@ fn t_236_truncate_shrinks_and_grows_sparse() {
     assert!(out.contains("\"clean\":true"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-237 / F-237: `cp -R` copies a tree, holes included, and the copy is a normal tree afterwards.
+#[test]
+fn t_237_copy_a_whole_tree() {
+    let dir = scratch("cptree");
+    let img = dir.join("tree.img");
+    let img = img.to_str().expect("path");
+    let wal = dir.to_str().expect("path");
+
+    // A real host tree to import, with a nested directory and a file of zeros.
+    let src = dir.join("src");
+    std::fs::create_dir_all(src.join("nested")).expect("dirs");
+    std::fs::write(src.join("a.txt"), b"alpha").expect("file");
+    std::fs::write(src.join("nested/b.bin"), vec![0x42u8; 8192]).expect("file");
+    std::fs::write(src.join("nested/holes.bin"), vec![0u8; 1 << 20]).expect("zeros");
+
+    assert_eq!(
+        ferrite(&[
+            "image",
+            "create",
+            img,
+            "--size",
+            "33554432",
+            "--from",
+            src.to_str().unwrap()
+        ])
+        .0,
+        0
+    );
+    let free = |img: &str| -> u64 {
+        let (code, out) = ferrite(&["info", img, "--json"]);
+        assert_eq!(code, 0, "{out}");
+        json_field(&out, "free_bytes").parse().expect("free")
+    };
+    let before = free(img);
+
+    let (code, out) = ferrite(&["cp", img, "/nested", "/copy", "-R", "--wal", wal, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"recursive\":true"), "{out}");
+
+    let (code, out) = ferrite(&["cat", img, "/copy/b.bin"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.len(), 8192);
+
+    let (code, out) = ferrite(&["ls", img, "/copy", "-R", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    for name in ["holes.bin", "b.bin"] {
+        assert!(out.contains(name), "{name} missing from {out}");
+    }
+
+    // The zeros in the copy are still holes: copying them stored (almost) nothing.
+    let spent = before - free(img);
+    assert!(
+        spent < 64 * 1024,
+        "copying an 1 MiB-of-zeros tree spent {spent} bytes"
+    );
+
+    // Removing the original leaves the copy intact.
+    assert_eq!(
+        ferrite(&["rm", img, "/nested", "--recursive", "--wal", wal]).0,
+        0
+    );
+    let (code, out) = ferrite(&["cat", img, "/copy/b.bin"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.len(), 8192);
+
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    // Without -R a directory is still refused, with a usage exit.
+    let (code, _) = ferrite(&["cp", img, "/copy", "/copy2", "--wal", wal]);
+    assert_eq!(code, 2);
+    // And a directory cannot be copied into itself.
+    let (code, _) = ferrite(&["cp", img, "/copy", "/copy/inner", "-R", "--wal", wal]);
+    assert_eq!(code, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

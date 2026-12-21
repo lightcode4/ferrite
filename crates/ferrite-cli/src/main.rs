@@ -60,6 +60,68 @@ fn exit_code_for(e: &Error) -> u8 {
     }
 }
 
+/// Join a volume path and a child name without doubling the separator.
+fn join(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
+/// Copy a directory and everything under it (F-237). Files are read and written again, so the copy
+/// is an ordinary tree: holes stay holes because the writer stores zeros as holes.
+fn copy_tree(vol: &ferrite_core::Volume, from: &str, to: &str) -> ferrite_core::Result<u64> {
+    fn walk(
+        vol: &ferrite_core::Volume,
+        from: &str,
+        to: &str,
+        count: &mut u64,
+    ) -> ferrite_core::Result<()> {
+        let (parent, name) = split_path(to);
+        match vol.lookup(to) {
+            Ok(e) if e.is_dir => {}
+            Ok(_) => return Err(ferrite_core::Error::NotDir),
+            Err(_) => {
+                vol.create_dir(&parent, &name)?;
+            }
+        }
+        for entry in vol.list(from)? {
+            let child_from = join(from, &entry.name);
+            let child_to = join(to, &entry.name);
+            if entry.is_dir {
+                walk(vol, &child_from, &child_to, count)?;
+            } else {
+                let data = vol.read_file(&child_from)?;
+                let (p, n) = split_path(&child_to);
+                match vol.lookup(&child_to) {
+                    Ok(_) => {
+                        vol.truncate(&child_to, 0)?;
+                        if !data.is_empty() {
+                            vol.append(&child_to, &data)?;
+                        }
+                    }
+                    Err(_) => {
+                        vol.create_file(&p, &n, &data)?;
+                    }
+                }
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    // Copying a directory into itself would walk the copy it is making, forever.
+    if to == from || to.starts_with(&format!("{}/", from.trim_end_matches('/'))) {
+        return Err(ferrite_core::Error::InvalidArg(
+            "cannot copy a directory into itself".into(),
+        ));
+    }
+    let mut count = 0;
+    walk(vol, from, to, &mut count)?;
+    Ok(count)
+}
+
 /// Split `/a/b/c` into (`/a/b`, `c`), the shape the writer's create calls want.
 fn split_path(path: &str) -> (String, String) {
     let trimmed = path.trim_end_matches('/');
@@ -109,7 +171,7 @@ fn usage() -> u8 {
   ferrite mv <image> <from> <to> [--wal DIR] [--json]
   ferrite get <image> <path> <host-file> [--json]
   ferrite stat <image> <path> [--json]
-  ferrite cp <image> <from> <to> [--wal DIR] [--json]
+  ferrite cp <image> <from> <to> [-R] [--wal DIR] [--json]
   ferrite ln <image> <existing> <new> [--wal DIR] [--json]
   ferrite truncate <image> <path> <size> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
@@ -870,9 +932,27 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let vol = open_rw(path, &wal)?;
             let source = vol.lookup(from)?;
             if source.is_dir {
+                // `cp -R` copies a whole tree (F-237); without the flag a directory is still
+                // refused, because a tree copy is a different transaction budget.
+                if !args.iter().any(|a| a == "-R" || a == "--recursive") {
+                    vol.close_clean()?;
+                    eprintln!("ferrite: {from} is a directory; cp copies files only (use -R)");
+                    return Ok(EXIT_USAGE);
+                }
+                let copied = copy_tree(&vol, from, to)?;
+                if json {
+                    println!(
+                        "{{\"schema\":{},\"command\":\"cp\",\"recursive\":true,\"entries\":{},\"from\":{},\"to\":{}}}",
+                        JSON_SCHEMA,
+                        copied,
+                        json_string(from),
+                        json_string(to)
+                    );
+                } else {
+                    println!("{path}: copied {copied} entries {from} -> {to}");
+                }
                 vol.close_clean()?;
-                eprintln!("ferrite: {from} is a directory; cp copies files only");
-                return Ok(EXIT_USAGE);
+                return Ok(EXIT_OK);
             }
             let data = vol.read_file(from)?;
             let (parent, name) = split_path(to);
