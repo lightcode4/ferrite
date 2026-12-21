@@ -115,7 +115,7 @@ crates/
     src/fs/               # POSIX-facing VFS layer: lookup, readdir, create, unlink, rename, read, write
     src/volume/           # mount, geometry validation, dirty/log checks, verify, format
   ferrite-cli/            # `ferrite` CLI (thin over core)
-  ferrite-bridge/         # C ABI (`ferrite_*`) exposing the VFS to Swift; no business logic
+  ferrite-ffi/            # C ABI (`frt_*`) exposing the VFS to Swift; no business logic (F-239)
 apps/
   Ferrite/                # SwiftUI menu-bar + volume panel app
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
@@ -276,11 +276,14 @@ never says "clean" about a volume that still has findings.
 
 ## 7. Code rules
 
-- **Unsafe policy:** `unsafe` is allowed only in `ferrite-bridge` (FFI) and in the raw
-  `BlockDevice` syscall wrapper. Each block carries a `// SAFETY:` comment naming the invariant it
-  relies on. New `unsafe` elsewhere requires an ADR.
-- **Error model:** one `FerriteError` enum; the bridge maps it to POSIX errno in exactly one place
-  (`ferrite-bridge/src/errno.rs`). Core never knows about errno; the app never sees `FerriteError`.
+- **Unsafe policy:** the workspace lint is `unsafe_code = "deny"`; `crates/ferrite-ffi` is the one
+  place that overrides it with `#![allow(unsafe_code)]` (F-239), because a C ABI cannot exist
+  otherwise. Each block carries a `// SAFETY:` comment naming the invariant it relies on, and the
+  ABI is total: null handles and null paths return `EINVAL`, out-parameters are written only on
+  success, and every string or buffer handed out is freed by exactly one `frt_free_*`. New `unsafe`
+  elsewhere requires an ADR.
+- **Error model:** one `Error` enum; `Error::errno` is the single mapping to POSIX, and the ABI
+  returns those numbers directly. Core never invents errno codes at call sites.
 - **Block I/O:** all reads/writes go through `trait BlockDevice`. Tests use `MockDevice` and
   `FileDevice`; the app supplies `RawDevice`. No direct `File::write` in core.
 - **Allocation:** allocation decisions live in `src/volume/alloc.rs` only. `$Bitmap` bit math has

@@ -14,6 +14,13 @@ name = "ferrite-core"
 version = "0.1.0"
 
 [[package]]
+name = "ferrite-ffi"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
 dependencies = [

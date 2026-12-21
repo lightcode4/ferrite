@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ferrite-core", "crates/ferrite-cli", "xtask"]
+members = ["crates/ferrite-core", "crates/ferrite-cli", "crates/ferrite-ffi", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,4 +9,6 @@ license = "MIT"
 rust-version = "1.85"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Forbidden everywhere except the C ABI crate, which must say `unsafe` to be callable from Swift
+# (AGENTS.md §7). Anything else that reaches for `unsafe` is a design mistake to argue about first.
+unsafe_code = "deny"

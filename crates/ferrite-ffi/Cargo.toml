@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ferrite-ffi — the C ABI the FSKit extension calls"
+
+[lib]
+name = "ferrite_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ferrite-core = { path = "../ferrite-core" }
+
+[lints]
+workspace = true
