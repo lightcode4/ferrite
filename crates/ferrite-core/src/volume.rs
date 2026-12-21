@@ -29,6 +29,9 @@ pub struct VolumeInfo {
     pub dirty: bool,
     pub logfile_size: u64,
     pub read_only: bool,
+    /// Clusters `$Bitmap` says are free, and the same figure in bytes (F-234).
+    pub free_clusters: u64,
+    pub free_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -439,6 +442,21 @@ impl Volume {
             Err(_) => 0,
         };
 
+        // Free space is what the cluster map says, counted for the whole volume; a bitmap that
+        // cannot be read says "unknown" (0) rather than a guess.
+        let cluster_count = self.boot.cluster_count();
+        let free_clusters = match self.bitmap_stream() {
+            Ok(bits) => {
+                let used: u64 = bits
+                    .iter()
+                    .take((cluster_count as usize).div_ceil(8))
+                    .map(|b| b.count_ones() as u64)
+                    .sum();
+                cluster_count.saturating_sub(used)
+            }
+            Err(_) => 0,
+        };
+
         Ok(VolumeInfo {
             label,
             serial: self.boot.serial,
@@ -454,6 +472,8 @@ impl Volume {
             dirty,
             logfile_size,
             read_only: !self.dev.is_writable(),
+            free_clusters,
+            free_bytes: free_clusters * self.cluster_size as u64,
         })
     }
 

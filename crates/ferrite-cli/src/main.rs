@@ -170,7 +170,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let info = vol.info()?;
             if json {
                 println!(
-                    "{{\"schema\":{},\"command\":\"info\",\"label\":{},\"serial\":{},\"bytes_per_sector\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"record_capacity\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{}}}",
+                    "{{\"schema\":{},\"command\":\"info\",\"label\":{},\"serial\":{},\"bytes_per_sector\":{},\"cluster_size\":{},\"size_bytes\":{},\"cluster_count\":{},\"mft_record_size\":{},\"index_block_size\":{},\"record_capacity\":{},\"dirty\":{},\"logfile_bytes\":{},\"read_only\":{},\"free_clusters\":{},\"free_bytes\":{}}}",
                     JSON_SCHEMA,
                     info.label
                         .as_ref()
@@ -186,7 +186,9 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     info.record_capacity,
                     info.dirty,
                     info.logfile_size,
-                    info.read_only
+                    info.read_only,
+                    info.free_clusters,
+                    info.free_bytes
                 );
             } else {
                 println!(
@@ -207,6 +209,10 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 println!("records:          {}", info.record_capacity);
                 println!("dirty:            {}", info.dirty);
                 println!("$LogFile:         {} bytes", info.logfile_size);
+                println!(
+                    "free:             {} bytes ({} clusters)",
+                    info.free_bytes, info.free_clusters
+                );
                 println!(
                     "mode:             {}",
                     if info.read_only {
