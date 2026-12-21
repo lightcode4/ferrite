@@ -2485,6 +2485,7 @@ impl<'a> Writer<'a> {
         // bytes, not the on-disk ones it is about to replace.
         let first = zero_from / cs;
         let last = end.div_ceil(cs);
+        let mut punch: Vec<u64> = Vec::new();
         for c in first..last.max(first + 1) {
             let lo = c * cs;
             if lo >= alloc_size {
@@ -2526,10 +2527,18 @@ impl<'a> Writer<'a> {
                 buf[dst..dst + (to - from) as usize]
                     .copy_from_slice(&bytes[(from - offset) as usize..(to - offset) as usize]);
             }
+            // A cluster this call covered completely and left holding nothing but zeros goes back
+            // to being a hole: the space is freed in the same transaction that wrote the zeros.
+            if offset <= lo && hi <= end && buf.iter().all(|b| *b == 0) {
+                punch.push(lo / cs);
+            }
             match slot {
                 Some(i) => plan.writes[i].1 = buf,
                 None => plan.writes.push((lcn, buf)),
             }
+        }
+        for vcn in punch {
+            sparsify_at(&mut runs, vcn, &mut alloc);
         }
 
         let new_size = old_size.max(end);
@@ -2620,6 +2629,70 @@ fn allocate_at(runs: &mut Vec<DataRun>, vcn: u64, alloc: &mut Allocator) -> Resu
     }
     runs.splice(i..i + 1, split);
     Ok(())
+}
+
+/// Turn the stored cluster at `vcn` back into a hole, freeing its cluster.
+fn sparsify_at(runs: &mut Vec<DataRun>, vcn: u64, alloc: &mut Allocator) {
+    let Some(i) = runs.iter().position(|r| r.vcn <= vcn && vcn < r.end_vcn()) else {
+        return;
+    };
+    let run = runs[i];
+    let Some(lcn) = run.lcn else {
+        return;
+    };
+    let at = lcn + (vcn - run.vcn);
+    alloc.free(&[DataRun {
+        vcn: 0,
+        lcn: Some(at),
+        length: 1,
+    }]);
+    let mut split: Vec<DataRun> = Vec::with_capacity(3);
+    if vcn > run.vcn {
+        split.push(DataRun {
+            vcn: run.vcn,
+            lcn: Some(lcn),
+            length: vcn - run.vcn,
+        });
+    }
+    split.push(DataRun {
+        vcn,
+        lcn: None,
+        length: 1,
+    });
+    if run.end_vcn() > vcn + 1 {
+        split.push(DataRun {
+            vcn: vcn + 1,
+            lcn: Some(at + 1),
+            length: run.end_vcn() - vcn - 1,
+        });
+    }
+    runs.splice(i..i + 1, split);
+    coalesce(runs);
+}
+
+/// Merge neighbouring runs that describe the same thing, then renumber VCNs.
+fn coalesce(runs: &mut Vec<DataRun>) {
+    let mut out: Vec<DataRun> = Vec::with_capacity(runs.len());
+    for r in runs.iter().copied() {
+        if r.length == 0 {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last)
+                if last.lcn.is_none() && r.lcn.is_none()
+                    || matches!((last.lcn, r.lcn), (Some(a), Some(b)) if a + last.length == b) =>
+            {
+                last.length += r.length;
+            }
+            _ => out.push(r),
+        }
+    }
+    let mut vcn = 0u64;
+    for r in out.iter_mut() {
+        r.vcn = vcn;
+        vcn += r.length;
+    }
+    *runs = out;
 }
 
 /// Append `more` runs to a run list, merging when the clusters happen to be adjacent.

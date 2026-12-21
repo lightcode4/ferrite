@@ -39,7 +39,9 @@ sectors; 4096-byte sectors with 1024-byte records is the one combination we reje
 sparse run, which stores nothing and appears in no bitmap. The cluster-count arithmetic follows — the
 attribute's allocated size counts *stored* clusters, not mapped ones — and any write that lands in a
 hole must give it storage first (`allocate_at` splits the sparse run) instead of mapping a VCN and
-finding no LCN.
+finding no LCN. The same rule runs the other way (F-232): a cluster this write covered completely and
+left holding only zeros is freed and turned back into a hole (`sparsify_at` then `coalesce`), so
+"write zeros" never quietly keeps paying for space it no longer needs.
 
 ### 6.3 Host directories are copied literally
 

@@ -1166,3 +1166,104 @@ fn t_231_zeros_cost_no_clusters() {
     drop(vol);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-232 / F-232: overwriting stored data with zeros gives the clusters back — the file becomes a
+/// hole again in the same transaction, the volume's free space returns, and the bytes still read zero.
+#[test]
+fn t_232_zeros_give_space_back() {
+    let opts = ImageOptions {
+        size_bytes: 64 << 20,
+        cluster_size: 4096,
+        tree: vec![],
+        ..ImageOptions::default()
+    };
+    let img = mkfs::build(&opts).expect("image");
+    let dir = wal_dir("t232");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dev = Arc::new(MemDevice::new(img));
+
+    let runs_of = |dev: &Arc<MemDevice>, path: &str| -> Vec<ferrite_core::runlist::DataRun> {
+        let vol = Volume::open(dev.clone()).expect("open");
+        let rec = vol.lookup(path).expect("lookup").record;
+        let r = vol.record(rec).expect("record");
+        match r.attr(0x80).expect("attr").expect("data").value {
+            ferrite_core::attr::Value::NonResident(nr) => nr.runs.to_vec(),
+            ferrite_core::attr::Value::Resident(_) => Vec::new(),
+        }
+    };
+    let stored = |runs: &[ferrite_core::runlist::DataRun]| -> u64 {
+        runs.iter()
+            .filter(|r| r.lcn.is_some())
+            .map(|r| r.length)
+            .sum()
+    };
+    let bitmap_used = |dev: &Arc<MemDevice>| -> u64 {
+        let vol = Volume::open(dev.clone()).expect("open");
+        vol.bitmap_stream()
+            .expect("bitmap")
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    };
+
+    let real = vec![0xAAu8; 1 << 20];
+    let before = bitmap_used(&dev);
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        vol.create_file("/", "full.bin", &real).expect("create");
+        vol.close_clean().expect("unmount");
+    }
+    assert_eq!(stored(&runs_of(&dev, "/full.bin")), 256);
+    assert_eq!(bitmap_used(&dev), before + 256);
+
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        Writer::new(&vol)
+            .overwrite_at("/full.bin", 0, &vec![0u8; 1 << 20])
+            .expect("zero the file");
+        vol.close_clean().expect("unmount");
+    }
+    let runs = runs_of(&dev, "/full.bin");
+    assert_eq!(stored(&runs), 0, "every cluster should be a hole: {runs:?}");
+    assert!(runs.iter().all(|r| r.lcn.is_none()), "holes only: {runs:?}");
+    assert_eq!(bitmap_used(&dev), before, "the clusters came back");
+
+    let vol = Volume::open(dev.clone()).expect("ro");
+    assert_eq!(
+        vol.read_file("/full.bin").expect("read"),
+        vec![0u8; 1 << 20]
+    );
+    drop(vol);
+
+    // Writing one cluster back into the middle of the hole stores exactly that cluster.
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("rw");
+        Writer::new(&vol)
+            .overwrite_at("/full.bin", 4096 * 3, &[0x11u8; 4096])
+            .expect("write one cluster");
+        vol.close_clean().expect("unmount");
+    }
+    let runs = runs_of(&dev, "/full.bin");
+    assert_eq!(stored(&runs), 1, "{runs:?}");
+    assert_eq!(runs.len(), 3, "hole, cluster, hole: {runs:?}");
+
+    let vol = Volume::open(dev.clone()).expect("ro");
+    let mut expect = vec![0u8; 1 << 20];
+    expect[3 * 4096..4 * 4096].fill(0x11);
+    assert_eq!(vol.read_file("/full.bin").expect("read"), expect);
+    drop(vol);
+
+    let findings = ferrite_core::verify::verify_device(dev.clone());
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
