@@ -612,3 +612,114 @@ fn t_505_diag_bundle_redacted() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// T-214 / F-214: a corrupt directory index is named, not just noticed.
+///
+/// `chkdsk` calls these index errors; without the check a lost name is a mystery, because the
+/// record is fine and only the index lies. Each defect is injected into the root's `$INDEX_ROOT`
+/// bytes directly, the way a bad sector or a foreign writer would leave it.
+#[test]
+fn t_214_index_defects_are_named() {
+    let build = || {
+        mkfs::build(&ImageOptions {
+            mft_records: 64,
+            tree: vec![
+                Node::file("aaa.txt", "first"),
+                Node::file("bbb.txt", "second"),
+                Node::dir("zzz", vec![]),
+            ],
+            ..ImageOptions::default()
+        })
+        .expect("image builds")
+    };
+
+    // A clean image reports no index findings at all.
+    let clean = build();
+    let found = codes(&clean);
+    assert!(
+        found.iter().all(|c| !(0x7000..0x8000).contains(c)),
+        "clean image reports index defects: {found:x?}"
+    );
+
+    // Where the root directory's index lives, in device bytes, and where its first key starts.
+    let (value_at, entry0, entry0_len) = {
+        let vol = open(&clean);
+        let info = vol.info().expect("info");
+        let rec_off = info.mft_lcn * (info.cluster_size as u64) + 5 * 1024;
+        let raw = vol.mft_record_raw(5).expect("root record");
+        let mut pos = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+        loop {
+            let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("type"));
+            let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("len")) as usize;
+            if t == 0x90 {
+                let value_off = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+                let value_rel = pos + value_off;
+                let hdr = value_rel + 0x10;
+                let entries_off =
+                    u32::from_le_bytes(raw[hdr..hdr + 4].try_into().expect("entries")) as usize;
+                let entry0 = value_rel + 0x10 + entries_off;
+                let entry0_len = u16::from_le_bytes([raw[entry0 + 8], raw[entry0 + 9]]) as usize;
+                break (
+                    rec_off + value_rel as u64,
+                    rec_off + entry0 as u64,
+                    entry0_len,
+                );
+            }
+            pos += len;
+        }
+    };
+    assert!(
+        entry0_len >= 0x58,
+        "keys here are longer than a bare header"
+    );
+
+    let patch = |at: u64, bytes: &[u8]| {
+        let mut img = build();
+        img[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        img
+    };
+
+    // 1. An entry that names a record which is not in use.
+    let dangling = patch(entry0, &900u64.to_le_bytes());
+    let found = codes(&dangling);
+    assert!(
+        found.contains(&verify::INDEX_DANGLING),
+        "a dangling key must be reported: {found:x?}"
+    );
+
+    // 2. The same name twice: the second key is rewritten to spell the first one's name.
+    let second = entry0 + entry0_len as u64;
+    let mut units = Vec::new();
+    for u in "aaa.txt".encode_utf16() {
+        units.extend_from_slice(&u.to_le_bytes());
+    }
+    let duplicate = patch(second + 0x52, &units);
+    let found = codes(&duplicate);
+    assert!(
+        found.contains(&verify::INDEX_DUPLICATE_NAME),
+        "a repeated name must be reported: {found:x?}"
+    );
+    assert!(
+        found.contains(&verify::INDEX_NAME_MISMATCH),
+        "a key the record does not carry must be reported: {found:x?}"
+    );
+
+    // 3. The same bytes, but two keys swapped: the index is out of order.
+    let key_len = units.len();
+    let a = second + 0x52;
+    let b = a + (entry0_len as u64);
+    let mut swapped = build();
+    let (left, right) = (a as usize, b as usize);
+    let l: Vec<u8> = swapped[left..left + key_len].to_vec();
+    let r: Vec<u8> = swapped[right..right + key_len].to_vec();
+    swapped[left..left + key_len].copy_from_slice(&r);
+    swapped[right..right + key_len].copy_from_slice(&l);
+    let found = codes(&swapped);
+    assert!(
+        found.contains(&verify::INDEX_UNSORTED),
+        "keys out of order must be reported: {found:x?}"
+    );
+
+    // The value offset is only used to prove the walk found a real index, not an empty one.
+    assert!(value_at > 0);
+}

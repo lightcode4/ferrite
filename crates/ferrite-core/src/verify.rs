@@ -20,6 +20,7 @@ pub enum Class {
     Bitmap,
     Upcase,
     Journal,
+    Index,
 }
 
 impl Class {
@@ -30,6 +31,7 @@ impl Class {
             Class::Runlist => "runlist",
             Class::Bitmap => "bitmap",
             Class::Upcase => "upcase",
+            Class::Index => "index",
             Class::Journal => "journal",
         }
     }
@@ -72,6 +74,14 @@ pub const RUNS_NOT_DENSE: u32 = 0x3004;
 /// `$Bitmap`: allocated-but-unowned, and owned-but-free.
 pub const BITMAP_LEAK: u32 = 0x4001;
 pub const BITMAP_UNOWNED: u32 = 0x4002;
+
+/// Directory indexes: what `chkdsk` calls a corrupt index — a key that points nowhere, the same
+/// name twice, keys out of order, a chain that loops, or a key that disagrees with its record.
+pub const INDEX_DANGLING: u32 = 0x7001;
+pub const INDEX_DUPLICATE_NAME: u32 = 0x7002;
+pub const INDEX_UNSORTED: u32 = 0x7003;
+pub const INDEX_CYCLE: u32 = 0x7004;
+pub const INDEX_NAME_MISMATCH: u32 = 0x7005;
 
 /// `$UpCase`: wrong length, or it does not fold ASCII.
 pub const UPCASE_SIZE: u32 = 0x5001;
@@ -368,6 +378,16 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         ));
     }
 
+    // Directory indexes: a lookup that "loses" a name is the symptom, a corrupt index is the cause.
+    for n in &in_use {
+        if (12..16).contains(n) {
+            continue;
+        }
+        if vol.record(*n).map(|r| r.is_dir()).unwrap_or(false) {
+            check_index(vol, *n, records, &mut out);
+        }
+    }
+
     // Orphans: an in-use user record no directory index points at.
     let reachable = reachable(vol);
     for n in in_use {
@@ -459,4 +479,180 @@ pub fn check_file_name_parent(vol: &Volume, record: u64) -> Result<Option<Findin
         )));
     }
     Ok(None)
+}
+
+/// Walk one directory's index and report every way it disagrees with the records it names.
+///
+/// Every block reachable from `$INDEX_ROOT` is visited once; a VCN seen twice means the chain
+/// loops, which a lookup would follow until something else failed.
+fn check_index(vol: &Volume, dir: u64, records: u64, out: &mut Vec<Finding>) {
+    use crate::index::{self, IndexEntry};
+
+    let rec = match vol.record(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let root = match rec.attr(crate::attr::ATTR_INDEX_ROOT) {
+        Ok(Some(a)) => match &a.value {
+            Value::Resident(v) => *v,
+            Value::NonResident(_) => {
+                out.push(Finding::new(
+                    INDEX_DANGLING,
+                    Class::Index,
+                    format!("directory {dir} has a non-resident $INDEX_ROOT"),
+                ));
+                return;
+            }
+        },
+        Ok(None) => return,
+        Err(e) => {
+            out.push(Finding::new(
+                INDEX_DANGLING,
+                Class::Index,
+                format!("directory {dir} has an unreadable $INDEX_ROOT: {e}"),
+            ));
+            return;
+        }
+    };
+
+    let mut blocks: Vec<Vec<IndexEntry>> = Vec::new();
+    match index::parse_block(root, index::ROOT_HEADER_OFF) {
+        Ok(entries) => blocks.push(entries),
+        Err(e) => {
+            out.push(Finding::new(
+                INDEX_DANGLING,
+                Class::Index,
+                format!("directory {dir} has an unparsable $INDEX_ROOT: {e}"),
+            ));
+            return;
+        }
+    }
+
+    // Children are followed breadth-first with a visited set: a repeated VCN is a loop, and a
+    // lookup would follow it until the step budget ran out.
+    let mut queue: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+    let mut visited: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    push_children(&blocks[0], &mut queue);
+    while let Some(vcn) = queue.pop_front() {
+        if !visited.insert(vcn) {
+            out.push(Finding::new(
+                INDEX_CYCLE,
+                Class::Index,
+                format!("directory {dir} index block {vcn} is reached twice"),
+            ));
+            continue;
+        }
+        match vol
+            .read_indx(dir, vcn)
+            .and_then(|b| index::parse_block(&b, index::INDX_HEADER_OFF))
+        {
+            Ok(entries) => {
+                push_children(&entries, &mut queue);
+                blocks.push(entries);
+            }
+            Err(e) => out.push(Finding::new(
+                INDEX_DANGLING,
+                Class::Index,
+                format!("directory {dir} index block {vcn} is unreadable: {e}"),
+            )),
+        }
+    }
+
+    let mut seen: Vec<Vec<u16>> = Vec::new();
+    for entries in &blocks {
+        let mut previous: Option<&IndexEntry> = None;
+        for e in entries.iter().filter(|e| !e.is_last) {
+            let shown = crate::name::from_storage(&e.name.name);
+            let file = e.file_ref & 0x0000_FFFF_FFFF_FFFF;
+
+            if file >= records || !vol.record(file).map(|r| r.in_use()).unwrap_or(false) {
+                out.push(Finding::new(
+                    INDEX_DANGLING,
+                    Class::Index,
+                    format!(
+                        "directory {dir} lists {shown:?} as record {file}, which is not in use"
+                    ),
+                ));
+            } else if !names_of(vol, file)
+                .iter()
+                .any(|units| vol.upcase().cmp_name(units, &e.name.name).is_eq())
+            {
+                // A key the record does not carry under any of its names: the index and the
+                // record disagree about what this entry is called.
+                out.push(Finding::new(
+                    INDEX_NAME_MISMATCH,
+                    Class::Index,
+                    format!("directory {dir} calls record {file} {shown:?}; the record disagrees"),
+                ));
+            }
+
+            if seen
+                .iter()
+                .any(|existing| vol.upcase().cmp_name(existing, &e.name.name).is_eq())
+            {
+                out.push(Finding::new(
+                    INDEX_DUPLICATE_NAME,
+                    Class::Index,
+                    format!("directory {dir} lists {shown:?} twice"),
+                ));
+            } else {
+                seen.push(e.name.name.clone());
+            }
+
+            if let Some(prev) = previous {
+                if vol.upcase().cmp_name(&prev.name.name, &e.name.name).is_gt() {
+                    out.push(Finding::new(
+                        INDEX_UNSORTED,
+                        Class::Index,
+                        format!(
+                            "directory {dir} has {:?} after {:?}",
+                            shown,
+                            crate::name::from_storage(&prev.name.name)
+                        ),
+                    ));
+                }
+            }
+            previous = Some(e);
+        }
+    }
+}
+
+fn push_children(
+    entries: &[crate::index::IndexEntry],
+    queue: &mut std::collections::VecDeque<u64>,
+) {
+    for e in entries {
+        if let Some(vcn) = e.child_vcn {
+            queue.push_back(vcn);
+        }
+    }
+}
+
+/// Every `$FILE_NAME` a record carries, as storage units (one per hard link).
+fn names_of(vol: &Volume, record: u64) -> Vec<Vec<u16>> {
+    let Ok(rec) = vol.record(record) else {
+        return Vec::new();
+    };
+    let Ok(attrs) = rec.attributes() else {
+        return Vec::new();
+    };
+    attrs
+        .into_iter()
+        .filter(|a| a.type_code == crate::attr::ATTR_FILE_NAME)
+        .filter_map(|a| vol.attr_bytes(&a).ok())
+        .filter_map(|v| {
+            if v.len() < 0x42 {
+                return None;
+            }
+            let len = v[0x40] as usize;
+            if v.len() < 0x42 + len * 2 {
+                return None;
+            }
+            Some(
+                (0..len)
+                    .map(|i| u16::from_le_bytes([v[0x42 + i * 2], v[0x43 + i * 2]]))
+                    .collect(),
+            )
+        })
+        .collect()
 }
