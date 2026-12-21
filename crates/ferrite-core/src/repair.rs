@@ -38,6 +38,11 @@ impl RepairReport {
 
 /// Reconcile `$Bitmap` with record ownership. Refuses when anything besides the bitmap is wrong.
 pub fn repair_bitmap(vol: &Volume) -> Result<RepairReport> {
+    repair_bitmap_ignoring(vol, &[])
+}
+
+/// The same repair, not refusing on findings the caller has another repair for.
+pub fn repair_bitmap_ignoring(vol: &Volume, ignore: &[u32]) -> Result<RepairReport> {
     let findings = verify::verify_deep(vol);
     let mut report = RepairReport {
         refused: None,
@@ -46,7 +51,10 @@ pub fn repair_bitmap(vol: &Volume) -> Result<RepairReport> {
     };
 
     // Only bitmap-class findings are ours to fix. Anything structural means "do not touch".
-    if let Some(blocking) = findings.iter().find(|f| f.class != Class::Bitmap) {
+    if let Some(blocking) = findings
+        .iter()
+        .find(|f| f.class != Class::Bitmap && !ignore.contains(&f.code))
+    {
         report.refused = Some(format!(
             "refusing to repair: {} finding in {} layer ({:#06x} {})",
             "a",
@@ -206,6 +214,11 @@ pub struct MftBitmapReport {
 /// Scope is the map and nothing else. Any finding outside `MFT_BITMAP_MISMATCH` means a record is
 /// wrong, and a map built from wrong records would bless the damage, so we refuse.
 pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
+    repair_mft_bitmap_ignoring(vol, &[])
+}
+
+/// The same repair, not refusing on findings the caller has another repair for.
+pub fn repair_mft_bitmap_ignoring(vol: &Volume, ignore: &[u32]) -> Result<MftBitmapReport> {
     let findings = verify::verify_deep(vol);
     let mut report = MftBitmapReport {
         refused: None,
@@ -216,7 +229,7 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
 
     if let Some(blocking) = findings
         .iter()
-        .find(|f| f.code != verify::MFT_BITMAP_MISMATCH)
+        .find(|f| f.code != verify::MFT_BITMAP_MISMATCH && !ignore.contains(&f.code))
     {
         report.refused = Some(format!(
             "refusing to repair the $MFT map: a finding in {} layer ({:#06x} {})",
@@ -344,6 +357,74 @@ pub fn repair_mft_bitmap(vol: &Volume) -> Result<MftBitmapReport> {
                 .findings_after
                 .push(format!("{:#06x} {}", f.code, f.detail));
         }
+    }
+    Ok(report)
+}
+
+/// What an ordered repair pass did.
+#[derive(Debug, Clone, Default)]
+pub struct AllReport {
+    /// Per stage: its name and how many things it changed.
+    pub stages: Vec<(String, usize)>,
+    /// Findings still present afterwards, as `code detail`. Empty means a clean volume.
+    pub left: Vec<String>,
+}
+
+/// Repair a volume in dependency order, repeating until nothing more can be done (F-225).
+///
+/// The order is not arbitrary: `$MFTMirr` is restored from `$MFT` first, because a stale backup
+/// makes every later check disagree with itself; the record map comes next, because it is the
+/// allocator; then `$Bitmap`; then the directory indexes, which are rebuilt from records that must
+/// already be trustworthy. Each stage keeps its own refusal rules; a stage that declines is simply
+/// retried on the next pass, after the earlier ones have cleared its blockers. Two passes with no
+/// change end the loop, whatever is left is reported, and nothing is claimed about it.
+pub fn repair_all(vol: &Volume) -> Result<AllReport> {
+    let mut report = AllReport::default();
+    let map_owned = [verify::MFT_BITMAP_MISMATCH];
+    let bitmap_owned = [verify::BITMAP_LEAK, verify::BITMAP_UNOWNED];
+
+    for _pass in 0..8 {
+        let mut progress = false;
+
+        let mirror = repair_mft_mirror(vol)?;
+        if !mirror.repaired.is_empty() {
+            report
+                .stages
+                .push(("mirror".to_string(), mirror.repaired.len()));
+            progress = true;
+        }
+
+        let map = repair_mft_bitmap_ignoring(vol, &bitmap_owned)?;
+        if !map.changes.is_empty() {
+            report
+                .stages
+                .push(("mft-map".to_string(), map.changes.len()));
+            progress = true;
+        }
+
+        let bits = repair_bitmap_ignoring(vol, &map_owned)?;
+        if !bits.changes.is_empty() {
+            report
+                .stages
+                .push(("bitmap".to_string(), bits.changes.len()));
+            progress = true;
+        }
+
+        let indexes = repair_indexes(vol)?;
+        if !indexes.rebuilt.is_empty() {
+            report
+                .stages
+                .push(("indexes".to_string(), indexes.rebuilt.len()));
+            progress = true;
+        }
+
+        if !progress {
+            break;
+        }
+    }
+
+    for f in verify::verify_deep(vol) {
+        report.left.push(format!("{:#06x} {}", f.code, f.detail));
     }
     Ok(report)
 }

@@ -96,7 +96,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [-R|--recursive] [--depth N] [-l|--long] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
-  ferrite repair <image> [--wal DIR] [--index | --mft-bitmap | --mirror] [--json]
+  ferrite repair <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
   ferrite mkdir <image> <path> [--wal DIR] [--json]
@@ -502,6 +502,48 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 }
                 vol.close_clean()?;
                 return Ok(EXIT_OK);
+            }
+
+            // `repair --all` runs the repairs in dependency order and reports what is left (F-225).
+            if args.iter().any(|a| a == "--all") {
+                let report = ferrite_core::repair::repair_all(&vol)?;
+                let done = !report.left.is_empty();
+                if json {
+                    let stages: Vec<String> = report
+                        .stages
+                        .iter()
+                        .map(|(name, n)| {
+                            format!("{{\"stage\":{},\"changes\":{n}}}", json_string(name))
+                        })
+                        .collect();
+                    let left: Vec<String> = report.left.iter().map(|f| json_string(f)).collect();
+                    println!(
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":{},\"stages\":[{}],\"left\":[{}]}}",
+                        JSON_SCHEMA,
+                        !done,
+                        stages.join(","),
+                        left.join(",")
+                    );
+                } else {
+                    for (name, n) in &report.stages {
+                        println!("{path}: {name}: {n} repaired");
+                    }
+                    for f in &report.left {
+                        println!("{path}: still wrong: {f}");
+                    }
+                    if report.stages.is_empty() {
+                        println!("{path}: nothing to repair");
+                    } else if done {
+                        println!(
+                            "{path}: {} stage(s) repaired, but findings remain",
+                            report.stages.len()
+                        );
+                    } else {
+                        println!("{path}: clean (all repairs)");
+                    }
+                }
+                vol.close_clean()?;
+                return Ok(if done { EXIT_REFUSED } else { EXIT_OK });
             }
 
             // `repair --mirror` copies `$MFT` records 0–3 back over their `$MFTMirr` slots (F-222).

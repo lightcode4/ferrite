@@ -94,7 +94,7 @@ cargo run -p ferrite-cli -- info    <image>
 cargo run -p ferrite-cli -- ls      <image> [dir] [-R] [--depth N] [-l] [--json]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
-cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--index | --mft-bitmap | --mirror]
+cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror]
 cargo run -p ferrite-cli -- mkdir   <image> <path> [--wal DIR]
 cargo run -p ferrite-cli -- put     <image> <host-file> <path> [--wal DIR]
 cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
@@ -200,6 +200,12 @@ from `$MFT` over the backup. It is the only repair that copies bytes without int
 ignores every other layer — but it refuses when a source record is unreadable or lacks the `FILE`
 magic, because a mirror of a zeroed record is worse than a stale one. Repair order on a volume with
 both defects is therefore mirror first, then map.
+
+`ferrite repair --all` (F-225) runs these in that dependency order — mirror, record map, `$Bitmap`,
+indexes — and repeats until a pass changes nothing. Each stage keeps its own refusal rules, and the two
+bitmap repairs ignore each other's findings by name (`*_ignoring`), because neither layer's truth
+depends on the other's. Whatever survives the loop is printed as *left*, with a nonzero exit: the tool
+never says "clean" about a volume that still has findings.
 
 ---
 
