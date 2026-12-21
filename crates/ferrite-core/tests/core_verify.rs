@@ -1818,3 +1818,117 @@ fn t_223_mft_bitmap_in_clusters() {
     );
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
+
+/// T-224 / F-224: when `$MFT` grows, a cluster-stream record map grows with it — its run list and
+/// value extend so the added slots are named, instead of the tail falling back to record scans.
+#[test]
+fn t_224_the_map_grows_with_the_table() {
+    use ferrite_core::mkfs::{self, ImageOptions, Node};
+    use ferrite_core::txn::Wal;
+
+    let big = mkfs::build(&ImageOptions {
+        size_bytes: 16 << 20,
+        mft_records: 3_830,
+        tree: vec![Node::file("notes.txt", "hello")],
+        ..ImageOptions::default()
+    })
+    .expect("image builds");
+
+    let before = {
+        let vol = open(&big);
+        let info = vol.info().expect("info");
+        let rec = vol.record(0).expect("$MFT");
+        let attr = rec.attr(0xb0).expect("attr").expect("$BITMAP");
+        let (size, clusters) = match &attr.value {
+            ferrite_core::attr::Value::NonResident(nr) => (
+                nr.data_size,
+                ferrite_core::runlist::total_clusters(&nr.runs),
+            ),
+            _ => panic!("a large table keeps its map in clusters"),
+        };
+        (info.record_capacity, size, clusters)
+    };
+    assert!(before.1 > 480, "map already needs clusters: {before:?}");
+
+    let dev = Arc::new(MemDevice::new(big));
+    let wal_dir = std::env::temp_dir().join(format!(
+        "ferrite-map-growth-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+
+    // Fill the table until it grows. The files are spread over directories: a single directory
+    // stresses the index, and this test is about the map.
+    let mut made = 0u64;
+    let mut capacity = before.0;
+    let mut dirs = 0u32;
+    let mut last_path = String::new();
+    while capacity == before.0 {
+        let dir = format!("/d{dirs:02}");
+        vol.create_dir("/", &format!("d{dirs:02}")).expect("mkdir");
+        for i in 0..100 {
+            let name = format!("f{i:03}.txt");
+            vol.create_file(&dir, &name, b"x").expect("create");
+            last_path = format!("{dir}/{name}");
+            made += 1;
+        }
+        dirs += 1;
+        assert!(made < before.0 + 4_096, "the table must grow");
+        capacity = vol.info().expect("info").record_capacity;
+    }
+    assert!(capacity > before.0, "{capacity} > {}", before.0);
+
+    // The map grew to name every slot in the new table.
+    let rec = vol.record(0).expect("$MFT");
+    let attr = rec.attr(0xb0).expect("attr").expect("$BITMAP");
+    let (size, clusters) = match &attr.value {
+        ferrite_core::attr::Value::NonResident(nr) => (
+            nr.data_size,
+            ferrite_core::runlist::total_clusters(&nr.runs),
+        ),
+        _ => panic!("the map must stay in clusters"),
+    };
+    assert_eq!(size, capacity.div_ceil(8), "the map names every slot");
+    assert!(size > before.1, "the value grew with the table");
+    assert!(
+        clusters >= before.2 && clusters * 4096 >= size,
+        "{clusters} clusters cover {size} bytes"
+    );
+    let last_record = vol.lookup(&last_path).expect("lookup").record;
+    drop(attr);
+
+    // The newest record is readable through the same handle, and the volume is sound.
+    assert_eq!(vol.read_file(&last_path).expect("read newest"), b"x");
+    vol.close_clean().expect("clean unmount");
+    let after = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(after.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // The grown slots are ordinary slots: free the newest, and the map hands it back out.
+    let wal2 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let dev2 = Arc::new(MemDevice::new(after));
+    let vol = Volume::open_rw(dev2.clone(), wal2).expect("open rw again");
+    vol.unlink(&last_path).expect("unlink the newest file");
+    let again = vol.create_file("/", "reuse.txt", b"y").expect("create");
+    assert_eq!(again, last_record, "the freed slot is the lowest free one");
+    assert_eq!(
+        vol.read_file("/reuse.txt").expect("read").len(),
+        1,
+        "the reused slot holds the new file"
+    );
+    vol.close_clean().expect("clean unmount");
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}

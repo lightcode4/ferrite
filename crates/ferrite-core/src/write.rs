@@ -152,6 +152,9 @@ struct Plan {
     /// Record 0 already rewritten by this transaction (a `$MFT` growth); the commit folds the
     /// bitmap into it rather than reading a stale copy back.
     mft0: Option<Vec<u8>>,
+    /// A cluster-stream record map whose run list grew with `$MFT`, with its new byte image. The
+    /// commit writes this stream instead of reading the (now stale) attribute back.
+    map_image: Option<(Vec<DataRun>, Vec<u8>)>,
 }
 
 impl Plan {
@@ -162,6 +165,7 @@ impl Plan {
             mft_runs: None,
             mft_bits: Vec::new(),
             mft0: None,
+            map_image: None,
         }
     }
 }
@@ -1165,22 +1169,28 @@ impl<'a> Writer<'a> {
         //    record rewrites it here, together with its `$MFTMirr` copy, so the two never diverge.
         let record0 = self.vol.record(0)?;
         let map = record0.attr(ATTR_BITMAP)?;
-        let map_in_clusters = map
-            .as_ref()
-            .is_some_and(|a| matches!(a.value, crate::attr::Value::NonResident(_)));
+        let map_in_clusters = plan.map_image.is_some()
+            || map
+                .as_ref()
+                .is_some_and(|a| matches!(a.value, crate::attr::Value::NonResident(_)));
         let mut map_cluster_write: Option<(Vec<DataRun>, Vec<u8>)> = None;
         let mft0 = if plan.mft0.is_none() && plan.mft_bits.is_empty() {
             None
         } else if map_in_clusters {
             // Large table: the map is a cluster stream, so the deltas are applied to that stream
             // and record 0 is only rewritten when the transaction itself grew `$MFT`.
-            if !plan.mft_bits.is_empty() {
-                let attr = map.as_ref().ok_or(Error::Corrupt("$MFT has no $BITMAP"))?;
-                let runs = match &attr.value {
-                    crate::attr::Value::NonResident(nr) => nr.runs.clone(),
-                    _ => Vec::new(),
+            if !plan.mft_bits.is_empty() || plan.map_image.is_some() {
+                let (runs, mut bytes) = match plan.map_image.clone() {
+                    Some(image) => image,
+                    None => {
+                        let attr = map.as_ref().ok_or(Error::Corrupt("$MFT has no $BITMAP"))?;
+                        let runs = match &attr.value {
+                            crate::attr::Value::NonResident(nr) => nr.runs.clone(),
+                            _ => Vec::new(),
+                        };
+                        (runs, self.vol.attr_bytes(attr)?)
+                    }
                 };
-                let mut bytes = self.vol.attr_bytes(attr)?;
                 for (n, in_use) in &plan.mft_bits {
                     let Some(byte) = bytes.get_mut((n / 8) as usize) else {
                         continue;
@@ -2141,12 +2151,47 @@ impl<'a> Writer<'a> {
         let (_, mut raw) = self.vol.mft().read_record_raw(0)?;
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
         replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
+
+        let capacity = size / rec_size;
+
+        // The map grows with the table (F-224): extend its stream so the new slots are named
+        // instead of falling back to the record scan. The attribute is small (a run list and three
+        // lengths), so it usually still fits; when it would not, the map keeps its old coverage and
+        // the tail is scanned — bookkeeping never fails a write.
+        if let Some(map) = rec0.attr(ATTR_BITMAP)? {
+            if let crate::attr::Value::NonResident(m) = &map.value {
+                let needed = capacity.div_ceil(8);
+                if needed > m.data_size {
+                    let total = needed.div_ceil(cs).max(runlist::total_clusters(&m.runs));
+                    let attr = nonresident_typed(ATTR_BITMAP, &m.runs, total * cs, needed);
+                    if attr.len() + 0x10 <= self.attr_room(&raw, ATTR_BITMAP)? {
+                        let grow_by = total.saturating_sub(runlist::total_clusters(&m.runs));
+                        let extra = if grow_by > 0 {
+                            alloc.alloc(grow_by)?
+                        } else {
+                            Vec::new()
+                        };
+                        for run in &extra {
+                            let lcn = run.lcn.expect("allocator never returns sparse runs");
+                            plan.writes
+                                .push((lcn * cs, vec![0u8; (run.length * cs) as usize]));
+                        }
+                        let new_runs = append_runs(&m.runs, &extra);
+                        let mut bytes = self.vol.attr_bytes(&map)?;
+                        bytes.resize((total * cs) as usize, 0);
+                        let attr = nonresident_typed(ATTR_BITMAP, &new_runs, total * cs, needed);
+                        replace_attr(&mut raw, ATTR_BITMAP, &attr)?;
+                        plan.map_image = Some((new_runs, bytes));
+                    }
+                }
+            }
+        }
+
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
 
         // The commit folds this record's new `$BITMAP` coverage in and writes record 0 with its
         // `$MFTMirr` copy.
         plan.mft0 = Some(raw);
-        let capacity = size / rec_size;
         plan.mft_runs = Some(runs);
         Ok(capacity)
     }

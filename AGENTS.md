@@ -186,8 +186,11 @@ first, because a bitmap can lie), every transaction that claims or releases a sl
 `Plan::mft_bits`, and `commit` folds them into record 0 and its `$MFTMirr` copy in the same commit. The
 map is resident on a table of up to 3,840 slots (`MFT_BITMAP_BYTES * 8`); a larger table keeps the same
 bit array in a cluster stream owned by record 0 (F-223), so `attr_bytes` reads both forms and the write
-path applies its deltas wherever the value lives — one transaction either way. Past whatever the map
-covers, the record scan still covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
+path applies its deltas wherever the value lives — one transaction either way. A `$MFT` growth also
+grows the map (F-224): `grow_mft` allocates the added map clusters, extends the run list and the value
+in record 0, and hands the new stream image to the commit; when the attribute would not fit in record
+0 the map keeps its old coverage and the tail is scanned, so bookkeeping never fails a write. Past
+whatever the map covers, the record scan still covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
 `ferrite repair --mft-bitmap` (F-221) rebuilds the map from the records — but only the map: any other
 finding makes it refuse with zero writes, because a map derived from broken records would bless the
 damage. A slot whose record lacks the `FILE` magic is empty, not corrupt.
