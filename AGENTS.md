@@ -203,7 +203,8 @@ in record 0, and hands the new stream image to the commit; when the attribute wo
 whatever the map covers, the record scan still covers the tail. `verify` reports `MFT_BITMAP_MISMATCH` (0x2004) for either direction, and
 `ferrite repair --mft-bitmap` (F-221) rebuilds the map from the records — but only the map: any other
 finding makes it refuse with zero writes, because a map derived from broken records would bless the
-damage. A slot whose record lacks the `FILE` magic is empty, not corrupt.
+damage. A slot whose record lacks the `FILE` magic is empty, not corrupt. (Codes:
+`MFT_BITMAP_MISMATCH` 0x2004, `INDEX_KEY_STALE` 0x7007.)
 
 `$MFTMirr` holds records 0–3 verbatim; `ferrite repair --mirror` (F-222) copies those four records
 from `$MFT` over the backup. It is the only repair that copies bytes without interpreting them, so it

@@ -2086,3 +2086,111 @@ fn t_225_repair_all_orders_the_repairs() {
     vol.close_clean().expect("clean unmount");
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
+
+/// T-228 / F-228: a directory whose key carries the wrong size is reported, and rebuilding the
+/// index from the records puts the true size back.
+#[test]
+fn t_228_a_stale_key_is_reported_and_rebuilt() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let clean = image();
+    let (root_off, rec_size) = {
+        let vol = open(&clean);
+        (
+            vol.mft_record_offset(5).expect("root offset"),
+            vol.record_size() as usize,
+        )
+    };
+    let raw = record_bytes_at(&clean, root_off, rec_size);
+    let pos = attr_offset(&raw, 0x90);
+    let value_rel = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+    let value_at = root_off + (pos + value_rel) as u64;
+
+    // Find the key for "notes.txt" by its name units, and step back to its start.
+    let units: Vec<u8> = "notes.txt"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let value_len = u32::from_le_bytes([
+        raw[pos + 0x10],
+        raw[pos + 0x11],
+        raw[pos + 0x12],
+        raw[pos + 0x13],
+    ]) as usize;
+    let value = record_bytes_at(&clean, value_at, value_len.max(0x200));
+    let name_at = value
+        .windows(units.len())
+        .position(|w| w == units.as_slice())
+        .expect("the key for notes.txt");
+    assert!(name_at >= 0x42, "a key precedes its name");
+    let key_at = name_at - 0x42;
+    let size_field = value_at + (key_at + 0x30) as u64;
+
+    let mut broken = clean.clone();
+    write_at(&mut broken, size_field, &12_345u64.to_le_bytes());
+    let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
+    let stale: Vec<_> = findings
+        .iter()
+        .filter(|f| f.code == verify::INDEX_KEY_STALE)
+        .collect();
+    assert_eq!(
+        stale.len(),
+        1,
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    assert!(stale[0].detail.contains("12345"), "{}", stale[0].detail);
+
+    let dev = Arc::new(MemDevice::new(broken));
+    let wal_dir = std::env::temp_dir().join(format!(
+        "ferrite-stale-key-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let report = repair::repair_indexes(&vol).expect("repair runs");
+    assert!(report.refused.is_none(), "{:?}", report.refused);
+    assert_eq!(report.rebuilt.len(), 1, "{:?}", report.rebuilt);
+    vol.close_clean().expect("clean unmount");
+
+    let fixed = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(fixed.clone())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // Writes keep the key fresh: an append changes the size, and verify still agrees.
+    let wal2 = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal2).expect("open rw");
+    vol.append("/notes.txt", b" more").expect("append");
+    vol.close_clean().expect("clean unmount");
+    let findings = verify::verify_device(Arc::new(MemDevice::new(dev.snapshot())));
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+    let vol = open(&dev.snapshot());
+    assert_eq!(
+        vol.read_file("/notes.txt").expect("read"),
+        b"hello verifier more"
+    );
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}

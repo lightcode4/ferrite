@@ -85,6 +85,8 @@ pub const INDEX_UNSORTED: u32 = 0x7003;
 pub const INDEX_CYCLE: u32 = 0x7004;
 pub const INDEX_NAME_MISMATCH: u32 = 0x7005;
 pub const INDEX_SEPARATOR_MISMATCH: u32 = 0x7006;
+/// A key whose size fields disagree with the record it names (F-228).
+pub const INDEX_KEY_STALE: u32 = 0x7007;
 
 /// `$UpCase`: wrong length, or it does not fold ASCII.
 pub const UPCASE_SIZE: u32 = 0x5001;
@@ -686,6 +688,21 @@ fn check_index(vol: &Volume, dir: u64, records: u64, out: &mut Vec<Finding>) {
                 ));
             }
 
+            // A directory shows a file's size straight out of its key, so a key that disagrees
+            // with the record is a lie the Finder would repeat (F-228).
+            if let Some((alloc, size)) = name_fields(vol, file, dir) {
+                if e.name.alloc_size != alloc || e.name.size != size {
+                    out.push(Finding::new(
+                        INDEX_KEY_STALE,
+                        Class::Index,
+                        format!(
+                            "directory {dir} says {shown:?} is {} bytes ({} allocated); the record says {} ({} allocated)",
+                            e.name.size, e.name.alloc_size, size, alloc
+                        ),
+                    ));
+                }
+            }
+
             if seen
                 .iter()
                 .any(|existing| vol.upcase().cmp_name(existing, &e.name.name).is_eq())
@@ -726,6 +743,28 @@ fn push_children(
             queue.push_back(vcn);
         }
     }
+}
+
+/// The sizes carried by a record's `$FILE_NAME` for one parent, as (allocated, size).
+fn name_fields(vol: &Volume, record: u64, parent: u64) -> Option<(u64, u64)> {
+    let rec = vol.record(record).ok()?;
+    for a in rec.attributes().ok()? {
+        if a.type_code != crate::attr::ATTR_FILE_NAME {
+            continue;
+        }
+        let v = vol.attr_bytes(&a).ok()?;
+        if v.len() < 0x38 {
+            continue;
+        }
+        let link_parent = u64::from_le_bytes(v[0..8].try_into().ok()?) & 0x0000_FFFF_FFFF_FFFF;
+        if link_parent != parent {
+            continue;
+        }
+        let alloc = u64::from_le_bytes(v[0x28..0x30].try_into().ok()?);
+        let size = u64::from_le_bytes(v[0x30..0x38].try_into().ok()?);
+        return Some((alloc, size));
+    }
+    None
 }
 
 /// Every `$FILE_NAME` a record carries, as storage units (one per hard link).
