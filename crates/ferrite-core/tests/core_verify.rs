@@ -973,3 +973,86 @@ fn t_216_cli_write_verbs() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// T-217 / F-217: `ls` walks, bounds, and shows columns.
+///
+/// A recursive listing is one connection to the volume and comes back in index order; `--depth`
+/// bounds the walk, `--long` adds the columns an operator asks for, and the JSON form carries the
+/// path of every row so a script never has to rebuild it.
+#[test]
+fn t_217_ls_recursive_and_long() {
+    use std::process::Command;
+
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string()
+    });
+    let tmp = std::env::temp_dir().join(format!("ferrite-ls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let image = tmp.join("ls.img");
+    let image_s = image.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(&bin)
+            .args(args)
+            .output()
+            .expect("spawn ferrite");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    let (code, _, err) = run(&["image", "create", &image_s, "--size", "8MiB"]);
+    assert_eq!(code, 0, "image create failed: {err}");
+
+    // Flat: the demo tree has nine top-level names.
+    let (code, flat, err) = run(&["ls", &image_s]);
+    assert_eq!(code, 0, "ls failed: {err}");
+    assert_eq!(flat.lines().count(), 9, "{flat}");
+
+    // Recursive: the walk reaches `many/file089.txt` and `docs/spec.md`.
+    let (code, deep, err) = run(&["ls", &image_s, "-R"]);
+    assert_eq!(code, 0, "ls -R failed: {err}");
+    assert!(deep.lines().count() > 95, "{}", deep.lines().count());
+    assert!(
+        deep.contains("/many/file089.txt"),
+        "{}",
+        &deep[..200.min(deep.len())]
+    );
+    assert!(deep.contains("/docs/spec.md"));
+
+    // Depth 1 stops at the top level, so nothing nested appears.
+    let (code, shallow, err) = run(&["ls", &image_s, "-R", "--depth", "1"]);
+    assert_eq!(code, 0, "ls --depth failed: {err}");
+    assert_eq!(shallow.lines().count(), 9, "{shallow}");
+    assert!(!shallow.contains("file089.txt"));
+
+    // Subtree listing: `ls img docs` lists inside that directory by bare name.
+    let (code, docs, err) = run(&["ls", &image_s, "/docs"]);
+    assert_eq!(code, 0, "ls /docs failed: {err}");
+    assert!(
+        docs.contains("spec.md") && docs.contains("notes.txt"),
+        "{docs}"
+    );
+
+    // Long form: one line per entry with size, link count, record and mtime columns.
+    let (code, long, err) = run(&["ls", &image_s, "-l", "/docs"]);
+    assert_eq!(code, 0, "ls -l failed: {err}");
+    let first = long.lines().next().unwrap_or_default();
+    assert_eq!(first.split_whitespace().count(), 6, "{first}");
+    assert!(first.starts_with('-'), "{first}");
+
+    // JSON carries the path of every row and the depth it was found at.
+    let (code, js, err) = run(&["ls", &image_s, "-R", "--json"]);
+    assert_eq!(code, 0, "ls --json failed: {err}");
+    assert!(js.contains("\"path\":\"/docs/spec.md\""), "{js}");
+    assert!(js.contains("\"level\":2"), "{js}");
+
+    // A missing directory is still not-found, not an empty listing.
+    let (code, _, _) = run(&["ls", &image_s, "/nope"]);
+    assert_eq!(code, 3);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -81,6 +81,11 @@ impl Times {
     }
 }
 
+/// Windows `FILETIME` (100 ns ticks since 1601) to Unix seconds. Exact for whole seconds.
+pub fn filetime_to_unix(filetime: u64) -> i64 {
+    (filetime / 10_000_000) as i64 - 11_644_473_600
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub record: u64,

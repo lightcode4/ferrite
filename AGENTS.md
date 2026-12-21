@@ -91,7 +91,7 @@ accepted; on a Command-Line-Tools-only box call `cargo`/`cargo xtask` directly.
 
 ```bash
 cargo run -p ferrite-cli -- info    <image>
-cargo run -p ferrite-cli -- ls      <image> [dir]
+cargo run -p ferrite-cli -- ls      <image> [dir] [-R] [--depth N] [-l] [--json]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
 cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--index]

@@ -93,7 +93,7 @@ fn usage() -> u8 {
     eprintln!(
         "usage:
   ferrite info <image> [--json]
-  ferrite ls <image> [path] [--json]
+  ferrite ls <image> [path] [-R|--recursive] [--depth N] [-l|--long] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
   ferrite repair <image> [--wal DIR] [--index] [--json]
@@ -128,7 +128,33 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
     }
     let json = args.iter().any(|a| a == "--json");
     let deep = args.iter().any(|a| a == "--deep");
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    // Flags never land in `positional`, and a flag that takes a value swallows it, so
+    // `ls img --depth 2` has one positional (`img`) rather than three.
+    const VALUED: [&str; 7] = [
+        "--wal",
+        "--depth",
+        "--size",
+        "--cluster",
+        "--label",
+        "-o",
+        "--out",
+    ];
+    let mut positional: Vec<&String> = Vec::new();
+    let mut skip_next = false;
+    for a in args.iter() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if VALUED.contains(&a.as_str()) {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        positional.push(a);
+    }
 
     match args[0].as_str() {
         "info" => {
@@ -192,35 +218,94 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 return Ok(usage());
             };
             let vol = open(path)?;
-            let dir = positional.get(2).map(|s| s.as_str()).unwrap_or("");
-            let entries = vol.list(dir)?;
+            let start = positional.get(2).map(|s| s.as_str()).unwrap_or("");
+
+            // `-R` walks, `--depth N` bounds the walk, `-l` adds the columns `ls` normally has.
+            let recursive = args.iter().any(|a| a == "--recursive" || a == "-R");
+            let long = args.iter().any(|a| a == "--long" || a == "-l");
+            let depth: usize = args
+                .iter()
+                .position(|a| a == "--depth")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(if recursive { usize::MAX } else { 1 });
+
+            // (path, entry, level) in listing order, so a recursive listing reads like `ls -R`
+            // and a JSON consumer gets the same order.
+            let mut rows: Vec<(String, ferrite_core::fs::Entry, usize)> = Vec::new();
+            let mut queue: Vec<(String, usize)> = vec![(start.to_string(), 0)];
+            while let Some((at, level)) = queue.pop() {
+                if level >= depth {
+                    continue;
+                }
+                let children = vol.list(&at)?;
+                let mut pending = Vec::new();
+                for e in children {
+                    let child = if at.is_empty() || at == "/" {
+                        format!("/{}", e.name)
+                    } else {
+                        format!("{}/{}", at.trim_end_matches('/'), e.name)
+                    };
+                    let descend = e.is_dir;
+                    rows.push((child.clone(), e, level + 1));
+                    if descend {
+                        // Pushed now, popped later: reverse the order so the stack yields it
+                        // front-to-back, matching the index order the listing was read in.
+                        pending.push((child, level + 1));
+                    }
+                }
+                for entry in pending.into_iter().rev() {
+                    queue.push(entry);
+                }
+            }
+
             if json {
-                let items: Vec<String> = entries
+                let items: Vec<String> = rows
                     .iter()
-                    .map(|e| {
+                    .map(|(at, e, level)| {
                         format!(
-                            "{{\"name\":{},\"size\":{},\"dir\":{},\"record\":{}}}",
+                            "{{\"path\":{},\"name\":{},\"size\":{},\"dir\":{},\"record\":{},\"level\":{}}}",
+                            json_string(at),
                             json_string(&e.name),
                             e.size,
                             e.is_dir,
-                            e.record
+                            e.record,
+                            level
                         )
                     })
                     .collect();
                 println!(
                     "{{\"schema\":{},\"command\":\"ls\",\"path\":{},\"entries\":[{}]}}",
                     JSON_SCHEMA,
-                    json_string(if dir.is_empty() { "/" } else { dir }),
+                    json_string(if start.is_empty() { "/" } else { start }),
                     items.join(",")
                 );
             } else {
-                for e in entries {
-                    println!(
-                        "{:<4} {:>10}  {}",
-                        if e.is_dir { "d" } else { "-" },
-                        if e.is_dir { 0 } else { e.size },
-                        e.name
-                    );
+                for (at, e, _) in &rows {
+                    let shown = if recursive {
+                        at.as_str()
+                    } else {
+                        e.name.as_str()
+                    };
+                    if long {
+                        let nlink = vol.nlink(at).unwrap_or(1);
+                        println!(
+                            "{} {:>10} {:>6} {:>6} {:>12}  {}",
+                            if e.is_dir { "d" } else { "-" },
+                            e.size,
+                            nlink,
+                            e.record,
+                            ferrite_core::fs::filetime_to_unix(e.modified),
+                            shown
+                        );
+                    } else {
+                        println!(
+                            "{:<4} {:>10}  {}",
+                            if e.is_dir { "d" } else { "-" },
+                            if e.is_dir { 0 } else { e.size },
+                            shown
+                        );
+                    }
                 }
             }
             Ok(EXIT_OK)
