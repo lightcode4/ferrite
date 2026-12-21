@@ -1056,3 +1056,97 @@ fn t_217_ls_recursive_and_long() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// T-218 / F-218: extract, inspect and duplicate — the rest of the file-manager verbs.
+///
+/// `get` returns bytes identical to what `cat` shows, `stat` reports the record's own numbers
+/// (including link count and xattr names) under the same JSON envelope, and `cp` duplicates a
+/// file inside the volume while refusing directories.
+#[test]
+fn t_218_cli_get_stat_cp() {
+    use std::process::Command;
+
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string()
+    });
+    let tmp = std::env::temp_dir().join(format!("ferrite-getstat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let image = tmp.join("g.img");
+    let image_s = image.to_string_lossy().to_string();
+    let out = tmp.join("out.bin");
+    let out_s = out.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let o = Command::new(&bin)
+            .args(args)
+            .output()
+            .expect("spawn ferrite");
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+
+    let (code, _, err) = run(&["image", "create", &image_s, "--size", "8MiB"]);
+    assert_eq!(code, 0, "image create failed: {err}");
+
+    // get: the host file matches what cat prints, byte for byte.
+    let (code, cat, err) = run(&["cat", &image_s, "/hello.txt"]);
+    assert_eq!(code, 0, "cat failed: {err}");
+    let (code, _, err) = run(&["get", &image_s, "/hello.txt", &out_s]);
+    assert_eq!(code, 0, "get failed: {err}");
+    let fetched = std::fs::read_to_string(&out).expect("host file");
+    assert_eq!(fetched, cat, "get must return the same bytes cat shows");
+    assert_eq!(fetched, "hello from ferrite\n");
+
+    // stat: the record's own numbers, and the same envelope as every other command.
+    let (code, st, err) = run(&["stat", &image_s, "/hello.txt", "--json"]);
+    assert_eq!(code, 0, "stat failed: {err}");
+    assert!(st.contains("\"schema\":1"), "{st}");
+    assert!(st.contains("\"command\":\"stat\""), "{st}");
+    assert!(st.contains("\"size\":19"), "{st}");
+    assert!(st.contains("\"nlink\":1"), "{st}");
+    assert!(st.contains("\"xattrs\":[]"), "{st}");
+    assert!(st.contains("\"record\":"), "{st}");
+
+    // A directory stats as one, and a long name still parses.
+    let (code, dst, err) = run(&["stat", &image_s, "/docs", "--json"]);
+    assert_eq!(code, 0, "stat /docs failed: {err}");
+    assert!(dst.contains("\"dir\":true"), "{dst}");
+
+    // cp within the volume: a new name, same bytes, and both records survive.
+    let (code, _, err) = run(&["cp", &image_s, "/hello.txt", "/copies/hello.txt"]);
+    assert_eq!(code, 3, "cp into a missing directory is not-found: {err}");
+    let (code, cp, err) = run(&["cp", &image_s, "/hello.txt", "/hello-copy.txt", "--json"]);
+    assert_eq!(code, 0, "cp failed: {err}");
+    assert!(cp.contains("\"bytes\":19"), "{cp}");
+    let (code, a, _) = run(&["cat", &image_s, "/hello.txt"]);
+    let (code2, b, _) = run(&["cat", &image_s, "/hello-copy.txt"]);
+    assert_eq!((code, code2), (0, 0));
+    assert_eq!(a, b);
+
+    // cp onto an existing file replaces its contents instead of adding a second name.
+    let (code, _, err) = run(&["cp", &image_s, "/hello.txt", "/hello-copy.txt"]);
+    assert_eq!(code, 0, "cp replace failed: {err}");
+    let (_, listed, _) = run(&["ls", &image_s]);
+    assert_eq!(
+        listed.matches("hello-copy.txt").count(),
+        1,
+        "one name, not two: {listed}"
+    );
+
+    // cp refuses a directory source, and get reports a missing name as not-found.
+    let (code, _, _) = run(&["cp", &image_s, "/docs", "/docs2"]);
+    assert_eq!(code, 2);
+    let (code, _, _) = run(&["get", &image_s, "/missing.txt", &out_s]);
+    assert_eq!(code, 3);
+
+    // Nothing this feature did left the volume inconsistent.
+    let (code, verify, err) = run(&["verify", &image_s, "--deep", "--json"]);
+    assert_eq!(code, 0, "verify failed: {err}");
+    assert!(verify.contains("\"findings\":[]"), "{verify}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

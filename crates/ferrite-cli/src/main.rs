@@ -103,6 +103,9 @@ fn usage() -> u8 {
   ferrite put <image> <host-file> <path> [--wal DIR] [--json]
   ferrite rm <image> <path> [--recursive] [--wal DIR] [--json]
   ferrite mv <image> <from> <to> [--wal DIR] [--json]
+  ferrite get <image> <path> <host-file> [--json]
+  ferrite stat <image> <path> [--json]
+  ferrite cp <image> <from> <to> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
 exit codes:
@@ -606,6 +609,125 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 );
             } else {
                 println!("{path}: wrote {} bytes to {target}", data.len());
+            }
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "get" => {
+            // `ferrite get <image> <path> <host-file>` — extract one file to the host (F-218).
+            let (Some(path), Some(target), Some(out)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let vol = open(path)?;
+            let data = vol.read_file(target)?;
+            std::fs::write(out, &data).map_err(Error::Io)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"get\",\"bytes\":{},\"path\":{}}}",
+                    JSON_SCHEMA,
+                    data.len(),
+                    json_string(target)
+                );
+            } else {
+                println!("{path}: wrote {} bytes from {target} to {out}", data.len());
+            }
+            Ok(EXIT_OK)
+        }
+        "stat" => {
+            // `ferrite stat <image> <path>` — everything the record says, in one object (F-218).
+            let (Some(path), Some(target)) = (positional.get(1), positional.get(2)) else {
+                return Ok(usage());
+            };
+            let vol = open(path)?;
+            let e = vol.lookup(target)?;
+            let nlink = vol.nlink(target)?;
+            let xattrs = vol.list_xattrs(target).unwrap_or_default();
+            let created = ferrite_core::fs::filetime_to_unix(e.created);
+            let modified = ferrite_core::fs::filetime_to_unix(e.modified);
+            let accessed = ferrite_core::fs::filetime_to_unix(e.accessed);
+            if json {
+                let names: Vec<String> = xattrs.iter().map(|n| json_string(n)).collect();
+                println!(
+                    "{{\"schema\":{},\"command\":\"stat\",\"path\":{},\"record\":{},\"dir\":{},\"size\":{},\"alloc_size\":{},\"flags\":{},\"nlink\":{},\"created\":{},\"modified\":{},\"accessed\":{},\"xattrs\":[{}]}}",
+                    JSON_SCHEMA,
+                    json_string(target),
+                    e.record,
+                    e.is_dir,
+                    e.size,
+                    e.alloc_size,
+                    e.flags,
+                    nlink,
+                    created,
+                    modified,
+                    accessed,
+                    names.join(",")
+                );
+            } else {
+                println!("{path}: {target}");
+                println!("  record     {}", e.record);
+                println!(
+                    "  type       {}",
+                    if e.is_dir { "directory" } else { "file" }
+                );
+                println!("  size       {} bytes", e.size);
+                println!("  allocated  {} bytes", e.alloc_size);
+                println!("  flags      {:#010x}", e.flags);
+                println!("  links      {nlink}");
+                println!("  created    {created}");
+                println!("  modified   {modified}");
+                println!("  accessed   {accessed}");
+                if !xattrs.is_empty() {
+                    println!("  xattrs     {}", xattrs.join(", "));
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        "cp" => {
+            // `ferrite cp <image> <from> <to>` — copy one file inside the volume, replacing the
+            // target's contents if it exists (F-218). Directories are refused: a tree copy is a
+            // different feature with its own transaction budget.
+            let (Some(path), Some(from), Some(to)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            let source = vol.lookup(from)?;
+            if source.is_dir {
+                vol.close_clean()?;
+                eprintln!("ferrite: {from} is a directory; cp copies files only");
+                return Ok(EXIT_USAGE);
+            }
+            let data = vol.read_file(from)?;
+            let (parent, name) = split_path(to);
+            match vol.lookup(to) {
+                Ok(entry) if entry.is_dir => {
+                    vol.close_clean()?;
+                    return Err(Error::NotDir);
+                }
+                Ok(_) => {
+                    vol.truncate(to, 0)?;
+                    if !data.is_empty() {
+                        vol.append(to, &data)?;
+                    }
+                }
+                Err(_) => {
+                    vol.create_file(&parent, &name, &data)?;
+                }
+            }
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"cp\",\"bytes\":{},\"from\":{},\"to\":{}}}",
+                    JSON_SCHEMA,
+                    data.len(),
+                    json_string(from),
+                    json_string(to)
+                );
+            } else {
+                println!("{path}: {from} -> {to} ({} bytes)", data.len());
             }
             vol.close_clean()?;
             Ok(EXIT_OK)
