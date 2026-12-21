@@ -387,6 +387,60 @@ pub unsafe extern "C" fn frt_readdir(
     }
 }
 
+/// Free space and geometry as JSON, the numbers `statfs` needs (F-242).
+///
+/// # Safety
+/// `h` must be a live handle and `out_json` writable; free the result with `frt_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_statfs(h: *mut FrtVolume, out_json: *mut *mut c_char) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    if out_json.is_null() {
+        return 22;
+    }
+    match vol.vol.info() {
+        Ok(info) => {
+            let json = format!(
+                "{{\"cluster_size\":{},\"cluster_count\":{},\"free_clusters\":{},\"free_bytes\":{},\"size_bytes\":{},\"read_only\":{}}}",
+                info.cluster_size,
+                info.cluster_count,
+                info.free_clusters,
+                info.free_bytes,
+                info.size_bytes,
+                info.read_only
+            );
+            match CString::new(json) {
+                Ok(text) => {
+                    // SAFETY: checked non-null; ownership passes to the caller.
+                    unsafe { *out_json = text.into_raw() };
+                    0
+                }
+                Err(_) => 22,
+            }
+        }
+        Err(e) => errno_of(&e),
+    }
+}
+
+/// Set a file's length — `setattr` with a new size (F-242). Growing is sparse.
+///
+/// # Safety
+/// `h` must be a live writable handle and `path` a NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frt_truncate(h: *mut FrtVolume, path: *const c_char, size: u64) -> i32 {
+    let Some(vol) = (unsafe { handle(h) }) else {
+        return 22;
+    };
+    let Some(path) = (unsafe { c_str(path) }) else {
+        return 22;
+    };
+    match vol.vol.truncate(path, size) {
+        Ok(()) => 0,
+        Err(e) => errno_of(&e),
+    }
+}
+
 /// Free a string from `frt_list`.
 ///
 /// # Safety
