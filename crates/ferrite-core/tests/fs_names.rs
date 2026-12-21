@@ -954,3 +954,114 @@ fn t_219_separator_root_picks_the_block() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+/// T-229 / F-229: a file with more names than one record holds spills into an extension record,
+/// and every operation — lookup, read, rename, unlink, verify — still sees one file.
+#[test]
+fn t_229_names_overflow_into_an_extension_record() {
+    let opts = ImageOptions {
+        tree: vec![mkfs::Node::file("a.txt", b"body bytes".to_vec())],
+        ..ImageOptions::default()
+    };
+    let img = mkfs::build(&opts).expect("image builds");
+    let dir = wal_dir("overflow");
+    let dev = Arc::new(MemDevice::new(img));
+
+    let long_name = |i: usize| format!("link-{i}-{}", "n".repeat(90));
+
+    let rec = {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+        let rec = vol.lookup("a.txt").expect("lookup").record;
+        for i in 0..6 {
+            vol.link("a.txt", &format!("/{}", long_name(i)))
+                .expect("link");
+        }
+        assert_eq!(vol.nlink("a.txt").expect("nlink"), 7);
+        let exts = vol.extension_records(rec).expect("extensions");
+        assert!(!exts.is_empty(), "the extra names need an extension record");
+        let base_names = vol
+            .record(rec)
+            .expect("record")
+            .attrs(ferrite_core::attr::ATTR_FILE_NAME)
+            .expect("attrs")
+            .len();
+        assert_eq!(base_names, 1, "the base record keeps one name");
+        for i in 0..6 {
+            assert_eq!(
+                vol.read_file(&format!("/{}", long_name(i))).expect("read"),
+                b"body bytes",
+                "name {i} does not reach the data"
+            );
+        }
+        vol.close_clean().expect("clean unmount");
+        rec
+    };
+
+    // A read-only mount agrees on the count, and the volume verifies clean.
+    {
+        let vol = Volume::open(dev.clone()).expect("open ro");
+        assert_eq!(vol.nlink(&format!("/{}", long_name(3))).expect("nlink"), 7);
+        let findings = ferrite_core::verify::verify_device(dev.clone());
+        assert!(
+            findings.is_empty(),
+            "{:?}",
+            findings
+                .iter()
+                .map(|f| (f.code, &f.detail))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Renaming a spilled name and unlinking another keeps the shape honest.
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+        vol.rename(&format!("/{}", long_name(5)), "/moved.txt")
+            .expect("rename a spilled name");
+        vol.unlink(&format!("/{}", long_name(0)))
+            .expect("unlink a spilled name");
+        assert_eq!(vol.nlink("a.txt").expect("nlink"), 6);
+        assert_eq!(vol.read_file("/moved.txt").expect("read"), b"body bytes");
+        vol.close_clean().expect("clean unmount");
+    }
+    let findings = ferrite_core::verify::verify_device(dev.clone());
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // Dropping every extra name collapses the file back into one record.
+    {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+        for i in 1..5 {
+            vol.unlink(&format!("/{}", long_name(i))).expect("unlink");
+        }
+        vol.unlink("/moved.txt").expect("unlink the renamed link");
+        assert_eq!(vol.nlink("a.txt").expect("nlink"), 1);
+        assert!(
+            vol.extension_records(rec).expect("extensions").is_empty(),
+            "the extension record was freed"
+        );
+        vol.close_clean().expect("clean unmount");
+    }
+    let findings = ferrite_core::verify::verify_device(dev.clone());
+    assert!(
+        findings.is_empty(),
+        "{:?}",
+        findings
+            .iter()
+            .map(|f| (f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // The record still reads after the collapse.
+    let vol = Volume::open(dev.clone()).expect("open ro");
+    assert_eq!(vol.read_file("/a.txt").expect("read"), b"body bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -21,6 +21,7 @@ pub enum Class {
     Upcase,
     Journal,
     Index,
+    AttrList,
 }
 
 impl Class {
@@ -33,6 +34,7 @@ impl Class {
             Class::Upcase => "upcase",
             Class::Index => "index",
             Class::Journal => "journal",
+            Class::AttrList => "attrlist",
         }
     }
 }
@@ -87,6 +89,9 @@ pub const INDEX_NAME_MISMATCH: u32 = 0x7005;
 pub const INDEX_SEPARATOR_MISMATCH: u32 = 0x7006;
 /// A key whose size fields disagree with the record it names (F-228).
 pub const INDEX_KEY_STALE: u32 = 0x7007;
+
+/// `$ATTRIBUTE_LIST`: an entry that names a record, or an attribute, that is not there (F-229).
+pub const ATTRIBUTE_LIST_BROKEN: u32 = 0x8001;
 
 /// `$UpCase`: wrong length, or it does not fold ASCII.
 pub const UPCASE_SIZE: u32 = 0x5001;
@@ -442,14 +447,120 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         }
     }
 
+    // `$ATTRIBUTE_LIST`: every entry must name a record that exists, is in use, and really holds
+    // that attribute. An entry that points at nothing is how a record silently loses a name or a
+    // stream — the attribute is on disk but unreachable, or the list says "there" and nothing is
+    // there (F-229).
+    for n in &in_use {
+        let Ok(rec) = vol.record(*n) else { continue };
+        let Ok(Some(list)) = rec.attr(crate::attr::ATTR_ATTRIBUTE_LIST) else {
+            continue;
+        };
+        let Ok(value) = vol.attr_bytes(&list) else {
+            out.push(Finding::new(
+                ATTRIBUTE_LIST_BROKEN,
+                Class::AttrList,
+                format!("record {n} has an unreadable $ATTRIBUTE_LIST"),
+            ));
+            continue;
+        };
+        let entries = match crate::attr::parse_list(&value) {
+            Ok(e) => e,
+            Err(e) => {
+                out.push(Finding::new(
+                    ATTRIBUTE_LIST_BROKEN,
+                    Class::AttrList,
+                    format!("record {n} has an unparsable $ATTRIBUTE_LIST: {e}"),
+                ));
+                continue;
+            }
+        };
+        let mut listed_here = 0usize;
+        for e in &entries {
+            if e.record == *n {
+                listed_here += 1;
+                continue;
+            }
+            let target = match vol.record(e.record) {
+                Ok(t) if t.in_use() && t.is_extension() && t.base_record == *n => t,
+                Ok(_) => {
+                    out.push(Finding::new(
+                        ATTRIBUTE_LIST_BROKEN,
+                        Class::AttrList,
+                        format!(
+                            "record {n}'s list points at record {} which is not its extension",
+                            e.record
+                        ),
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    out.push(Finding::new(
+                        ATTRIBUTE_LIST_BROKEN,
+                        Class::AttrList,
+                        format!(
+                            "record {n}'s list points at record {}, which is unreadable: {err}",
+                            e.record
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let held = target
+                .attributes()
+                .map(|attrs| {
+                    attrs
+                        .iter()
+                        .any(|a| a.type_code == e.type_code && a.id == e.id)
+                })
+                .unwrap_or(false);
+            if !held {
+                out.push(Finding::new(
+                    ATTRIBUTE_LIST_BROKEN,
+                    Class::AttrList,
+                    format!(
+                        "record {n}'s list says attribute 0x{:X}/{} is in record {}, but it is not",
+                        e.type_code, e.id, e.record
+                    ),
+                ));
+            }
+        }
+        if listed_here == 0 {
+            out.push(Finding::new(
+                ATTRIBUTE_LIST_BROKEN,
+                Class::AttrList,
+                format!("record {n}'s list names no attribute in the record itself"),
+            ));
+        }
+    }
+
     // Orphans: an in-use user record no directory index points at.
     let reachable = reachable(vol);
     for n in in_use {
         if n >= 16 && !reachable.contains(&n) {
-            let name = vol
-                .record(n)
+            // An extension record is not a file: it is reachable through its base record's list.
+            let Ok(rec) = vol.record(n) else { continue };
+            if rec.is_extension() {
+                if vol
+                    .record(rec.base_record)
+                    .map(|b| !b.in_use())
+                    .unwrap_or(true)
+                {
+                    out.push(Finding::new(
+                        ATTRIBUTE_LIST_BROKEN,
+                        Class::AttrList,
+                        format!(
+                            "record {n} says it extends record {}, which is not a live record",
+                            rec.base_record
+                        ),
+                    ));
+                }
+                continue;
+            }
+            let name = rec
+                .file_name()
                 .ok()
-                .and_then(|r| r.file_name().ok().flatten())
+                .flatten()
                 .map(|f| String::from_utf16_lossy(&f.name))
                 .unwrap_or_default();
             out.push(Finding::new(
@@ -747,12 +858,8 @@ fn push_children(
 
 /// The sizes carried by a record's `$FILE_NAME` for one parent, as (allocated, size).
 fn name_fields(vol: &Volume, record: u64, parent: u64) -> Option<(u64, u64)> {
-    let rec = vol.record(record).ok()?;
-    for a in rec.attributes().ok()? {
-        if a.type_code != crate::attr::ATTR_FILE_NAME {
-            continue;
-        }
-        let v = vol.attr_bytes(&a).ok()?;
+    // Every name the record carries, including any that live in an extension record (F-229).
+    for v in vol.link_values(record).ok()? {
         if v.len() < 0x38 {
             continue;
         }
@@ -767,18 +874,14 @@ fn name_fields(vol: &Volume, record: u64, parent: u64) -> Option<(u64, u64)> {
     None
 }
 
-/// Every `$FILE_NAME` a record carries, as storage units (one per hard link).
+/// Every `$FILE_NAME` a record carries, as storage units (one per hard link), including the ones
+/// that live in extension records (F-229).
 fn names_of(vol: &Volume, record: u64) -> Vec<Vec<u16>> {
-    let Ok(rec) = vol.record(record) else {
+    let Ok(values) = vol.link_values(record) else {
         return Vec::new();
     };
-    let Ok(attrs) = rec.attributes() else {
-        return Vec::new();
-    };
-    attrs
+    values
         .into_iter()
-        .filter(|a| a.type_code == crate::attr::ATTR_FILE_NAME)
-        .filter_map(|a| vol.attr_bytes(&a).ok())
         .filter_map(|v| {
             if v.len() < 0x42 {
                 return None;

@@ -132,6 +132,11 @@ impl Record {
         self.flags & 0x0001 != 0
     }
 
+    /// True when this record only holds attributes for another record (F-229).
+    pub fn is_extension(&self) -> bool {
+        self.in_use() && self.base_record != 0 && self.base_record != self.number
+    }
+
     /// Undo the update-sequence protection in place, verifying every sector marker.
     ///
     /// Write paths call this to obtain the record's true bytes, patch a field, then `refix`.

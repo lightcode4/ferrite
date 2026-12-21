@@ -496,6 +496,51 @@ impl Volume {
         read_attribute_stream(self.dev.as_ref(), a, self.cluster_size)
     }
 
+    /// Every `$FILE_NAME` value a record carries, following `$ATTRIBUTE_LIST` (F-229).
+    ///
+    /// NTFS lets a record overflow: the extra names live in extension records, and the base
+    /// record's `$ATTRIBUTE_LIST` says which record holds each attribute. A reader that only looks
+    /// at the base record under-counts `st_nlink` and cannot see — or drop — a hostile-looking
+    /// link, so every name lookup goes through here.
+    pub fn link_values(&self, record: u64) -> Result<Vec<Vec<u8>>> {
+        let rec = self.record(record)?;
+        let mut out = Vec::new();
+        for a in rec.attrs(crate::attr::ATTR_FILE_NAME)? {
+            out.push(self.attr_bytes(&a)?);
+        }
+        let Some(list) = rec.attr(crate::attr::ATTR_ATTRIBUTE_LIST)? else {
+            return Ok(out);
+        };
+        let entries = crate::attr::parse_list(&self.attr_bytes(&list)?)?;
+        for e in entries {
+            if e.type_code != crate::attr::ATTR_FILE_NAME || e.record == record {
+                continue;
+            }
+            let ext = self.record(e.record)?;
+            for a in ext.attrs(crate::attr::ATTR_FILE_NAME)? {
+                if a.id == e.id {
+                    out.push(self.attr_bytes(&a)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The record numbers an `$ATTRIBUTE_LIST` points at besides this one, in list order (F-229).
+    pub fn extension_records(&self, record: u64) -> Result<Vec<u64>> {
+        let rec = self.record(record)?;
+        let Some(list) = rec.attr(crate::attr::ATTR_ATTRIBUTE_LIST)? else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<u64> = Vec::new();
+        for e in crate::attr::parse_list(&self.attr_bytes(&list)?)? {
+            if e.record != record && !out.contains(&e.record) {
+                out.push(e.record);
+            }
+        }
+        Ok(out)
+    }
+
     /// Read a file's unnamed `$DATA`, decompressing when the attribute is compressed (F-303).
     /// The four timestamps straight off `$STANDARD_INFORMATION` (F-207): no rounding, no
     /// timezone, no host clock — the on-disk values, at 100 ns resolution.

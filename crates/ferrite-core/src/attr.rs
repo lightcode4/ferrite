@@ -18,6 +18,9 @@ pub const ATTR_REPARSE_POINT: u32 = 0xC0;
 pub const ATTR_END: u32 = 0xFFFF_FFFF;
 
 /// Flags in the attribute header.
+/// File reference numbers are 48 bits; the top 16 are the sequence number.
+pub const MASK48: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 pub const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
 pub const ATTR_FLAG_ENCRYPTED: u16 = 0x4000;
 pub const ATTR_FLAG_SPARSE: u16 = 0x8000;
@@ -92,6 +95,83 @@ fn utf16_units(buf: &[u8]) -> Vec<u16> {
 }
 
 /// Parse every attribute in a record's attribute area, stopping at `0xFFFFFFFF`.
+/// One `$ATTRIBUTE_LIST` entry: which attribute lives in which record (F-229).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub type_code: u32,
+    pub name: Option<String>,
+    pub start_vcn: u64,
+    /// Record that actually holds the attribute.
+    pub record: u64,
+    pub id: u16,
+}
+
+/// Parse a resident `$ATTRIBUTE_LIST` value.
+pub fn parse_list(buf: &[u8]) -> Result<Vec<ListEntry>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 0x1A <= buf.len() {
+        let type_code = u32_at(buf, off)?;
+        if type_code == ATTR_END {
+            break;
+        }
+        let length = u16_at(buf, off + 4)? as usize;
+        if length < 0x1A || off + length > buf.len() {
+            return Err(Error::Corrupt("attribute list entry out of bounds"));
+        }
+        let name_len = buf[off + 6] as usize;
+        let name_off = buf[off + 7] as usize;
+        let start_vcn = u64_at(buf, off + 8)?;
+        let record = u64_at(buf, off + 0x10)? & MASK48;
+        let id = u16_at(buf, off + 0x18)?;
+        let name = if name_len == 0 {
+            None
+        } else {
+            let start = off + name_off;
+            let raw = buf
+                .get(start..start + name_len * 2)
+                .ok_or(Error::Corrupt("attribute list name out of bounds"))?;
+            Some(String::from_utf16_lossy(&utf16_units(raw)))
+        };
+        out.push(ListEntry {
+            type_code,
+            name,
+            start_vcn,
+            record,
+            id,
+        });
+        off += length;
+    }
+    Ok(out)
+}
+
+/// Serialise list entries; each entry is padded to eight bytes, names follow the fixed part.
+pub fn encode_list(entries: &[ListEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in entries {
+        let units: Vec<u16> = e
+            .name
+            .as_deref()
+            .map(|n| n.encode_utf16().collect())
+            .unwrap_or_default();
+        let mut entry = vec![0u8; 0x1A + units.len() * 2];
+        entry[0..4].copy_from_slice(&e.type_code.to_le_bytes());
+        entry[6] = units.len() as u8;
+        entry[7] = if units.is_empty() { 0 } else { 0x1A };
+        entry[8..0x10].copy_from_slice(&e.start_vcn.to_le_bytes());
+        entry[0x10..0x18].copy_from_slice(&e.record.to_le_bytes());
+        entry[0x18..0x1A].copy_from_slice(&e.id.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            entry[0x1A + i * 2..0x1A + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        entry.resize(entry.len().next_multiple_of(8), 0);
+        let len = entry.len() as u16;
+        entry[4..6].copy_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&entry);
+    }
+    out
+}
+
 pub fn parse_all(buf: &[u8]) -> Result<Vec<Attribute<'_>>> {
     let mut out = Vec::new();
     let mut off = 0usize;
@@ -201,6 +281,29 @@ mod tests {
             Value::Resident(v) => assert_eq!(*v, b"hello"),
             _ => panic!("expected resident"),
         }
+    }
+
+    #[test]
+    fn attribute_list_round_trips() {
+        let entries = vec![
+            ListEntry {
+                type_code: ATTR_FILE_NAME,
+                name: None,
+                start_vcn: 0,
+                record: 42,
+                id: 3,
+            },
+            ListEntry {
+                type_code: ATTR_DATA,
+                name: Some("zone".into()),
+                start_vcn: 7,
+                record: 43,
+                id: 4,
+            },
+        ];
+        let bytes = encode_list(&entries);
+        assert_eq!(parse_list(&bytes).expect("parse"), entries);
+        assert_eq!(bytes.len() % 8, 0);
     }
 
     #[test]

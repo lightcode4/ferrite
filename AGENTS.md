@@ -5,6 +5,25 @@ Read it fully before your first edit. `SPEC.md` is the technical source of truth
 `features.md` is the product truth; this file is *how we are allowed to work*.
 If the three disagree, stop and fix the disagreement — do not pick a side silently.
 
+### 6.2b Attribute overflow belongs in `$ATTRIBUTE_LIST`
+
+A record is 1 KiB and a hard link costs one `$FILE_NAME` attribute, so a file with many names runs
+out of room (F-229). We write the shape Windows writes: the base record keeps one name plus an
+`$ATTRIBUTE_LIST` (0x20) whose entries say `(type, name, start_vcn, record, attribute id)` for every
+attribute, and the rest live in extension records (`$FILE_NAME` still the only attribute we spill)
+with header `base record` set to the base. Three rules follow, and all three are load-bearing:
+
+- **Read through the list, not the base.** `Volume::link_values` / `extension_records` are the only
+  correct ways to ask "what names does this record have"; counting `$FILE_NAME` in the base record
+  under-counts `st_nlink` and makes a link invisible to rename and unlink.
+- **One layout, rebuilt whole.** Every name edit (link, unlink, rename, move) recomputes the entire
+  name set and calls `rewrite_names`, which either keeps everything in the base or re-spills it.
+  Editing one attribute in place leaves the list and the records disagreeing.
+- **An extension record is not a file.** It is not reachable from any directory index, so `verify`
+  must not call it orphaned; it reports `ATTRIBUTE_LIST_BROKEN` (0x8001, class `attrlist`) when a list
+  entry names a record that is not that base's live extension, or an attribute that record does not
+  hold. Freeing a record frees its extensions in the same transaction.
+
 ### 6.3 Host directories are copied literally
 
 `host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an

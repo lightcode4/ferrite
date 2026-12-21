@@ -3,9 +3,7 @@
 //! This is what the bridge exposes to FSKit later; keeping it here means the whole namespace
 //! behaviour is testable without an app extension.
 
-use crate::attr::{
-    ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, Value,
-};
+use crate::attr::{ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, Value};
 use crate::error::{Error, Result};
 use crate::index::{self, INDX_HEADER_OFF, IndexEntry, ROOT_HEADER_OFF};
 use crate::mft::{ROOT_RECORD, Record};
@@ -321,9 +319,18 @@ impl Volume {
     /// One entry, given only its record number: `..` is `$FILE_NAME.parent`, nothing more (F-204).
     pub fn entry_by_record(&self, record: u64) -> Result<Entry> {
         let rec = self.record(record)?;
-        let name = rec
-            .file_name()?
-            .ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
+        // Names can live in extension records (F-229), so pick from everything the list names.
+        let mut chosen = None;
+        for value in self.link_values(record)? {
+            let name = crate::mft::FileName::parse(&value)?;
+            // namespace: 0 POSIX, 1 Win32, 2 DOS, 3 Win32+DOS
+            if name.namespace == 1 || name.namespace == 3 {
+                chosen = Some(name);
+                break;
+            }
+            chosen.get_or_insert(name);
+        }
+        let name = chosen.ok_or(Error::Corrupt("record has no $FILE_NAME"))?;
         Ok(Entry {
             record,
             parent: name.parent,
@@ -371,15 +378,10 @@ impl Volume {
         })
     }
 
-    /// How many names point at this record — `st_nlink` (F-205).
+    /// How many names point at this record — `st_nlink` (F-205), across extension records (F-229).
     pub fn nlink(&self, path: &str) -> Result<u32> {
         let entry = self.lookup(path)?;
-        let rec = self.record(entry.record)?;
-        let n = rec
-            .attributes()?
-            .into_iter()
-            .filter(|a| a.type_code == ATTR_FILE_NAME)
-            .count();
+        let n = self.link_values(entry.record)?.len();
         Ok(n.max(1) as u32)
     }
 

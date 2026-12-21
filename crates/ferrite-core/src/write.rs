@@ -16,8 +16,8 @@
 //! - `truncate` still rebuilds a file's content instead of trimming its run list (F-305).
 
 use crate::attr::{
-    ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT,
-    ATTR_STANDARD_INFORMATION,
+    ATTR_ATTRIBUTE_LIST, ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION,
+    ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION,
 };
 use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
@@ -556,17 +556,38 @@ impl<'a> Writer<'a> {
         }
 
         // A hard-linked file keeps its record: only the name being removed goes away (F-205).
-        let names = rec
-            .attributes()?
-            .into_iter()
-            .filter(|a| a.type_code == ATTR_FILE_NAME)
-            .count();
-        if names > 1 {
+        // Names may live in an extension record (F-229), so count and edit the whole set.
+        let all_names = self.vol.link_values(entry.record)?;
+        if all_names.len() > 1 {
             let mut alloc = Allocator::load(self.vol)?;
             let mut plan = Plan::new();
             let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
             let usn = unfix_record(&mut raw, self.vol.sector_size())?;
-            drop_file_name(&mut raw, entry.parent, &entry.name_units)?;
+            let mut kept = Vec::with_capacity(all_names.len());
+            let mut dropped = false;
+            for v in all_names {
+                let same = !dropped
+                    && v.len() >= 0x42
+                    && (u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48)
+                        == entry.parent
+                    && v.get(0x42..)
+                        .map(|rest| {
+                            rest.chunks_exact(2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .take_while(|u| *u != 0)
+                                .eq(entry.name_units.iter().copied())
+                        })
+                        .unwrap_or(false);
+                if same {
+                    dropped = true;
+                    continue;
+                }
+                kept.push(v);
+            }
+            if !dropped {
+                return Err(Error::NotFound);
+            }
+            self.rewrite_names(entry.record, &mut raw, kept, &mut alloc, &mut plan)?;
             Record::protect(&mut raw, self.vol.sector_size(), usn)?;
             plan.writes.push((dev_off, raw));
 
@@ -574,7 +595,8 @@ impl<'a> Writer<'a> {
                 entry.parent,
                 IndexEntry {
                     file_ref: entry.record,
-                    name: self.file_name_of(&rec)?,
+                    // The key being removed is the one just unlinked, not the record's first name.
+                    name: self.entry_name(&entry)?,
                     child_vcn: None,
                     is_last: false,
                 },
@@ -593,6 +615,9 @@ impl<'a> Writer<'a> {
 
         let mut alloc = Allocator::load(self.vol)?;
         let mut plan = Plan::new();
+        // The last name going away takes any extension record with it (F-229).
+        let exts = self.vol.extension_records(entry.record).unwrap_or_default();
+        self.drop_extensions(&exts, &mut plan)?;
         if let Some(data) = rec.data_attr()? {
             if let crate::attr::Value::NonResident(nr) = &data.value {
                 alloc.free(&nr.runs);
@@ -691,11 +716,14 @@ impl<'a> Writer<'a> {
         // Each moved record now names the new parent; a hard-linked file moves only the name that
         // was in the source directory.
         for e in &moved {
-            let (off, mut raw) = self.vol.mft().read_record_raw(e.file_ref)?;
-            let usn = unfix_record(&mut raw, self.vol.sector_size())?;
-            retarget_file_name(&mut raw, src.record, &e.name.name, dst.record)?;
-            Record::protect(&mut raw, self.vol.sector_size(), usn)?;
-            plan.writes.push((off, raw));
+            self.retarget_link(
+                e.file_ref,
+                src.record,
+                &e.name.name,
+                dst.record,
+                &mut alloc,
+                &mut plan,
+            )?;
 
             let mut moved_key = e.clone();
             moved_key.name.parent = dst.record;
@@ -872,13 +900,34 @@ impl<'a> Writer<'a> {
 
         for entry in &victims {
             let rec = self.vol.record(entry.record)?;
-            let names = self.name_count(&rec)?;
-            if names > 1 {
+            let names = self.vol.link_values(entry.record)?;
+            if names.len() > 1 {
                 // One name of a hard-linked file: the record and its data stay, unless this is
                 // the directory we were asked to delete (refused above).
                 let (off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
                 let usn = unfix_record(&mut raw, sector)?;
-                drop_file_name(&mut raw, entry.parent, &entry.name_units)?;
+                let mut kept = Vec::with_capacity(names.len());
+                let mut dropped = false;
+                for v in names {
+                    let same = !dropped
+                        && v.len() >= 0x42
+                        && (u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48)
+                            == entry.parent
+                        && v[0x42..]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|u| *u != 0)
+                            .eq(entry.name_units.iter().copied());
+                    if same {
+                        dropped = true;
+                        continue;
+                    }
+                    kept.push(v);
+                }
+                if !dropped {
+                    return Err(Error::NotFound);
+                }
+                self.rewrite_names(entry.record, &mut raw, kept, &mut alloc, &mut plan)?;
                 Record::protect(&mut raw, sector, usn)?;
                 plan.writes.push((off, raw));
                 continue;
@@ -889,6 +938,8 @@ impl<'a> Writer<'a> {
                     plan.freed.extend(nr.runs.clone());
                 }
             }
+            let exts = self.vol.extension_records(entry.record).unwrap_or_default();
+            self.drop_extensions(&exts, &mut plan)?;
             let cleared = assemble(rec_size, sector, entry.record, rec.sequence, 0, &[])?;
             plan.mft_bits.push((entry.record, false));
             plan.writes
@@ -1991,6 +2042,23 @@ impl<'a> Writer<'a> {
             .ok_or(Error::Corrupt("record has no $FILE_NAME"))
     }
 
+    /// The `$FILE_NAME` a directory entry stands for — its own name, not the record's first one.
+    fn entry_name(&self, entry: &crate::fs::Entry) -> Result<crate::mft::FileName> {
+        Ok(crate::mft::FileName {
+            parent: entry.parent,
+            name: entry.name_units.clone(),
+            name_string: entry.name.clone(),
+            namespace: 3,
+            flags: entry.flags,
+            alloc_size: entry.alloc_size,
+            size: entry.size,
+            created: entry.created,
+            modified: entry.modified,
+            mft_modified: entry.modified,
+            accessed: entry.accessed,
+        })
+    }
+
     fn file_name_units(&self, rec: &Record) -> Result<Vec<u16>> {
         Ok(self.file_name_of(rec)?.name)
     }
@@ -2809,6 +2877,29 @@ fn upsert_attr(
     Ok(())
 }
 
+/// One list entry per raw attribute blob, all attributed to `record` (F-229).
+fn list_entries_from(record: u64, attrs: &[Vec<u8>]) -> Vec<crate::attr::ListEntry> {
+    attrs
+        .iter()
+        .map(|a| crate::attr::ListEntry {
+            type_code: u32::from_le_bytes(a[0..4].try_into().expect("attr type")),
+            name: attr_name_of(a),
+            start_vcn: if *a.get(8).unwrap_or(&0) != 0 {
+                u64::from_le_bytes(a[0x10..0x18].try_into().expect("start vcn"))
+            } else {
+                0
+            },
+            record,
+            id: u16::from_le_bytes([a[0x0E], a[0x0F]]),
+        })
+        .collect()
+}
+
+/// A resident `$ATTRIBUTE_LIST` attribute naming where each attribute lives (F-229).
+fn list_attr(entries: &[crate::attr::ListEntry]) -> Vec<u8> {
+    resident_attr(ATTR_ATTRIBUTE_LIST, &crate::attr::encode_list(entries))
+}
+
 /// A resident attribute that carries a name (an extended-attribute stream, F-209).
 fn named_resident_attr(type_code: u32, name: &str, value: &[u8]) -> Vec<u8> {
     let units: Vec<u16> = name.encode_utf16().collect();
@@ -2915,96 +3006,6 @@ fn split_attrs(raw: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
     }
     Ok((start, attrs))
 }
-
-/// Drop the `$FILE_NAME` that names this record inside `parent` (a hard link being removed).
-fn drop_file_name(raw: &mut Vec<u8>, parent: u64, units: &[u16]) -> Result<()> {
-    let (_, attrs) = split_attrs(raw)?;
-    let mut kept = Vec::with_capacity(attrs.len());
-    let mut dropped = false;
-    for a in attrs {
-        if !dropped && u32::from_le_bytes(a[0..4].try_into().expect("type")) == ATTR_FILE_NAME {
-            let value_off = u16::from_le_bytes([a[0x14], a[0x15]]) as usize;
-            let value_len = u32::from_le_bytes(a[0x10..0x14].try_into().expect("vlen")) as usize;
-            if let Some(v) = a.get(value_off..value_off + value_len) {
-                let same_parent = v.len() >= 8
-                    && (u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48) == parent;
-                let name_units: Vec<u16> = v
-                    .get(0x42..)
-                    .map(|rest| {
-                        rest.chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .take_while(|u| *u != 0)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if same_parent && name_units == units {
-                    dropped = true;
-                    continue;
-                }
-            }
-        }
-        kept.push(a);
-    }
-    if !dropped {
-        return Err(Error::NotFound);
-    }
-    rebuild_attrs(raw, &kept)
-}
-
-/// Point one existing `$FILE_NAME` at a new parent, in place (same size, so no attribute moves).
-fn retarget_file_name(
-    raw: &mut [u8],
-    old_parent: u64,
-    units: &[u16],
-    new_parent: u64,
-) -> Result<()> {
-    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
-    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
-    if start < 0x20 || used > raw.len() || used < start + 4 {
-        return Err(Error::Corrupt("record attribute list is not usable"));
-    }
-    let mut pos = start;
-    loop {
-        if pos + 4 > used {
-            return Err(Error::Corrupt("attribute list runs past the record"));
-        }
-        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
-        if t == crate::attr::ATTR_END {
-            return Err(Error::NotFound);
-        }
-        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
-        if len < 0x18 || pos + len > used {
-            return Err(Error::Corrupt("attribute length is out of bounds"));
-        }
-        if t == ATTR_FILE_NAME && raw[pos + 8] == 0 {
-            let value_off = pos + u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
-            let value_len =
-                u32::from_le_bytes(raw[pos + 0x10..pos + 0x14].try_into().expect("vlen")) as usize;
-            if value_off + value_len <= pos + len && value_len >= 0x42 {
-                let parent =
-                    u64::from_le_bytes(raw[value_off..value_off + 8].try_into().expect("parent"))
-                        & MASK48;
-                let name_len = raw[value_off + 0x40] as usize;
-                let name: Vec<u16> = (0..name_len)
-                    .map(|i| {
-                        let at = value_off + 0x42 + i * 2;
-                        u16::from_le_bytes([raw[at], raw[at + 1]])
-                    })
-                    .collect();
-                if parent == old_parent && name == units {
-                    let sequence = u64::from_le_bytes(
-                        raw[value_off..value_off + 8].try_into().expect("parent"),
-                    ) & !MASK48;
-                    let value = (sequence & !MASK48) | (new_parent & MASK48);
-                    raw[value_off..value_off + 8].copy_from_slice(&value.to_le_bytes());
-                    return Ok(());
-                }
-            }
-        }
-        pos += len;
-    }
-}
-
 /// Create a hard link: a second name for an existing file record (F-205).
 impl Writer<'_> {
     pub fn link(&self, existing: &str, new_path: &str) -> Result<()> {
@@ -3012,6 +3013,169 @@ impl Writer<'_> {
         self.vol.check_writable()?;
         let r = self.link_inner(existing, new_path);
         self.guarded(r)
+    }
+
+    /// Replace the whole set of `$FILE_NAME`s a record carries (F-229).
+    ///
+    /// Names are the only attributes this engine ever spills: a hard-linked file grows one
+    /// `$FILE_NAME` per link, and a record holds a fixed 1 KiB, so a file with enough links runs
+    /// out of room. When the set fits, everything lives in the base record and any extension
+    /// record that existed is freed. When it does not, the base keeps the first name and an
+    /// `$ATTRIBUTE_LIST` plus one extension record hold the rest — the shape Windows writes.
+    fn rewrite_names(
+        &self,
+        base: u64,
+        raw: &mut Vec<u8>,
+        names: Vec<Vec<u8>>,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<()> {
+        if names.is_empty() {
+            return Err(Error::InvalidArg("a record needs at least one name".into()));
+        }
+        let (_, mut kept) = split_attrs(raw)?;
+        kept.retain(|a| {
+            let t = u32::from_le_bytes(a[0..4].try_into().expect("type"));
+            t != ATTR_FILE_NAME && t != ATTR_ATTRIBUTE_LIST
+        });
+        let existing = self.vol.extension_records(base).unwrap_or_default();
+
+        let mut name_attrs: Vec<Vec<u8>> = Vec::new();
+        for (i, value) in names.iter().enumerate() {
+            let mut a = resident_attr(ATTR_FILE_NAME, value);
+            a[0x0E..0x10].copy_from_slice(&((i as u16) + 1).to_le_bytes());
+            name_attrs.push(a);
+        }
+
+        let mut together = kept.clone();
+        together.extend(name_attrs.iter().cloned());
+        if rebuild_attrs(raw, &together).is_ok() {
+            return self.drop_extensions(&existing, plan);
+        }
+
+        // Too full: first name in the base, the rest spread over as many extension records as it
+        // takes. Each record carries its own chunk plus the list, so the limit is disk space, not
+        // one record.
+        if name_attrs.len() < 2 {
+            return Err(Error::InvalidArg(
+                "record is too full for this attribute".into(),
+            ));
+        }
+        let budget = self.vol.record_size() as usize - 0x38 - 4;
+        let mut pending = name_attrs[1..].to_vec();
+        let mut homes: Vec<(u64, Vec<Vec<u8>>)> = vec![(base, vec![name_attrs[0].clone()])];
+        let mut reused = 0usize;
+        while !pending.is_empty() {
+            let ext = match existing.get(reused) {
+                Some(&n) => n,
+                None => self.free_record(alloc, plan)?,
+            };
+            reused += 1;
+            let mut take = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(a) = pending.first() {
+                if bytes + a.len() > budget {
+                    break;
+                }
+                bytes += a.len();
+                take.push(pending.remove(0));
+            }
+            if take.is_empty() {
+                return Err(Error::InvalidArg(
+                    "record is too full for this attribute".into(),
+                ));
+            }
+            homes.push((ext, take));
+        }
+
+        let mut entries = Vec::new();
+        for (record, attrs) in &homes {
+            entries.extend(list_entries_from(*record, attrs));
+        }
+        let mut base_attrs = kept;
+        for a in &homes[0].1 {
+            base_attrs.push(a.clone());
+        }
+        base_attrs.push(list_attr(&entries));
+        rebuild_attrs(raw, &base_attrs)?;
+
+        for (record, attrs) in homes.iter().skip(1) {
+            let seq = self.vol.record(*record).map(|r| r.sequence).unwrap_or(1);
+            let mut ext_raw = assemble(
+                self.vol.record_size(),
+                self.vol.sector_size(),
+                *record,
+                seq,
+                0x0001,
+                attrs,
+            )?;
+            // Header `base record` is what makes a record an extension rather than a file.
+            ext_raw[0x20..0x28].copy_from_slice(&(base | (1u64 << 48)).to_le_bytes());
+            let off = self.record_offset(*record, plan)?;
+            plan.writes.push((off, ext_raw));
+        }
+
+        // Any extension record this layout no longer needs goes back to the record map.
+        let extra: Vec<u64> = existing.into_iter().skip(reused).collect();
+        self.drop_extensions(&extra, plan)
+    }
+
+    /// Clear extension records and give their slots back (F-229).
+    fn drop_extensions(&self, exts: &[u64], plan: &mut Plan) -> Result<()> {
+        for &e in exts {
+            let seq = self.vol.record(e).map(|r| r.sequence).unwrap_or(1);
+            let cleared = assemble(
+                self.vol.record_size(),
+                self.vol.sector_size(),
+                e,
+                seq,
+                0,
+                &[],
+            )?;
+            let off = self.record_offset(e, plan)?;
+            plan.writes.push((off, cleared));
+            plan.mft_bits.push((e, false));
+        }
+        Ok(())
+    }
+
+    /// Point one link at a new parent, wherever that link lives (F-229).
+    fn retarget_link(
+        &self,
+        base: u64,
+        old_parent: u64,
+        units: &[u16],
+        new_parent: u64,
+        alloc: &mut Allocator,
+        plan: &mut Plan,
+    ) -> Result<()> {
+        let (dev_off, mut raw) = self.vol.mft().read_record_raw(base)?;
+        let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+        let mut names = self.vol.link_values(base)?;
+        let mut hit = false;
+        for v in names.iter_mut() {
+            if v.len() < 0x42 {
+                continue;
+            }
+            let vparent = u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48;
+            let vname: Vec<u16> = v[0x42..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|u| *u != 0)
+                .collect();
+            if vparent == old_parent && vname == units {
+                v[0..8].copy_from_slice(&(new_parent | (1u64 << 48)).to_le_bytes());
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            return Err(Error::NotFound);
+        }
+        self.rewrite_names(base, &mut raw, names, alloc, plan)?;
+        Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+        plan.writes.push((dev_off, raw));
+        Ok(())
     }
 
     fn link_inner(&self, existing: &str, new_path: &str) -> Result<()> {
@@ -3035,7 +3199,7 @@ impl Writer<'_> {
         let fn_attr = rec
             .attr(ATTR_FILE_NAME)?
             .ok_or(Error::Corrupt("file has no $FILE_NAME"))?;
-        let mut fn_value = self.vol.attr_bytes(&fn_attr)?;
+        let fn_value = self.vol.attr_bytes(&fn_attr)?;
         let alloc_size = u64::from_le_bytes(fn_value[0x28..0x30].try_into().expect("alloc"));
         let size = u64::from_le_bytes(fn_value[0x30..0x38].try_into().expect("size"));
         let flags = u32::from_le_bytes(fn_value[0x38..0x3C].try_into().expect("flags"));
@@ -3043,17 +3207,18 @@ impl Writer<'_> {
 
         let units = name::to_storage(file_name)
             .map_err(|_| Error::InvalidArg("invalid file name".into()))?;
-        fn_value[0..8].copy_from_slice(&parent.record.to_le_bytes());
-        let new_name_attr = file_name_attr(parent.record, &units, alloc_size, size, flags, times);
+        // A fresh value, not a copy of the old one: the name and the parent both change.
+        let new_name = file_name_attr(parent.record, &units, alloc_size, size, flags, times);
+        let new_value = new_name[0x18..].to_vec();
 
         let mut alloc = Allocator::load(self.vol)?;
         let mut plan = Plan::new();
 
         let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
-        let (_, mut attrs) = split_attrs(&raw)?;
-        attrs.push(new_name_attr);
-        rebuild_attrs(&mut raw, &attrs)?;
+        let mut names = self.vol.link_values(entry.record)?;
+        names.push(new_value);
+        self.rewrite_names(entry.record, &mut raw, names, &mut alloc, &mut plan)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
 
         let parent_raw = self.parent_with_entry(
@@ -3140,48 +3305,35 @@ impl Writer<'_> {
         //    record may have (hard links) are left exactly as they are.
         let (dev_off, mut raw) = self.vol.mft().read_record_raw(entry.record)?;
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
-        let (_, mut attrs) = split_attrs(&raw)?;
+        let names = self.vol.link_values(entry.record)?;
         let mut renamed = None;
-        for a in attrs.iter_mut() {
-            if u32::from_le_bytes(a[0..4].try_into().expect("type")) != ATTR_FILE_NAME {
-                continue;
+        let mut fresh_names = Vec::with_capacity(names.len());
+        for v in names {
+            if renamed.is_none() && v.len() >= 0x42 {
+                let vparent = u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48;
+                let vname: Vec<u16> = v[0x42..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|u| *u != 0)
+                    .collect();
+                if vparent == entry.parent && vname == entry.name_units {
+                    let alloc_size = u64::from_le_bytes(v[0x28..0x30].try_into().expect("alloc"));
+                    let size = u64::from_le_bytes(v[0x30..0x38].try_into().expect("size"));
+                    let flags = u32::from_le_bytes(v[0x38..0x3C].try_into().expect("flags"));
+                    let times = now_filetime();
+                    let fresh =
+                        file_name_attr(new_parent.record, &units, alloc_size, size, flags, times);
+                    renamed = Some((flags, alloc_size, size, times));
+                    fresh_names.push(fresh[0x18..].to_vec());
+                    continue;
+                }
             }
-            let value_off = u16::from_le_bytes([a[0x14], a[0x15]]) as usize;
-            let value_len = u32::from_le_bytes(a[0x10..0x14].try_into().expect("vlen")) as usize;
-            let Some(v) = a.get(value_off..value_off + value_len) else {
-                continue;
-            };
-            if v.len() < 8 {
-                continue;
-            }
-            let vparent = u64::from_le_bytes(v[0..8].try_into().expect("parent")) & MASK48;
-            let vname: Vec<u16> = v
-                .get(0x42..)
-                .map(|rest| {
-                    rest.chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|u| *u != 0)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if vparent != entry.parent || vname != entry.name_units {
-                continue;
-            }
-            let alloc_size = u64::from_le_bytes(v[0x28..0x30].try_into().expect("alloc"));
-            let size = u64::from_le_bytes(v[0x30..0x38].try_into().expect("size"));
-            let flags = u32::from_le_bytes(v[0x38..0x3C].try_into().expect("flags"));
-            let times = now_filetime();
-            let mut fresh =
-                file_name_attr(new_parent.record, &units, alloc_size, size, flags, times);
-            fresh[0x0E..0x10].copy_from_slice(&a[0x0E..0x10]);
-            renamed = Some((flags, alloc_size, size, times));
-            *a = fresh;
-            break;
+            fresh_names.push(v);
         }
         let Some((flags, alloc_size, size, times)) = renamed else {
             return Err(Error::Corrupt("record has no $FILE_NAME for this name"));
         };
-        rebuild_attrs(&mut raw, &attrs)?;
+        self.rewrite_names(entry.record, &mut raw, fresh_names, &mut alloc, &mut plan)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
         plan.writes.push((dev_off, raw));
 
