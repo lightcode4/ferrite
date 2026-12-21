@@ -51,6 +51,14 @@ and exporting one would write a link where a file was expected. Both report what
 name, and both sort entries so the same directory always produces the same image. These two
 directions are the usable path when the FSKit extension cannot be built on the machine.
 
+### 6.4 The CLI is tested through its own binary
+
+Every verb a user can type is reachable from `crates/ferrite-cli/tests/cli.rs`, which runs the real
+`ferrite` binary (`env!("CARGO_BIN_EXE_ferrite")`) against a scratch image and reads the `--json`
+output rather than internal state. A verb added to `usage()` without a case in that file is a verb we
+have not shipped; a failure that only shows up there is a wiring bug, not a core bug — those belong
+in the core suites instead.
+
 ---
 
 ## 1. What this repo is
@@ -148,6 +156,7 @@ cargo run -p ferrite-cli -- put     <image> <host-file> <path> [--wal DIR]
 cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
 cargo run -p ferrite-cli -- mv      <image> <from> <to> [--wal DIR]
 cargo run -p ferrite-cli -- cp      <image> <from> <to> [--wal DIR]
+cargo run -p ferrite-cli -- ln      <image> <existing> <new> [--wal DIR]   # a second name (F-233)
 cargo run -p ferrite-cli -- get     <image> <path> <host-file>
 cargo run -p ferrite-cli -- stat    <image> <path>
 cargo run -p ferrite-cli -- rollback <image> [--wal DIR]

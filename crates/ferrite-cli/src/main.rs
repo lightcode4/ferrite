@@ -107,6 +107,7 @@ fn usage() -> u8 {
   ferrite get <image> <path> <host-file> [--json]
   ferrite stat <image> <path> [--json]
   ferrite cp <image> <from> <to> [--wal DIR] [--json]
+  ferrite ln <image> <existing> <new> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
 exit codes:
@@ -908,6 +909,31 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 );
             } else {
                 println!("{path}: {from} -> {to}");
+            }
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "ln" => {
+            // `ferrite ln <image> <existing> <new>` — a second name for the same file (F-233).
+            let (Some(path), Some(existing), Some(new)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            vol.link(existing, new)?;
+            let nlink = vol.nlink(new)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"ln\",\"existing\":{},\"new\":{},\"nlink\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(existing),
+                    json_string(new),
+                    nlink
+                );
+            } else {
+                println!("{path}: {existing} -> {new} (nlink {nlink})");
             }
             vol.close_clean()?;
             Ok(EXIT_OK)
