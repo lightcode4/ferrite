@@ -715,3 +715,98 @@ fn t_212_remove_tree_is_one_transaction() {
     assert!(ferrite_core::verify::verify_deep(&vol).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-213 / F-213: moving a folder's contents is one transaction, not one per name.
+#[test]
+fn t_213_move_children_is_one_transaction() {
+    const FILES: usize = 200;
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        mft_records: (FILES as u64) + 256,
+        tree: vec![
+            Node::file("seed.txt", b"seed".to_vec()),
+            Node::dir("incoming", vec![]),
+            Node::dir("archive", vec![Node::dir("deep", vec![])]),
+        ],
+        ..ImageOptions::default()
+    };
+    let dev = Arc::new(CountingDevice::new(
+        mkfs::build(&opts).expect("image builds"),
+    ));
+    let dir = wal_dir("move");
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal).expect("open rw");
+
+    let names: Vec<String> = (0..FILES).map(|n| format!("m{n:04}.dat")).collect();
+    let bodies: Vec<Vec<u8>> = (0..FILES)
+        .map(|n| format!("payload {n}").into_bytes())
+        .collect();
+    let batch: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(bodies.iter())
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let records = vol.create_files("/incoming", &batch).expect("bulk fill");
+    vol.link("/incoming/m0000.dat", "/seed-link.dat")
+        .expect("hard link out of the source");
+
+    dev.reset();
+    let started = std::time::Instant::now();
+    let moved = vol
+        .move_children("/incoming", "/archive/deep")
+        .expect("move");
+    let elapsed = started.elapsed();
+    assert_eq!(moved, FILES as u64);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "moving {FILES} entries took {elapsed:?}"
+    );
+
+    // Source empty, destination complete, contents and record numbers unchanged.
+    assert!(vol.list("/incoming").expect("list").is_empty());
+    assert_eq!(vol.list("/archive/deep").expect("list").len(), FILES);
+    for (i, (n, body)) in names.iter().zip(bodies.iter()).enumerate() {
+        let at = format!("/archive/deep/{n}");
+        assert_eq!(vol.read_file(&at).expect("read"), body.as_slice(), "{n}");
+        assert_eq!(vol.lookup(&at).expect("lookup").record, records[i]);
+    }
+    // The hard link still reads, through the name that did not move.
+    assert_eq!(
+        vol.read_file("/seed-link.dat").expect("hard link"),
+        bodies[0].as_slice()
+    );
+    assert!(
+        ferrite_core::verify::verify_deep(&vol).is_empty(),
+        "volume verifies after the move"
+    );
+
+    // A move that would collide is refused whole: the source must still be intact.
+    vol.create_files("/incoming", &[("m0000.dat", b"clash".as_slice())])
+        .expect("one file back in the source");
+    assert!(matches!(
+        vol.move_children("/incoming", "/archive/deep"),
+        Err(ferrite_core::Error::InvalidArg(_))
+    ));
+    assert_eq!(vol.list("/incoming").expect("list").len(), 1);
+    assert_eq!(
+        vol.read_file("/incoming/m0000.dat").expect("read"),
+        b"clash"
+    );
+
+    // And a directory cannot be moved into its own subtree.
+    assert!(matches!(
+        vol.move_children("/archive", "/archive/deep"),
+        Err(ferrite_core::Error::InvalidArg(_))
+    ));
+
+    drop(vol);
+    let dev2 = Arc::new(MemDevice::new(dev.inner.snapshot()));
+    let vol = Volume::open(dev2).expect("remount");
+    assert_eq!(vol.list("/archive/deep").expect("list").len(), FILES);
+    assert_eq!(
+        vol.read_file("/archive/deep/m0150.dat").expect("read"),
+        bodies[150].as_slice()
+    );
+    assert!(ferrite_core::verify::verify_deep(&vol).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

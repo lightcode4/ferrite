@@ -529,6 +529,123 @@ impl<'a> Writer<'a> {
         )
     }
 
+    /// Move every entry out of one directory into another, in one transaction (F-213).
+    ///
+    /// Dragging a folder over a mount is one user action, and it is `N` renames — one durable
+    /// transaction each, which makes moving a large folder as slow as copying it. Here the names
+    /// stay the same, only the parent reference and the two directory indexes change, and all of
+    /// it lands at once: if a single name collides, nothing moves.
+    pub fn move_children(&self, from: &str, to: &str) -> Result<u64> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.move_children_inner(from, to);
+        self.guarded(r)
+    }
+
+    fn move_children_inner(&self, from: &str, to: &str) -> Result<u64> {
+        let src = self.vol.lookup(from)?;
+        let dst = self.vol.lookup(to)?;
+        if !src.is_dir || !dst.is_dir {
+            return Err(Error::NotDir);
+        }
+        if src.record == dst.record {
+            return Err(Error::InvalidArg(
+                "source and destination are the same".into(),
+            ));
+        }
+        if self.is_inside(src.record, dst.record)? {
+            return Err(Error::InvalidArg(
+                "cannot move a directory into its own subtree".into(),
+            ));
+        }
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+        };
+
+        let src_rec = self.vol.record(src.record)?;
+        let src_raw = self.vol.mft_record_raw(src.record)?;
+        let dst_rec = self.vol.record(dst.record)?;
+        let dst_raw = self.vol.mft_record_raw(dst.record)?;
+
+        let moved = self.all_entries(src.record)?;
+        let mut destination = self.all_entries(dst.record)?;
+        for e in &moved {
+            if destination.iter().any(|d| {
+                self.vol
+                    .upcase()
+                    .cmp_name(&d.name.name, &e.name.name)
+                    .is_eq()
+            }) {
+                return Err(Error::InvalidArg(format!(
+                    "{:?} already exists in the destination",
+                    crate::name::from_storage(&e.name.name)
+                )));
+            }
+        }
+
+        // Each moved record now names the new parent; a hard-linked file moves only the name that
+        // was in the source directory.
+        for e in &moved {
+            let (off, mut raw) = self.vol.mft().read_record_raw(e.file_ref)?;
+            let usn = unfix_record(&mut raw, self.vol.sector_size())?;
+            retarget_file_name(&mut raw, src.record, &e.name.name, dst.record)?;
+            Record::protect(&mut raw, self.vol.sector_size(), usn)?;
+            plan.writes.push((off, raw));
+
+            let mut moved_key = e.clone();
+            moved_key.name.parent = dst.record;
+            destination.push(moved_key);
+        }
+
+        // Two index rebuilds, not two per name.
+        let dst_index = self.rebuild_dir(
+            dst.record,
+            &dst_rec,
+            self.index_root_value(&dst_rec)?,
+            dst_raw,
+            destination,
+            &mut alloc,
+            &mut plan,
+        )?;
+        let src_index = self.rebuild_dir(
+            src.record,
+            &src_rec,
+            self.index_root_value(&src_rec)?,
+            src_raw,
+            Vec::new(),
+            &mut alloc,
+            &mut plan,
+        )?;
+        plan.writes
+            .push((self.vol.mft_record_offset(src.record)?, src_index));
+        self.commit(
+            dst.record,
+            &[],
+            Some((dst.record, &dst_index)),
+            &alloc,
+            plan,
+        )?;
+        Ok(moved.len() as u64)
+    }
+
+    /// The directory's resident `$INDEX_ROOT` value.
+    fn index_root_value<'r>(&self, rec: &'r Record) -> Result<&'r [u8]> {
+        match &rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+            .value
+        {
+            crate::attr::Value::Resident(v) => Ok(v),
+            crate::attr::Value::NonResident(_) => {
+                Err(Error::Corrupt("$INDEX_ROOT must be resident"))
+            }
+        }
+    }
+
     /// Remove a directory and everything under it, in one transaction (F-212).
     ///
     /// A folder delete through a mount is one user action; paying a durable transaction per file
@@ -2125,6 +2242,60 @@ fn drop_file_name(raw: &mut Vec<u8>, parent: u64, units: &[u16]) -> Result<()> {
         return Err(Error::NotFound);
     }
     rebuild_attrs(raw, &kept)
+}
+
+/// Point one existing `$FILE_NAME` at a new parent, in place (same size, so no attribute moves).
+fn retarget_file_name(
+    raw: &mut [u8],
+    old_parent: u64,
+    units: &[u16],
+    new_parent: u64,
+) -> Result<()> {
+    let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+    let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
+    if start < 0x20 || used > raw.len() || used < start + 4 {
+        return Err(Error::Corrupt("record attribute list is not usable"));
+    }
+    let mut pos = start;
+    loop {
+        if pos + 4 > used {
+            return Err(Error::Corrupt("attribute list runs past the record"));
+        }
+        let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("attr type"));
+        if t == crate::attr::ATTR_END {
+            return Err(Error::NotFound);
+        }
+        let len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("attr len")) as usize;
+        if len < 0x18 || pos + len > used {
+            return Err(Error::Corrupt("attribute length is out of bounds"));
+        }
+        if t == ATTR_FILE_NAME && raw[pos + 8] == 0 {
+            let value_off = pos + u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+            let value_len =
+                u32::from_le_bytes(raw[pos + 0x10..pos + 0x14].try_into().expect("vlen")) as usize;
+            if value_off + value_len <= pos + len && value_len >= 0x42 {
+                let parent =
+                    u64::from_le_bytes(raw[value_off..value_off + 8].try_into().expect("parent"))
+                        & MASK48;
+                let name_len = raw[value_off + 0x40] as usize;
+                let name: Vec<u16> = (0..name_len)
+                    .map(|i| {
+                        let at = value_off + 0x42 + i * 2;
+                        u16::from_le_bytes([raw[at], raw[at + 1]])
+                    })
+                    .collect();
+                if parent == old_parent && name == units {
+                    let sequence = u64::from_le_bytes(
+                        raw[value_off..value_off + 8].try_into().expect("parent"),
+                    ) & !MASK48;
+                    let value = (sequence & !MASK48) | (new_parent & MASK48);
+                    raw[value_off..value_off + 8].copy_from_slice(&value.to_le_bytes());
+                    return Ok(());
+                }
+            }
+        }
+        pos += len;
+    }
 }
 
 /// Create a hard link: a second name for an existing file record (F-205).

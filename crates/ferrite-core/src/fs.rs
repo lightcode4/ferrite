@@ -266,6 +266,11 @@ impl Volume {
         crate::write::Writer::new(self).remove_tree(path)
     }
 
+    /// Move every entry of one directory into another, in one transaction (F-213).
+    pub fn move_children(&self, from: &str, to: &str) -> Result<u64> {
+        crate::write::Writer::new(self).move_children(from, to)
+    }
+
     /// Rename, possibly across directories on the same volume (F-204).
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         crate::write::Writer::new(self).rename(from, to)
