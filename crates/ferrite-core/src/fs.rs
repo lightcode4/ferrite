@@ -266,6 +266,21 @@ impl Volume {
         crate::write::Writer::new(self).remove_tree(path)
     }
 
+    /// Set a file's length, growing with zeros or releasing what the truncation frees (F-303).
+    pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
+        crate::write::Writer::new(self).truncate(path, size)
+    }
+
+    /// Append bytes to a file, extending it in one transaction (F-303).
+    pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        crate::write::Writer::new(self).append(path, data)
+    }
+
+    /// Create one directory (F-216). Returns its record number.
+    pub fn create_dir(&self, dir_path: &str, dir_name: &str) -> Result<u64> {
+        crate::write::Writer::new(self).create_dir(dir_path, dir_name)
+    }
+
     /// Rebuild one directory's index from its records (F-215). Returns the number of keys.
     pub fn rebuild_index(&self, dir: u64) -> Result<u64> {
         crate::write::Writer::new(self).rebuild_index(dir)

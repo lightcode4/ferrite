@@ -887,3 +887,89 @@ fn t_215_index_repair_rebuilds_from_records() {
     assert!(report.rebuilt.is_empty(), "a refusal rebuilds nothing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-216 / F-216: the CLI can write, not only read.
+///
+/// `mkdir`, `put`, `rm` and `mv` each go through one transaction and then verify clean, so the
+/// shell is a usable way to build and change an image without the FSKit extension.
+#[test]
+fn t_216_cli_write_verbs() {
+    use std::process::Command;
+
+    let bin = std::env::var("CARGO_BIN_EXE_ferrite").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/debug/ferrite").to_string()
+    });
+    let tmp = std::env::temp_dir().join(format!("ferrite-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let image = tmp.join("w.img");
+    let image_s = image.to_string_lossy().to_string();
+    let host = tmp.join("host.txt");
+    std::fs::write(&host, b"ferrite writes").expect("host file");
+    let host_s = host.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(&bin)
+            .args(args)
+            .output()
+            .expect("spawn ferrite");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    let (code, out, err) = run(&["image", "create", &image_s, "--size", "8MiB", "--json"]);
+    assert_eq!(code, 0, "image create failed: {err}");
+    assert!(out.contains("\"schema\":1"), "{out}");
+
+    // mkdir /archive, then put a host file inside it.
+    let (code, out, err) = run(&["mkdir", &image_s, "/archive", "--json"]);
+    assert_eq!(code, 0, "mkdir failed: {err}");
+    assert!(out.contains("\"command\":\"mkdir\""), "{out}");
+
+    let (code, out, err) = run(&["put", &image_s, &host_s, "/archive/note.txt", "--json"]);
+    assert_eq!(code, 0, "put failed: {err}");
+    assert!(out.contains("\"bytes\":14"), "{out}");
+
+    // The read side sees exactly that.
+    let (code, out, err) = run(&["cat", &image_s, "/archive/note.txt"]);
+    assert_eq!(code, 0, "cat failed: {err}");
+    assert_eq!(out, "ferrite writes");
+
+    // A second put replaces the contents rather than appending to them.
+    std::fs::write(&host, b"replaced").expect("host rewrite");
+    let (code, _, err) = run(&["put", &image_s, &host_s, "/archive/note.txt"]);
+    assert_eq!(code, 0, "put again failed: {err}");
+    let (code, out, _) = run(&["cat", &image_s, "/archive/note.txt"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "replaced");
+
+    // mv renames within the directory, and across directories it moves.
+    let (code, _, err) = run(&["mv", &image_s, "/archive/note.txt", "/archive/moved.txt"]);
+    assert_eq!(code, 0, "mv failed: {err}");
+    let (code, _, _) = run(&["cat", &image_s, "/archive/moved.txt"]);
+    assert_eq!(code, 0);
+
+    // rm refuses a directory without --recursive, and removes the tree with it.
+    let (code, _, _) = run(&["rm", &image_s, "/archive"]);
+    assert_eq!(code, 2, "a directory needs --recursive");
+    let (code, _, err) = run(&["rm", &image_s, "/archive", "--recursive", "--json"]);
+    assert_eq!(code, 0, "rm failed: {err}");
+    let (code, _, _) = run(&["ls", &image_s, "/archive"]);
+    assert_eq!(code, 3, "the directory must be gone");
+
+    // Everything we did verifies clean, and the volume is still writable afterwards.
+    let (code, out, err) = run(&["verify", &image_s, "--deep", "--json"]);
+    assert_eq!(code, 0, "verify failed: {err}");
+    assert!(out.contains("\"findings\":[]"), "{out}");
+    let (code, _, err) = run(&["mkdir", &image_s, "/after"]);
+    assert_eq!(code, 0, "still writable: {err}");
+
+    // A duplicate name is a usage error, not a silent second entry.
+    let (code, _, _) = run(&["mkdir", &image_s, "/after"]);
+    assert_eq!(code, 2, "duplicate mkdir must be refused");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

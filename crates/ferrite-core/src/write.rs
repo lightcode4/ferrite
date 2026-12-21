@@ -21,7 +21,7 @@ use crate::attr::{
 use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
 use crate::index::{self, INDX_HEADER_OFF, IndexEntry, ROOT_HEADER_OFF};
-use crate::mft::{FILE_ATTR_ARCHIVE, Record};
+use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, Record};
 use crate::name;
 use crate::runlist::{self, DataRun};
 use crate::volume::Volume;
@@ -167,6 +167,101 @@ impl<'a> Writer<'a> {
         self.vol.check_writable()?;
         let r = self.create_file_inner(dir_path, file_name, data);
         self.guarded(r)
+    }
+
+    /// Create one directory, in one transaction (F-216).
+    ///
+    /// A directory record is a name plus an empty `$INDEX_ROOT`; the new index is written before
+    /// the parent's index gains the name, so a reader either sees a usable empty directory or
+    /// nothing at all.
+    pub fn create_dir(&self, dir_path: &str, dir_name: &str) -> Result<u64> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.create_dir_inner(dir_path, dir_name);
+        self.guarded(r)
+    }
+
+    fn create_dir_inner(&self, dir_path: &str, dir_name: &str) -> Result<u64> {
+        let parent = self.vol.lookup(dir_path)?;
+        if !parent.is_dir {
+            return Err(Error::NotDir);
+        }
+        let units = name::to_storage(dir_name)
+            .map_err(|_| Error::InvalidArg(format!("invalid directory name {dir_name:?}")))?;
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+        };
+
+        let mut entries = self.all_entries(parent.record)?;
+        if entries
+            .iter()
+            .any(|e| self.vol.upcase().cmp_name(&e.name.name, &units).is_eq())
+        {
+            return Err(Error::InvalidArg(format!("{dir_name} already exists")));
+        }
+
+        let number = self.free_record(&mut alloc, &mut plan)?;
+        let times = now_filetime();
+        let prefix = index_root_prefix(self.vol.info()?.index_block_size);
+        let empty_index = rebuild_index_root(&prefix, &[], false)?;
+        let rec = assemble(
+            self.vol.record_size(),
+            self.vol.sector_size(),
+            number,
+            1,
+            1,
+            &[
+                std_info_attr(times, FILE_ATTR_DIRECTORY),
+                file_name_attr(parent.record, &units, 0, 0, FILE_ATTR_DIRECTORY, times),
+                resident_attr(ATTR_INDEX_ROOT, &empty_index),
+            ],
+        )?;
+        entries.push(IndexEntry {
+            file_ref: number,
+            name: crate::mft::FileName {
+                parent: parent.record,
+                name: units,
+                name_string: String::new(),
+                namespace: 3,
+                flags: FILE_ATTR_DIRECTORY,
+                alloc_size: 0,
+                size: 0,
+                created: times,
+                modified: times,
+                mft_modified: times,
+                accessed: times,
+            },
+            child_vcn: None,
+            is_last: false,
+        });
+
+        let parent_rec = self.vol.record(parent.record)?;
+        let parent_raw = self.vol.mft_record_raw(parent.record)?;
+        let root_value = match &parent_rec
+            .attr(ATTR_INDEX_ROOT)?
+            .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
+            .value
+        {
+            crate::attr::Value::Resident(v) => *v,
+            crate::attr::Value::NonResident(_) => {
+                return Err(Error::Corrupt("$INDEX_ROOT must be resident"));
+            }
+        };
+        let dir_raw = self.rebuild_dir(
+            parent.record,
+            &parent_rec,
+            root_value,
+            parent_raw,
+            entries,
+            &mut alloc,
+            &mut plan,
+        )?;
+        self.commit(number, &rec, Some((parent.record, &dir_raw)), &alloc, plan)?;
+        Ok(number)
     }
 
     /// Create many files in one directory, in one transaction.

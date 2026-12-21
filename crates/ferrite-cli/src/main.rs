@@ -1,6 +1,7 @@
 //! `ferrite` — thin CLI over `ferrite-core`.
 //!
-//! Part 1 surface: `info`, `ls`, `cat`, `verify`, `image create`. Every command takes the image
+//! Surface: `info`, `ls`, `cat`, `verify`, `repair`, `rollback`, `image create`, `diag`, and the
+//! write verbs `mkdir`, `put`, `rm`, `mv` (F-216). Every command takes the image
 //! (or, later, device) explicitly; nothing defaults to "the first NTFS volume found"
 //! (AGENTS.md §4).
 
@@ -56,6 +57,38 @@ fn exit_code_for(e: &Error) -> u8 {
     }
 }
 
+/// Split `/a/b/c` into (`/a/b`, `c`), the shape the writer's create calls want.
+fn split_path(path: &str) -> (String, String) {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, name)) if !name.is_empty() => (
+            if parent.is_empty() {
+                "/".to_string()
+            } else {
+                parent.to_string()
+            },
+            name.to_string(),
+        ),
+        _ => ("/".to_string(), trimmed.to_string()),
+    }
+}
+
+/// Open the image read-write with its WAL beside it, which is what every write verb needs.
+fn open_rw(path: &str, wal_dir: &str) -> Result<Volume, Error> {
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
+    let wal = Arc::new(ferrite_core::txn::Wal::open(wal_dir)?);
+    Volume::open_rw(dev, wal)
+}
+
+/// The `--wal DIR` argument, defaulted next to the image.
+fn wal_dir_for(args: &[String], path: &str) -> String {
+    args.iter()
+        .position(|a| a == "--wal")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| format!("{path}.ferrite-wal"))
+}
+
 fn usage() -> u8 {
     eprintln!(
         "usage:
@@ -66,6 +99,10 @@ fn usage() -> u8 {
   ferrite repair <image> [--wal DIR] [--index] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
+  ferrite mkdir <image> <path> [--wal DIR] [--json]
+  ferrite put <image> <host-file> <path> [--wal DIR] [--json]
+  ferrite rm <image> <path> [--recursive] [--wal DIR] [--json]
+  ferrite mv <image> <from> <to> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
 exit codes:
@@ -427,6 +464,115 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 println!("{path}: {} cluster(s) reconciled", report.changes.len());
             }
             // Leave the volume clean: an open RW session sets the dirty flag (F-402).
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "mkdir" => {
+            // `ferrite mkdir <image> <path>` — one directory, one transaction (F-216).
+            let (Some(path), Some(target)) = (positional.get(1), positional.get(2)) else {
+                return Ok(usage());
+            };
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            let (parent, name) = split_path(target);
+            let record = vol.create_dir(&parent, &name)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"mkdir\",\"record\":{record},\"path\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(target)
+                );
+            } else {
+                println!("{path}: created {target} (record {record})");
+            }
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "put" => {
+            // `ferrite put <image> <host-file> <path>` — copy a host file in, replacing any
+            // existing file of that name in one transaction (F-216).
+            let (Some(path), Some(source), Some(target)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let data = std::fs::read(source).map_err(Error::Io)?;
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            let (parent, name) = split_path(target);
+            if vol.lookup(target).is_ok() {
+                let entry = vol.lookup(target)?;
+                if entry.is_dir {
+                    return Err(Error::NotDir);
+                }
+                vol.truncate(target, 0)?;
+                if !data.is_empty() {
+                    vol.append(target, &data)?;
+                }
+            } else {
+                vol.create_file(&parent, &name, &data)?;
+            }
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"put\",\"bytes\":{},\"path\":{}}}",
+                    JSON_SCHEMA,
+                    data.len(),
+                    json_string(target)
+                );
+            } else {
+                println!("{path}: wrote {} bytes to {target}", data.len());
+            }
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "rm" => {
+            // `ferrite rm <image> <path> [--recursive]` — files always; a directory only with
+            // `--recursive`, because a typo should not delete a tree (F-216).
+            let (Some(path), Some(target)) = (positional.get(1), positional.get(2)) else {
+                return Ok(usage());
+            };
+            let recursive = args.iter().any(|a| a == "--recursive" || a == "-r");
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            let entry = vol.lookup(target)?;
+            if entry.is_dir && !recursive {
+                vol.close_clean()?;
+                eprintln!("ferrite: {target} is a directory; pass --recursive to remove it");
+                return Ok(EXIT_USAGE);
+            }
+            let removed = vol.remove_tree(target)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"rm\",\"removed\":{removed},\"path\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(target)
+                );
+            } else {
+                println!("{path}: removed {target} ({removed} entr(y/ies))");
+            }
+            vol.close_clean()?;
+            Ok(EXIT_OK)
+        }
+        "mv" => {
+            // `ferrite mv <image> <from> <to>` — rename or move, replacing the target (F-216).
+            let (Some(path), Some(from), Some(to)) =
+                (positional.get(1), positional.get(2), positional.get(3))
+            else {
+                return Ok(usage());
+            };
+            let wal = wal_dir_for(args, path);
+            let vol = open_rw(path, &wal)?;
+            vol.rename(from, to)?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"mv\",\"from\":{},\"to\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(from),
+                    json_string(to)
+                );
+            } else {
+                println!("{path}: {from} -> {to}");
+            }
             vol.close_clean()?;
             Ok(EXIT_OK)
         }

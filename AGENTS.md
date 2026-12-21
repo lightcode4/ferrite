@@ -95,6 +95,10 @@ cargo run -p ferrite-cli -- ls      <image> [dir]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
 cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--index]
+cargo run -p ferrite-cli -- mkdir   <image> <path> [--wal DIR]
+cargo run -p ferrite-cli -- put     <image> <host-file> <path> [--wal DIR]
+cargo run -p ferrite-cli -- rm      <image> <path> [--recursive] [--wal DIR]
+cargo run -p ferrite-cli -- mv      <image> <from> <to> [--wal DIR]
 cargo run -p ferrite-cli -- rollback <image> [--wal DIR]
 cargo run -p ferrite-cli -- image create <out.img> --size 32MiB
 cargo run -p ferrite-cli -- diag    <image> [-o bundle.zip]   # redacted support bundle, F-505
