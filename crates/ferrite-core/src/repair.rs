@@ -1,4 +1,5 @@
-//! Bitmap repair, deliberately the only repair we offer (F-406).
+//! Two narrow repairs: the bitmap against record ownership (F-406), and a directory index
+//! against the records that name it (F-215).
 //!
 //! Scope is narrow on purpose: we reconcile `$Bitmap` against what the records actually own, and
 //! nothing else. We refuse outright when the records themselves disagree — repairing an MFT we do
@@ -174,4 +175,107 @@ fn write_bitmap(vol: &Volume, bits: &[u8], txn: &mut crate::txn::Txn<'_>) -> Res
             Ok(())
         }
     }
+}
+
+/// What an index repair did, or why it declined.
+#[derive(Debug, Clone, Default)]
+pub struct IndexReport {
+    pub refused: Option<String>,
+    /// Directories whose index was rewritten, with the number of keys the rebuild produced.
+    pub rebuilt: Vec<(u64, u64)>,
+    pub findings_before: usize,
+    /// Index findings that survived the repair (should be empty; a non-empty list is a bug).
+    pub findings_after: Vec<String>,
+}
+
+/// Rebuild every directory index that deep verify names as corrupt (F-215).
+///
+/// Scope is the index, nothing else. If a finding outside the index class exists we refuse: a
+/// corrupt record would be copied into the new index, and rebuilding an index from bad records is
+/// how a "repair" tool makes a volume worse. Each directory is committed on its own, so a failure
+/// on the fifth leaves the first four fixed.
+pub fn repair_indexes(vol: &Volume) -> Result<IndexReport> {
+    let findings = verify::verify_deep(vol);
+    let mut report = IndexReport {
+        refused: None,
+        rebuilt: Vec::new(),
+        findings_before: findings.len(),
+        findings_after: Vec::new(),
+    };
+
+    // An orphaned record is an index *completeness* defect — the directory does not list a record
+    // that claims it — so it is in scope. Anything else means the records disagree, and refuse.
+    let in_scope = |f: &verify::Finding| {
+        f.class == Class::Index || (f.class == Class::Record && f.code == verify::RECORD_ORPHANED)
+    };
+    if let Some(blocking) = findings.iter().find(|f| !in_scope(f)) {
+        report.refused = Some(format!(
+            "refusing to rebuild indexes: {} finding in {} layer ({:#06x} {})",
+            "a",
+            blocking.class.as_str(),
+            blocking.code,
+            blocking.detail
+        ));
+        return Ok(report);
+    }
+
+    // Which directories the findings point at: the detail names them, but the set is cheaper to
+    // recompute — every in-use directory is checked, and only the ones with findings are rebuilt.
+    let info = vol.info()?;
+    let mut dirty: Vec<u64> = Vec::new();
+    for n in 0..info.record_capacity {
+        let Ok(rec) = vol.record(n) else { continue };
+        if !rec.in_use() || !rec.is_dir() {
+            continue;
+        }
+        if findings
+            .iter()
+            .any(|f| f.class == Class::Index && mentions(f, n))
+            || findings
+                .iter()
+                .filter(|f| f.code == verify::RECORD_ORPHANED)
+                .filter_map(orphan_record)
+                .any(|orphan| parent_of(vol, orphan).is_some_and(|p| p == n))
+        {
+            dirty.push(n);
+        }
+    }
+
+    for dir in dirty {
+        let keys = vol.rebuild_index(dir)?;
+        report.rebuilt.push((dir, keys));
+    }
+
+    for f in verify::verify_deep(vol) {
+        if f.class == Class::Index {
+            report
+                .findings_after
+                .push(format!("{:#06x} {}", f.code, f.detail));
+        }
+    }
+    Ok(report)
+}
+
+/// The record number an orphan finding is about.
+fn orphan_record(f: &verify::Finding) -> Option<u64> {
+    f.detail
+        .strip_prefix("record ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+}
+
+/// The directory a record's first name claims to live in.
+fn parent_of(vol: &Volume, record: u64) -> Option<u64> {
+    let rec = vol.record(record).ok()?;
+    let name = rec.file_name().ok().flatten()?;
+    Some(name.parent & 0x0000_FFFF_FFFF_FFFF)
+}
+
+/// Findings carry the directory number in their detail; match it without re-parsing the text.
+fn mentions(f: &verify::Finding, dir: u64) -> bool {
+    f.detail
+        .strip_prefix("directory ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n == dir)
 }

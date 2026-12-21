@@ -652,6 +652,89 @@ impl<'a> Writer<'a> {
     /// makes it as slow as the copy that created it. Only the parent's index changes — the
     /// directories inside are being deleted, so their indexes are never rebuilt — and every
     /// record and cluster the subtree owned is released in the same commit.
+    /// Rebuild one directory's index from the records that name it (F-215).
+    ///
+    /// Repair, not editing: the index is the only thing rewritten, and every key comes from a
+    /// record's own `$FILE_NAME`, so a dangling key, a duplicated name, or a broken chain is
+    /// replaced rather than patched. Returns how many keys the rebuilt index holds.
+    pub fn rebuild_index(&self, dir: u64) -> Result<u64> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.rebuild_index_inner(dir);
+        self.guarded(r)
+    }
+
+    fn rebuild_index_inner(&self, dir: u64) -> Result<u64> {
+        let rec = self.vol.record(dir)?;
+        if !rec.is_dir() {
+            return Err(Error::NotDir);
+        }
+
+        // Every name any in-use record claims for this directory. A record with two hard links in
+        // one directory contributes two keys, which is what the directory should have said.
+        let capacity = self.vol.info()?.record_capacity;
+        let mut entries: Vec<IndexEntry> = Vec::new();
+        for n in 16..capacity {
+            let Ok(raw) = self.vol.mft_record_raw(n) else {
+                continue;
+            };
+            if &raw[0..4] != b"FILE" {
+                continue;
+            }
+            let Ok(child) = Record::parse(raw, n, self.vol.sector_size()) else {
+                continue;
+            };
+            if !child.in_use() {
+                continue;
+            }
+            let Ok(attrs) = child.attributes() else {
+                continue;
+            };
+            for a in attrs {
+                if a.type_code != ATTR_FILE_NAME {
+                    continue;
+                }
+                let Ok(value) = self.vol.attr_bytes(&a) else {
+                    continue;
+                };
+                let Ok(name) = crate::mft::FileName::parse(&value) else {
+                    continue;
+                };
+                if name.parent & MASK48 != dir {
+                    continue;
+                }
+                entries.push(IndexEntry {
+                    file_ref: n | ((child.sequence as u64) << 48),
+                    name,
+                    child_vcn: None,
+                    is_last: false,
+                });
+            }
+        }
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan {
+            writes: Vec::new(),
+            freed: Vec::new(),
+            mft_runs: None,
+        };
+        // The new root prefix is canonical rather than copied: a corrupt index may have a garbage
+        // header, and `rebuild_dir` only needs the geometry to lay keys out again.
+        let prefix = index_root_prefix(self.vol.info()?.index_block_size);
+        let raw = self.vol.mft_record_raw(dir)?;
+        let rebuilt = self.rebuild_dir(
+            dir,
+            &rec,
+            &prefix,
+            raw,
+            entries.clone(),
+            &mut alloc,
+            &mut plan,
+        )?;
+        self.commit(dir, &rebuilt, None, &alloc, plan)?;
+        Ok(entries.len() as u64)
+    }
+
     pub fn remove_tree(&self, path: &str) -> Result<u64> {
         let _gate = self.vol.write_gate();
         self.vol.check_writable()?;
@@ -2910,6 +2993,17 @@ fn assemble(
 
 /// Re-encode an index root. `spilled` writes the "keys live in INDX blocks" shape: a single end
 /// entry pointing at VCN 0 and the allocation flag set.
+/// The 0x20-byte prefix of a resident `$INDEX_ROOT` value: geometry only, no keys.
+fn index_root_prefix(block_size: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 0x20];
+    v[0x00..0x04].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+    v[0x04..0x08].copy_from_slice(&1u32.to_le_bytes()); // COLLATION_FILE_NAME
+    v[0x08..0x0C].copy_from_slice(&block_size.to_le_bytes());
+    v[0x0C] = 1; // clusters per index block
+    v[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+    v
+}
+
 fn rebuild_index_root(original: &[u8], entries: &[IndexEntry], spilled: bool) -> Result<Vec<u8>> {
     let header_len = 0x20usize;
     let mut value = original[..header_len.min(original.len())].to_vec();

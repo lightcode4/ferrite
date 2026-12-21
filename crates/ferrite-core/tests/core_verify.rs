@@ -723,3 +723,167 @@ fn t_214_index_defects_are_named() {
     // The value offset is only used to prove the walk found a real index, not an empty one.
     assert!(value_at > 0);
 }
+
+/// T-215 / F-215: a corrupt directory index is rebuilt from the records that name it.
+///
+/// The index is the only thing rewritten. Keys come from the records' own `$FILE_NAME`, so a
+/// dangling key, a duplicated name and an out-of-order block all disappear in one commit per
+/// directory, and an orphaned record is re-listed rather than "repaired".
+#[test]
+fn t_215_index_repair_rebuilds_from_records() {
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let build = || {
+        mkfs::build(&ImageOptions {
+            mft_records: 64,
+            tree: vec![
+                Node::file("aaa.txt", "first"),
+                Node::file("bbb.txt", "second"),
+                Node::dir("zzz", vec![Node::file("inner.txt", "inner")]),
+            ],
+            ..ImageOptions::default()
+        })
+        .expect("image builds")
+    };
+
+    // Corrupt two ways at once: a key pointing at a free slot and a repeated name. Both are
+    // index-class defects; the record layer is untouched.
+    let broken = {
+        let clean = build();
+        let (entry0, entry0_len) = {
+            let vol = open(&clean);
+            let info = vol.info().expect("info");
+            let rec_off = info.mft_lcn * (info.cluster_size as u64) + 5 * 1024;
+            let raw = vol.mft_record_raw(5).expect("root record");
+            let mut pos = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
+            loop {
+                let t = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("type"));
+                let len =
+                    u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().expect("len")) as usize;
+                if t == 0x90 {
+                    let value_off = u16::from_le_bytes([raw[pos + 0x14], raw[pos + 0x15]]) as usize;
+                    let value_rel = pos + value_off;
+                    let entries_off = u32::from_le_bytes(
+                        raw[value_rel + 0x10..value_rel + 0x14]
+                            .try_into()
+                            .expect("entries"),
+                    ) as usize;
+                    let entry0 = rec_off + (value_rel + 0x10 + entries_off) as u64;
+                    let entry0_len = u16::from_le_bytes([
+                        raw[(value_rel + 0x10 + entries_off) + 8],
+                        raw[(value_rel + 0x10 + entries_off) + 9],
+                    ]) as usize;
+                    break (entry0, entry0_len);
+                }
+                pos += len;
+            }
+        };
+
+        let mut img = clean;
+        // 1. `aaa.txt` now names record 900, which is not in use.
+        img[entry0 as usize..entry0 as usize + 8].copy_from_slice(&900u64.to_le_bytes());
+        // 2. The second key is renamed to repeat the first name.
+        let second = entry0 + entry0_len as u64;
+        let mut units = Vec::new();
+        for u in "aaa.txt".encode_utf16() {
+            units.extend_from_slice(&u.to_le_bytes());
+        }
+        img[second as usize + 0x52..second as usize + 0x52 + units.len()].copy_from_slice(&units);
+        img
+    };
+
+    let findings = verify::verify_device(Arc::new(MemDevice::new(broken.clone())));
+    assert!(
+        findings.iter().any(|f| f.code == verify::INDEX_DANGLING),
+        "fixture must be corrupt: {:?}",
+        findings.iter().map(|f| f.code).collect::<Vec<_>>()
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.class == Class::Index || f.code == verify::RECORD_ORPHANED),
+        "fixture must break only the index layer: {:?}",
+        findings
+            .iter()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // Repair under a writable handle.
+    let dir = std::env::temp_dir().join(format!("ferrite-index-repair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dev = Arc::new(MemDevice::new(broken.clone()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    {
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        let report = repair::repair_indexes(&vol).expect("repair runs");
+        assert!(
+            report.refused.is_none(),
+            "must not refuse: {:?}",
+            report.refused
+        );
+        assert_eq!(report.rebuilt.len(), 1, "{:?}", report.rebuilt);
+        assert_eq!(report.rebuilt[0].0, 5, "the root's index was rebuilt");
+        assert_eq!(report.rebuilt[0].1, 3, "three keys, one per name");
+        assert!(
+            report.findings_after.is_empty(),
+            "nothing may survive: {:?}",
+            report.findings_after
+        );
+
+        // The directory says what the records say, and the data is where it was.
+        let names: Vec<String> = vol
+            .list("/")
+            .expect("list")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["aaa.txt", "bbb.txt", "zzz"], "{names:?}");
+        assert_eq!(vol.read_file("aaa.txt").expect("read aaa"), b"first");
+        assert_eq!(vol.read_file("bbb.txt").expect("read bbb"), b"second");
+        assert_eq!(
+            vol.read_file("zzz/inner.txt").expect("read inner"),
+            b"inner"
+        );
+        vol.close_clean().expect("clean close");
+    }
+
+    // The repair is durable: a fresh read-only mount verifies clean.
+    let after = dev.snapshot();
+    let findings = verify::verify_device(Arc::new(MemDevice::new(after.clone())));
+    assert!(
+        findings.is_empty(),
+        "repaired volume must verify clean: {:?}",
+        findings
+            .iter()
+            .map(|f| (&f.code, &f.detail))
+            .collect::<Vec<_>>()
+    );
+
+    // A defect outside the index scope is refused: repair never rebuilds from bad records.
+    let mut leaked = after;
+    {
+        let vol = open(&leaked);
+        let cs = vol.cluster_size() as u64;
+        let bm_lcn = vol.bitmap_runs().expect("bitmap runs")[0].lcn.expect("lcn");
+        let mut bits = vol.bitmap_stream().expect("bitmap");
+        let l = (0..bits.len() as u64 * 8)
+            .find(|l| bits[(*l / 8) as usize] & (1 << (l % 8)) == 0)
+            .expect("a free cluster");
+        bits[(l / 8) as usize] |= 1 << (l % 8);
+        drop(vol);
+        let dev = MemDevice::new(leaked.clone());
+        dev.write_at(bm_lcn * cs, &bits).expect("flip a bit");
+        leaked = dev.snapshot();
+    }
+    let dev = Arc::new(MemDevice::new(leaked));
+    let vol = Volume::open_rw(dev, Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+    let report = repair::repair_indexes(&vol).expect("repair runs");
+    let reason = report
+        .refused
+        .expect("a bitmap leak is outside index scope");
+    assert!(reason.contains("bitmap"), "{reason}");
+    assert!(report.rebuilt.is_empty(), "a refusal rebuilds nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}

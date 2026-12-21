@@ -266,6 +266,11 @@ impl Volume {
         crate::write::Writer::new(self).remove_tree(path)
     }
 
+    /// Rebuild one directory's index from its records (F-215). Returns the number of keys.
+    pub fn rebuild_index(&self, dir: u64) -> Result<u64> {
+        crate::write::Writer::new(self).rebuild_index(dir)
+    }
+
     /// Move every entry of one directory into another, in one transaction (F-213).
     pub fn move_children(&self, from: &str, to: &str) -> Result<u64> {
         crate::write::Writer::new(self).move_children(from, to)

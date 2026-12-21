@@ -63,7 +63,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
-  ferrite repair <image> [--wal DIR] [--json]
+  ferrite repair <image> [--wal DIR] [--index] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
@@ -338,6 +338,47 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
             let wal = Arc::new(ferrite_core::txn::Wal::open(&wal_dir)?);
             let vol = Volume::open_rw(dev.clone(), wal)?;
+
+            // `repair --index` rebuilds directory indexes from their records; plain `repair`
+            // reconciles `$Bitmap`. Two narrow scopes, never one "fix everything" (F-215 / F-406).
+            if args.iter().any(|a| a == "--index") {
+                let report = ferrite_core::repair::repair_indexes(&vol)?;
+                if let Some(reason) = &report.refused {
+                    if json {
+                        println!(
+                            "{{\"schema\":{},\"command\":\"repair\",\"repaired\":false,\"reason\":{},\"changes\":0}}",
+                            JSON_SCHEMA,
+                            json_string(reason)
+                        );
+                    } else {
+                        println!("{path}: {reason}");
+                    }
+                    vol.close_clean()?;
+                    return Ok(EXIT_REFUSED);
+                }
+                if json {
+                    let items: Vec<String> = report
+                        .rebuilt
+                        .iter()
+                        .map(|(dir, keys)| format!("{{\"record\":{dir},\"keys\":{keys}}}"))
+                        .collect();
+                    println!(
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":true,\"indexes\":[{}]}}",
+                        JSON_SCHEMA,
+                        items.join(",")
+                    );
+                } else if report.rebuilt.is_empty() {
+                    println!("{path}: every directory index already consistent");
+                } else {
+                    for (dir, keys) in &report.rebuilt {
+                        println!("{path}: rebuilt the index of record {dir} ({keys} keys)");
+                    }
+                    println!("{path}: {} index(es) rebuilt", report.rebuilt.len());
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_OK);
+            }
+
             let report = ferrite_core::repair::repair_bitmap(&vol)?;
             if let Some(reason) = &report.refused {
                 if json {
