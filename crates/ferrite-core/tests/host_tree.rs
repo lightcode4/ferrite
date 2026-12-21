@@ -169,3 +169,41 @@ fn t_227_export_back_to_a_directory() {
     assert_eq!(vol.list("/docs").expect("docs").len(), 2);
     let _ = std::fs::remove_dir_all(&dest);
 }
+
+/// T-238 / F-238: exporting keeps holes — a file that stored only zeros in the image comes out of
+/// `export` as a sparse file on the host, with the same bytes and the same size.
+#[test]
+fn t_238_export_leaves_holes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = scratch("sparse-export");
+    let opts = ImageOptions {
+        size_bytes: 32 << 20,
+        tree: vec![Node::file("holes.bin", vec![0u8; 8 << 20])],
+        ..ImageOptions::default()
+    };
+    let img = mkfs::build(&opts).expect("image");
+    let dev = Arc::new(MemDevice::new(img));
+    let vol = Volume::open(dev.clone()).expect("open");
+    let dest = dir.join("out");
+    let report = host::export(&vol, &dest).expect("export");
+    assert_eq!(report.files, 1);
+    assert_eq!(report.bytes, 8 << 20);
+    drop(vol);
+
+    let path = dest.join("holes.bin");
+    let meta = std::fs::metadata(&path).expect("metadata");
+    assert_eq!(meta.len(), 8 << 20, "the size survives");
+    // st_blocks is in 512-byte units; a dense 8 MiB file would report 8 MiB worth.
+    assert!(
+        meta.blocks() * 512 < 1 << 20,
+        "the exported file is dense: {} bytes on disk",
+        meta.blocks() * 512
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read"),
+        vec![0u8; 8 << 20],
+        "and it still reads as zeros"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

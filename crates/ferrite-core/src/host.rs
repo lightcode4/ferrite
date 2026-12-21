@@ -111,6 +111,25 @@ pub fn export(vol: &Volume, dest: &Path) -> Result<ExportReport> {
     Ok(report)
 }
 
+/// Write `bytes` to `target` leaving runs of zeros as holes (F-238). The content is identical — a
+/// hole reads back as zeros — but a file that stored nothing in the image does not become a dense
+/// file on APFS just because it passed through us.
+fn write_sparse(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    const CHUNK: usize = 64 * 1024;
+    let mut file = std::fs::File::create(target)?;
+    for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+        if chunk.iter().all(|b| *b == 0) {
+            continue;
+        }
+        file.seek(SeekFrom::Start((i * CHUNK) as u64))?;
+        file.write_all(chunk)?;
+    }
+    // The final length is set explicitly: the trailing hole is not written at all.
+    file.set_len(bytes.len() as u64)?;
+    Ok(())
+}
+
 fn export_dir(vol: &Volume, dir: u64, dest: &Path, report: &mut ExportReport) -> Result<()> {
     for entry in vol.dir_entries(dir)? {
         let target = dest.join(&entry.name);
@@ -128,7 +147,7 @@ fn export_dir(vol: &Volume, dir: u64, dest: &Path, report: &mut ExportReport) ->
             continue;
         }
         let bytes = vol.read_record_data(entry.record)?;
-        match std::fs::write(&target, &bytes) {
+        match write_sparse(&target, &bytes) {
             Ok(()) => {
                 report.files += 1;
                 report.bytes += bytes.len() as u64;

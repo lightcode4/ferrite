@@ -47,8 +47,10 @@ left holding only zeros is freed and turned back into a hole (`sparsify_at` then
 
 `host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an
 image. Neither follows a symlink: importing one would claim the image contains data it does not have,
-and exporting one would write a link where a file was expected. Both report what they skipped, by
-name, and both sort entries so the same directory always produces the same image. These two
+and exporting one would write a link where a file was expected. Exporting also leaves runs of zeros
+as holes on the host (`host::write_sparse`, F-238), so a file that cost nothing in the image does not
+become a dense file on APFS. Both report what they skipped, by name, and both sort entries so the
+same directory always produces the same image. These two
 directions are the usable path when the FSKit extension cannot be built on the machine.
 
 ### 6.4 The CLI is tested through its own binary
