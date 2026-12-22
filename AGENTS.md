@@ -69,7 +69,9 @@ directions are the usable path when the FSKit extension cannot be built on the m
 
 ### 6.4 The CLI is tested through its own binary
 
-Every verb a user can type is reachable from `crates/ferrite-cli/tests/cli.rs`, which runs the real
+Every verb a user can type is reachable from `crates/ferrite-cli/scripts/
+  uninstall.sh            # removes everything of ours and nothing else (F-114), --dry-run/--json
+tests/cli.rs`, which runs the real
 `ferrite` binary (`env!("CARGO_BIN_EXE_ferrite")`) against a scratch image and reads the `--json`
 output rather than internal state. A verb added to `usage()` without a case in that file is a verb we
 have not shipped; a failure that only shows up there is a wiring bug, not a core bug — those belong
@@ -211,6 +213,7 @@ make app                              # build + sign Ferrite.app, the menu-bar a
 make helpercheck                      # the privileged helper's request policy: shape, target, tokens (F-111)
 make licensecheck                     # trial clock + offline licence + "never blocks I/O" (F-112)
 make updatecheck                      # signed package, mounted-volume veto, resumable journal (F-113)
+cargo test -p ferrite-cli --test uninstall  # uninstall scoping against a synthetic home (F-114)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
 # `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a

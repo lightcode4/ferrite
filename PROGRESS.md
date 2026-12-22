@@ -35,6 +35,7 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 14 | F-603 licence *install flow* in the app | blocked | needs a notarized app and a sales-side signing key |
 | 15 | F-113 update decision + resumable install journal | done | `make updatecheck` (24 checks) |
 | 16 | F-605 updater binary + notarized delivery | blocked | needs a Developer ID identity and a signed feed |
+| 17 | F-114 uninstall scoping (removes ours, touches nothing else) | done | `cargo test -p ferrite-cli --test uninstall` (2 tests) |
 
 ## Log
 
@@ -342,3 +343,23 @@ Decisions made without asking (recorded here as instructed):
 Verified: `make updatecheck` → 24 checks, all passed; `make app` still builds and signs; `spec-lint`
 → 84 declared, 84 pinned, 12 pending, 0 problems; `cargo fmt --all --check` clean;
 `cargo clippy --all-targets` 0 warnings.
+
+### 2026-12-22 — F-114 uninstall leaves nothing of ours (done)
+
+Part 3's exit path. `scripts/uninstall.sh` removes exactly five things — the app bundle, `Application
+Support/Ferrite` (where pending journals live), caches, the preference file and the helper's launch
+agent — and never opens a device, so no volume can be affected by uninstalling the driver. It
+supports `--dry-run` (report, change nothing), `--json` (machine-readable), `--root` (used by the
+test) and a clean usage error for anything it does not recognise; a second run is a no-op.
+
+The test builds a synthetic home containing those five paths *plus* a user's document and an
+unrelated preference file, and asserts all five go, both foreign files stay, the pending `0001.wal`
+does not survive, a dry run changes nothing, a rerun reports `removed:0`, and an unknown flag exits 2.
+
+It caught a real bug immediately: the first version iterated an unquoted string, so
+`Library/Application Support/Ferrite` — the one directory holding journals — was split on its space
+and silently skipped while the run reported success. The list is now quoted positional parameters,
+and the test fails if that ever regresses.
+
+Verified: `cargo test -p ferrite-cli --test uninstall` → 2 passed; `spec-lint` → 85 declared, 85
+pinned, 12 pending, 0 problems.
