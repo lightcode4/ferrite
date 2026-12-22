@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferrite-core = { path = "../ferrite-core" }
+ferrite-nfs = { path = "../ferrite-nfs" }
 
 [lints]
 workspace = true

@@ -93,7 +93,12 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: u64,
     pub alloc_size: u64,
+    /// The `$FILE_NAME` flags field: namespace and duplicate-name bookkeeping. **Not** the file's
+    /// attributes — those are `attr_flags` below, and confusing the two is how a fresh file once
+    /// came back read-only.
     pub flags: u32,
+    /// `$STANDARD_INFORMATION` attribute flags, when the record was read to find out.
+    pub attr_flags: Option<u32>,
     pub created: u64,
     pub modified: u64,
     pub accessed: u64,
@@ -110,6 +115,7 @@ impl Entry {
             size: e.name.size,
             alloc_size: e.name.alloc_size,
             flags: e.name.flags,
+            attr_flags: None,
             created: e.name.created,
             modified: e.name.modified,
             accessed: e.name.accessed,
@@ -123,7 +129,12 @@ impl Entry {
         } else {
             opts.file_mode
         };
-        let readonly = self.flags & crate::mft::FILE_ATTR_READONLY != 0;
+        // Only a record that actually told us may make a file look read-only. `flags` is
+        // `$FILE_NAME`'s namespace field, and treating it as attributes made every file we created
+        // print as `-r--r--r--` (found through a real mount, not a test).
+        let readonly = self
+            .attr_flags
+            .is_some_and(|f| f & crate::mft::FILE_ATTR_READONLY != 0);
         let mode = if opts.honor_readonly && readonly {
             base & !0o222
         } else {
@@ -150,6 +161,7 @@ impl Entry {
             size: fname.size,
             alloc_size: fname.alloc_size,
             flags: fname.flags,
+            attr_flags: None,
             created: fname.created,
             modified: fname.modified,
             accessed: fname.accessed,
@@ -172,8 +184,14 @@ impl Volume {
             return Entry::from_record(&self.record(ROOT_RECORD)?);
         }
         for (i, part) in parts.iter().enumerate() {
-            let entry = self.dir_lookup(current, part)?.ok_or(Error::NotFound)?;
+            let mut entry = self.dir_lookup(current, part)?.ok_or(Error::NotFound)?;
             if i + 1 == parts.len() {
+                // The index gives `$FILE_NAME`, which does not carry the attribute flags. One
+                // record read fills them in, so `posix()` can answer about the read-only bit
+                // instead of inferring it from a namespace field.
+                if let Ok(rec) = self.record(entry.record) {
+                    entry.attr_flags = self.file_attributes(&rec).unwrap_or(None);
+                }
                 return Ok(entry);
             }
             if !entry.is_dir {
@@ -189,7 +207,15 @@ impl Volume {
         if !entry.is_dir {
             return Err(Error::NotDir);
         }
-        self.dir_entries(entry.record)
+        let mut entries = self.dir_entries(entry.record)?;
+        // The index carries `$FILE_NAME`, which does not hold the file's attributes. Reading each
+        // child's record is what makes `ls -l` show the read-only flag that is actually on disk.
+        for e in &mut entries {
+            if let Ok(rec) = self.record(e.record) {
+                e.attr_flags = self.file_attributes(&rec).unwrap_or(None);
+            }
+        }
+        Ok(entries)
     }
 
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
@@ -352,6 +378,7 @@ impl Volume {
             size: name.size,
             alloc_size: name.alloc_size,
             flags: name.flags,
+            attr_flags: None,
             created: name.created,
             modified: name.modified,
             accessed: name.accessed,
@@ -779,6 +806,7 @@ impl DirCursor<'_> {
                 size: k.size,
                 alloc_size: k.alloc_size,
                 flags: k.flags,
+                attr_flags: None,
                 created: k.created,
                 modified: k.modified,
                 accessed: k.accessed,

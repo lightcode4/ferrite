@@ -1,0 +1,171 @@
+//! TCP transport: one thread per connection, one mutex around the engine.
+//!
+//! The lock is deliberate. NFSv3 clients pipeline requests, but a single volume behind one WAL has
+//! one ordering, and pretending otherwise would let a WRITE and a RENAME interleave in the engine
+//! where the protocol expects them ordered. The cost is throughput; the alternative is a correctness
+//! argument that has to be re-derived for every future mutation (ADR-0005).
+
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::nfs::State;
+use crate::rpc::{self, Denial, MSG_ACCEPTED, PROC_UNAVAIL, PROG_MISMATCH, PROG_UNAVAIL, SUCCESS};
+
+pub const NFS_PROGRAM: u32 = 100_003;
+pub const NFS_VERSION: u32 = 3;
+pub const MOUNT_PROGRAM: u32 = 100_005;
+pub const MOUNT_VERSION: u32 = 3;
+
+pub struct Server {
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+}
+
+impl Server {
+    /// Bind on loopback. Port 0 asks the OS for a free one, which is what the tests use.
+    pub fn bind(addr: &str) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// A flag the caller can set to make `run` return.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Serve until the stop flag is set. Each connection gets its own thread; a client that dies
+    /// mid-record only takes its own thread with it.
+    pub fn run(&self, state: Arc<Mutex<State>>) -> io::Result<()> {
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    // macOS inherits the listener's O_NONBLOCK into accepted sockets, so a
+                    // connection would fail its first read with EAGAIN. Put it back to blocking;
+                    // the only non-blocking socket in this program is the listener.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let state = Arc::clone(&state);
+                    thread::spawn(move || {
+                        // A connection error is the client's problem, not the mount's: the volume
+                        // stays consistent because every mutation is a WAL transaction.
+                        let _ = serve_connection(stream, state);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Serve one connection until the peer closes it.
+pub fn serve_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    // `FERRITE_NFS_TRACE=1` prints one line per call. A protocol that fails only against a real
+    // client is undebuggable from the client side, and this is cheaper than a packet capture.
+    let trace = std::env::var_os("FERRITE_NFS_TRACE").is_some();
+    let mut reader = stream.try_clone()?;
+    let mut writer = stream;
+    loop {
+        let record = match rpc::read_record(&mut reader)? {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        let reply = match rpc::parse_call(&record) {
+            Ok(call) => {
+                let accept = match (call.program, call.version) {
+                    (NFS_PROGRAM, NFS_VERSION) | (MOUNT_PROGRAM, MOUNT_VERSION) => Some(SUCCESS),
+                    (NFS_PROGRAM | MOUNT_PROGRAM, _) => Some(PROG_MISMATCH),
+                    _ => Some(PROG_UNAVAIL),
+                };
+                match accept {
+                    Some(SUCCESS) => {
+                        let mut guard = match state.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let body = if call.program == NFS_PROGRAM {
+                            guard.nfs(call.procedure, call.args)
+                        } else {
+                            guard.mount(call.procedure, call.args)
+                        };
+                        if trace {
+                            let status = crate::xdr::Reader::new(&body).u32().unwrap_or(u32::MAX);
+                            eprintln!(
+                                "nfs trace: prog={} vers={} proc={} args={} status={} reply={}",
+                                call.program,
+                                call.version,
+                                call.procedure,
+                                call.args.len(),
+                                status,
+                                body.len()
+                            );
+                        }
+                        drop(guard);
+                        let mut w = rpc::reply_head(call.xid, SUCCESS);
+                        w.bytes.extend_from_slice(&body);
+                        w.bytes
+                    }
+                    Some(status) => rpc::reply_head(call.xid, status).bytes,
+                    None => rpc::reply_head(call.xid, PROC_UNAVAIL).bytes,
+                }
+            }
+            Err(Denial {
+                xid,
+                accept,
+                rpc_mismatch,
+            }) => Denial {
+                xid,
+                accept,
+                rpc_mismatch,
+            }
+            .encode(),
+        };
+        if rpc::write_record(&mut writer, &reply).is_err() {
+            return Ok(()); // the client vanished mid-reply; nothing to report
+        }
+    }
+}
+
+/// Send one call and read its reply — the client half, used by the tests and by `ferrite serve
+/// --selftest`.
+pub fn round_trip(stream: &mut TcpStream, body: &[u8]) -> io::Result<Vec<u8>> {
+    rpc::write_record(stream, body)?;
+    rpc::read_record(stream).map(|r| r.unwrap_or_default())
+}
+
+/// Tell a client why its call was refused, in a form a test can assert on.
+pub fn accepted_status(reply: &[u8]) -> Option<u32> {
+    let mut r = crate::xdr::Reader::new(reply);
+    let _xid = r.u32()?;
+    if r.u32()? != rpc::MSG_REPLY {
+        return None;
+    }
+    if r.u32()? != MSG_ACCEPTED {
+        return None;
+    }
+    let _flavor = r.u32()?;
+    let _verf = r.opaque()?;
+    r.u32()
+}
+
+/// Flush and close: the mount point's last words.
+pub fn shutdown(writer: &mut TcpStream) -> io::Result<()> {
+    writer.flush()
+}

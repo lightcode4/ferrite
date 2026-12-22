@@ -681,6 +681,26 @@ impl Volume {
         Ok(out)
     }
 
+    /// The attribute flags out of `$STANDARD_INFORMATION` — where NTFS actually keeps "read-only",
+    /// "hidden", "system" and "archive".
+    ///
+    /// This exists because `$FILE_NAME` has a *flags* field too, and it means something else
+    /// (namespace and duplicate-name bookkeeping). Reading the read-only bit from the wrong one made
+    /// every file we created look locked: `ls -l` printed `-r--r--r--` for a fresh 3-byte file.
+    /// Nothing here guesses; `None` means the record did not say.
+    pub fn file_attributes(&self, rec: &Record) -> Result<Option<u32>> {
+        let Some(attr) = rec.attr(crate::attr::ATTR_STANDARD_INFORMATION)? else {
+            return Ok(None);
+        };
+        let bytes = self.attr_bytes(&attr)?;
+        if bytes.len() < 0x24 {
+            return Ok(None);
+        }
+        Ok(Some(u32::from_le_bytes(
+            bytes[0x20..0x24].try_into().unwrap_or_default(),
+        )))
+    }
+
     /// Read a file's unnamed `$DATA`, decompressing when the attribute is compressed (F-303).
     /// The four timestamps straight off `$STANDARD_INFORMATION` (F-207): no rounding, no
     /// timezone, no host clock — the on-disk values, at 100 ns resolution.

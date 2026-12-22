@@ -1,0 +1,13 @@
+[package]
+name = "ferrite-nfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ferrite-nfs — a loopback NFSv3 server over the Ferrite engine (ADR-0005)"
+
+[dependencies]
+ferrite-core = { path = "../ferrite-core" }
+
+[lints]
+workspace = true

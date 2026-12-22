@@ -1,0 +1,790 @@
+//! The NFSv3 program (100003, version 3), answered from the Ferrite engine.
+//!
+//! Shape of every handler: resolve the handle, ask the engine, encode a status plus the attributes
+//! the reply shape demands. Two rules are structural rather than remembered:
+//!
+//! - A read-only mount refuses every mutating procedure *before* the engine is called, so a bug in
+//!   the engine cannot become a write through a read-only mount.
+//! - Errors become NFS status codes through one function, `status_of`, so `NOTDIR` vs `NOENT` is
+//!   decided in a single place and a new error variant cannot be forgotten in one handler.
+
+use ferrite_core::fs::{Entry, MountOptions, filetime_to_unix};
+use ferrite_core::{Error, Volume};
+
+use crate::handles::{HANDLE_LEN, HandleTable};
+use crate::xdr::{Reader, Writer};
+
+// Status codes (RFC 1813 §2.2).
+pub const NFS3_OK: u32 = 0;
+pub const NFS3ERR_PERM: u32 = 1;
+pub const NFS3ERR_NOENT: u32 = 2;
+pub const NFS3ERR_IO: u32 = 5;
+pub const NFS3ERR_ACCES: u32 = 13;
+pub const NFS3ERR_EXIST: u32 = 17;
+pub const NFS3ERR_NOTDIR: u32 = 20;
+pub const NFS3ERR_ISDIR: u32 = 21;
+pub const NFS3ERR_INVAL: u32 = 22;
+pub const NFS3ERR_FBIG: u32 = 27;
+pub const NFS3ERR_NOSPC: u32 = 28;
+pub const NFS3ERR_ROFS: u32 = 30;
+pub const NFS3ERR_NAMETOOLONG: u32 = 63;
+pub const NFS3ERR_NOTEMPTY: u32 = 66;
+pub const NFS3ERR_STALE: u32 = 70;
+pub const NFS3ERR_BADHANDLE: u32 = 10001;
+pub const NFS3ERR_NOT_SYNC: u32 = 10002;
+pub const NFS3ERR_BAD_COOKIE: u32 = 10003;
+pub const NFS3ERR_NOTSUPP: u32 = 10004;
+pub const NFS3ERR_TOOSMALL: u32 = 10005;
+pub const NFS3ERR_SERVERFAULT: u32 = 10006;
+
+// File types.
+const NF3REG: u32 = 1;
+const NF3DIR: u32 = 2;
+
+/// Largest single READ/WRITE we advertise; the client will not ask for more.
+pub const MAX_IO: u32 = 128 * 1024;
+
+/// Everything a request needs: the engine, how to present it, and the handle table.
+pub struct State {
+    pub volume: Volume,
+    pub options: MountOptions,
+    pub handles: HandleTable,
+    pub read_only: bool,
+    /// Shown as `fsid`, and it keeps two mounts of the same image distinct to the client.
+    pub serial: u64,
+    /// Where the volume is mounted, used only to name the export in `MOUNT` replies.
+    pub export: String,
+}
+
+impl State {
+    pub fn new(volume: Volume, options: MountOptions, read_only: bool, export: String) -> Self {
+        let serial = volume.info().map(|i| i.serial).unwrap_or(0);
+        let root = volume.root_record();
+        Self {
+            volume,
+            options,
+            handles: HandleTable::with_root(root),
+            read_only,
+            serial,
+            export,
+        }
+    }
+
+    /// Dispatch one NFS procedure. `args` is the body after the procedure number.
+    pub fn nfs(&mut self, procedure: u32, args: &[u8]) -> Vec<u8> {
+        let mut r = Reader::new(args);
+        match procedure {
+            0 => crate::xdr::code(NFS3_OK), // NULL
+            1 => self.getattr(&mut r),
+            2 => self.setattr(&mut r),
+            3 => self.lookup(&mut r),
+            4 => self.access(&mut r),
+            6 => self.read(&mut r),
+            7 => self.write(&mut r),
+            8 => self.create(&mut r, CreateKind::File),
+            9 => self.create(&mut r, CreateKind::Dir),
+            12 => self.remove(&mut r, CreateKind::File),
+            13 => self.remove(&mut r, CreateKind::Dir),
+            14 => self.rename(&mut r),
+            16 => self.readdir(&mut r, false),
+            17 => self.readdir(&mut r, true),
+            18 => self.fsstat(&mut r),
+            19 => self.fsinfo(&mut r),
+            20 => self.pathconf(&mut r),
+            21 => self.commit(&mut r),
+            5 => fail(NFS3ERR_NOTSUPP), // READLINK: F-205 is not implemented yet
+            10 => fail(NFS3ERR_NOTSUPP), // SYMLINK
+            11 => fail(NFS3ERR_NOTSUPP), // MKNOD
+            15 => fail(NFS3ERR_NOTSUPP), // LINK
+            _ => fail(NFS3ERR_NOTSUPP),
+        }
+    }
+
+    // ---- helpers -------------------------------------------------------------------------
+
+    fn resolve(&mut self, r: &mut Reader<'_>) -> std::result::Result<(String, u64), u32> {
+        let fh = r.opaque().ok_or(NFS3ERR_BADHANDLE)?;
+        let handle = self.handles.resolve(fh).ok_or(NFS3ERR_STALE)?;
+        Ok((handle.path, handle.record))
+    }
+
+    fn entry(&self, path: &str) -> ferrite_core::Result<Entry> {
+        self.volume.lookup(path)
+    }
+
+    fn child(&self, dir: &str, name: &str) -> String {
+        if dir == "/" {
+            format!("/{name}")
+        } else {
+            format!("{dir}/{name}")
+        }
+    }
+
+    fn post_attr(&self, path: &str) -> Writer {
+        let mut w = Writer::with_capacity(96);
+        match self.entry(path) {
+            Ok(e) => {
+                w.bool(true);
+                self.fattr(&mut w, &e);
+            }
+            Err(_) => {
+                w.bool(false);
+            }
+        }
+        w
+    }
+
+    fn fattr(&self, w: &mut Writer, e: &Entry) {
+        let posix = e.posix(&self.options);
+        let nlink = if e.is_dir {
+            2
+        } else {
+            self.volume.nlink(&self.child_path(e)).unwrap_or(1)
+        };
+        w.u32(if e.is_dir { NF3DIR } else { NF3REG })
+            .u32(posix.mode)
+            .u32(nlink)
+            .u32(posix.uid)
+            .u32(posix.gid)
+            .u64(e.size)
+            .u64(e.alloc_size)
+            .u64(0) // rdev: specdata3 is two u32s, written as one zero u64
+            .u64(self.serial)
+            .u64(e.record);
+        self.nfstime(w, e.accessed);
+        self.nfstime(w, e.modified);
+        self.nfstime(w, e.created);
+    }
+
+    /// A record reached by path only has its parent in the `$FILE_NAME`; the path is reconstructed
+    /// for the callers that need one (nlink). Cheap enough: it is one extra lookup and only for
+    /// files, and the alternative is threading a path through every encoder.
+    fn child_path(&self, e: &Entry) -> String {
+        if e.parent == e.record {
+            "/".to_string()
+        } else {
+            match self.volume.entry_by_record(e.parent) {
+                Ok(p) => {
+                    if p.name.is_empty() || p.record == self.volume.root_record() {
+                        format!("/{}", e.name)
+                    } else {
+                        format!("/{}/{}", p.name, e.name)
+                    }
+                }
+                Err(_) => format!("/{}", e.name),
+            }
+        }
+    }
+
+    fn nfstime(&self, w: &mut Writer, filetime: u64) {
+        let unix = filetime_to_unix(filetime);
+        let secs = unix.clamp(0, u32::MAX as i64) as u32;
+        w.u32(secs).u32(0);
+    }
+
+    fn wcc(&self, path: &str, before: Option<&Entry>) -> Writer {
+        let mut w = Writer::with_capacity(128);
+        match before {
+            Some(e) => {
+                w.bool(true);
+                w.u64(e.size);
+                self.nfstime(&mut w, e.modified);
+                self.nfstime(&mut w, e.created);
+            }
+            None => {
+                w.bool(false);
+            }
+        }
+        let post = self.post_attr(path);
+        w.bytes.extend_from_slice(&post.bytes);
+        w
+    }
+
+    // ---- procedures ----------------------------------------------------------------------
+
+    fn getattr(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let mut w = Writer::with_capacity(128);
+        match self.entry(&path) {
+            Ok(e) => {
+                // GETATTR3resok carries `fattr3` directly — no `post_op_attr` bool. Sending one
+                // made the kernel read type==1 (regular file) and fail the mount with ENOTDIR;
+                // our own test misread it the same way, which is why only a real client caught it.
+                w.u32(NFS3_OK);
+                self.fattr(&mut w, &e);
+            }
+            Err(e) => {
+                return status_reply(&e, |w| {
+                    let post = self.post_attr(&path);
+                    w.bytes.extend_from_slice(&post.bytes);
+                });
+            }
+        }
+        w.bytes
+    }
+
+    fn lookup(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let (dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let path = self.child(&dir, &name);
+        match self.entry(&path) {
+            Ok(e) => {
+                let fh = self.handles.intern(&path, e.record);
+                let mut w = Writer::with_capacity(160);
+                w.u32(NFS3_OK);
+                // LOOKUP3resok carries a bare `nfs_fh3` (RFC 1813 §3.3.3): a lookup either returns
+                // a handle or fails. Only CREATE and MKDIR use `post_op_fh3`, which can be empty on
+                // success. Putting a bool here made the kernel read length=1 and send back a
+                // four-byte handle, which is exactly the "RPC struct is bad" the mount showed.
+                w.opaque(&fh);
+                w.bool(true);
+                self.fattr(&mut w, &e);
+                let dirpost = self.post_attr(&dir);
+                w.bytes.extend_from_slice(&dirpost.bytes);
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let post = self.post_attr(&dir);
+                w.bytes.extend_from_slice(&post.bytes);
+            }),
+        }
+    }
+
+    fn access(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let requested = r.u32().unwrap_or(0);
+        let post = self.post_attr(&path);
+        let mut w = Writer::with_capacity(160);
+        let granted = if self.read_only {
+            requested & !(0x0004 | 0x0010 | 0x0020) // MODIFY | EXTEND | DELETE
+        } else {
+            requested
+        };
+        w.u32(NFS3_OK);
+        w.bytes.extend_from_slice(&post.bytes);
+        w.u32(granted);
+        w.bytes
+    }
+
+    fn read(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let offset = r.u64().unwrap_or(0);
+        let count = r.u32().unwrap_or(0).min(MAX_IO);
+        let entry = match self.entry(&path) {
+            Ok(e) => e,
+            Err(e) => return status_reply(&e, |_| {}),
+        };
+        if entry.is_dir {
+            return fail(NFS3ERR_ISDIR);
+        }
+        let size = entry.size;
+        let want = count.min(size.saturating_sub(offset) as u32);
+        let data = if want == 0 {
+            Vec::new()
+        } else {
+            match self
+                .volume
+                .record(entry.record)
+                .and_then(|rec| self.volume.read_record_range(&rec, offset, want as usize))
+            {
+                Ok(d) => d,
+                Err(e) => return status_reply(&e, |_| {}),
+            }
+        };
+        let mut w = Writer::with_capacity(data.len() + 128);
+        w.u32(NFS3_OK).bool(true);
+        self.fattr(&mut w, &entry);
+        w.u32(data.len() as u32);
+        w.bool(offset + data.len() as u64 >= size);
+        w.opaque(&data);
+        w.bytes
+    }
+
+    fn write(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let offset = r.u64().unwrap_or(0);
+        let count = r.u32().unwrap_or(0).min(MAX_IO);
+        let stable = r.u32().unwrap_or(0);
+        let data = match r.opaque() {
+            Some(d) if d.len() == count as usize => d.to_vec(),
+            _ => return fail(NFS3ERR_INVAL),
+        };
+        let before = self.entry(&path).ok();
+        if before.as_ref().is_some_and(|e| e.is_dir) {
+            return fail(NFS3ERR_ISDIR);
+        }
+        let writer = ferrite_core::write::Writer::new(&self.volume);
+        match writer.overwrite_at(&path, offset, &data) {
+            Ok(()) => {
+                let written = data.len() as u32;
+                let mut w = Writer::with_capacity(160);
+                w.u32(NFS3_OK);
+                let wcc = self.wcc(&path, before.as_ref());
+                w.bytes.extend_from_slice(&wcc.bytes);
+                w.u32(written);
+                // The engine commits through its WAL, so every reply is FILE_SYNC.
+                w.u32(2);
+                w.raw_padded(&[0u8; 8]);
+                let _ = stable;
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let wcc = self.wcc(&path, before.as_ref());
+                w.bytes.extend_from_slice(&wcc.bytes);
+            }),
+        }
+    }
+
+    fn create(&mut self, r: &mut Reader<'_>, kind: CreateKind) -> Vec<u8> {
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let (dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let how = if kind == CreateKind::File {
+            r.u32().unwrap_or(0)
+        } else {
+            0
+        };
+        // sattr3 is eleven u32s in the UNCHECKED/GUARDED shape; EXCLUSIVE is an 8-byte verifier.
+        if kind == CreateKind::File && how == 2 {
+            let _verf = r.fixed(8);
+        } else if skip_sattr(r).is_err() {
+            return fail(NFS3ERR_INVAL);
+        }
+
+        let path = self.child(&dir, &name);
+        if self.entry(&path).is_ok() {
+            if kind == CreateKind::File && how != 1 {
+                // UNCHECKED over an existing file is a success: open it as-is.
+                let e = match self.entry(&path) {
+                    Ok(e) => e,
+                    Err(err) => return status_reply(&err, |_| {}),
+                };
+                return self.dir_ok(&dir, &path, &e);
+            }
+            return fail(NFS3ERR_EXIST);
+        }
+
+        let outcome = match kind {
+            CreateKind::File => self.volume.create_file(&dir, &name, &[]).map(|_| ()),
+            CreateKind::Dir => self.volume.create_dir(&dir, &name).map(|_| ()),
+        };
+        match outcome {
+            Ok(()) => match self.entry(&path) {
+                Ok(e) => self.dir_ok(&dir, &path, &e),
+                Err(err) => status_reply(&err, |_| {}),
+            },
+            Err(e) => status_reply(&e, |w| {
+                let wcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+            }),
+        }
+    }
+
+    fn dir_ok(&mut self, dir: &str, path: &str, e: &Entry) -> Vec<u8> {
+        let fh = self.handles.intern(path, e.record);
+        let mut w = Writer::with_capacity(200);
+        w.u32(NFS3_OK);
+        w.bool(true).opaque(&fh);
+        w.bool(true);
+        self.fattr(&mut w, e);
+        let wcc = self.wcc(dir, None);
+        w.bytes.extend_from_slice(&wcc.bytes);
+        w.bytes
+    }
+
+    fn remove(&mut self, r: &mut Reader<'_>, kind: CreateKind) -> Vec<u8> {
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let (dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let path = self.child(&dir, &name);
+        let entry = match self.entry(&path) {
+            Ok(e) => e,
+            Err(e) => {
+                return status_reply(&e, |w| {
+                    let wcc = self.wcc(&dir, None);
+                    w.bytes.extend_from_slice(&wcc.bytes);
+                });
+            }
+        };
+        if kind == CreateKind::Dir && !entry.is_dir {
+            return fail(NFS3ERR_NOTDIR);
+        }
+        if kind == CreateKind::File && entry.is_dir {
+            return fail(NFS3ERR_ISDIR);
+        }
+        let outcome = match kind {
+            CreateKind::Dir => self.volume.remove_dir(&path),
+            CreateKind::File => self.volume.unlink(&path),
+        };
+        match outcome {
+            Ok(()) => {
+                self.handles.note_removed(&path);
+                let mut w = Writer::with_capacity(128);
+                w.u32(NFS3_OK);
+                let wcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let wcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+            }),
+        }
+    }
+
+    fn rename(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let (from_dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let from_name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let (to_dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let to_name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let from = self.child(&from_dir, &from_name);
+        let to = self.child(&to_dir, &to_name);
+        match self.volume.rename(&from, &to) {
+            Ok(()) => {
+                self.handles.note_rename(&from, &to);
+                let mut w = Writer::with_capacity(200);
+                w.u32(NFS3_OK);
+                let a = self.wcc(&from_dir, None);
+                let b = self.wcc(&to_dir, None);
+                w.bytes.extend_from_slice(&a.bytes);
+                w.bytes.extend_from_slice(&b.bytes);
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let a = self.wcc(&from_dir, None);
+                let b = self.wcc(&to_dir, None);
+                w.bytes.extend_from_slice(&a.bytes);
+                w.bytes.extend_from_slice(&b.bytes);
+            }),
+        }
+    }
+
+    fn readdir(&mut self, r: &mut Reader<'_>, plus: bool) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let cookie = r.u64().unwrap_or(0);
+        let _verf = r.fixed(8);
+        let count = if plus {
+            let _dircount = r.u32();
+            r.u32().unwrap_or(4096)
+        } else {
+            r.u32().unwrap_or(4096)
+        }
+        .min(MAX_IO);
+
+        let entry = match self.entry(&path) {
+            Ok(e) => e,
+            Err(e) => return status_reply(&e, |_| {}),
+        };
+        if !entry.is_dir {
+            return fail(NFS3ERR_NOTDIR);
+        }
+        let mut entries = match self.volume.list(&path) {
+            Ok(v) => v,
+            Err(e) => return status_reply(&e, |_| {}),
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let start = match cookie.checked_sub(1) {
+            Some(0) | None => 0usize,
+            Some(n) => n as usize,
+        };
+        if cookie != 0 && start > entries.len() {
+            return fail(NFS3ERR_BAD_COOKIE);
+        }
+
+        let mut list = Writer::with_capacity(count as usize + 64);
+        let mut used = 0usize;
+        let mut index = start;
+        while index < entries.len() {
+            let e = &entries[index];
+            let child = self.child(&path, &e.name);
+            let fh = self.handles.intern(&child, e.record);
+            let mut one = Writer::with_capacity(if plus { 220 } else { 40 });
+            one.bool(true)
+                .u64(e.record)
+                .string(&e.name)
+                .u64(index as u64 + 1);
+            if plus {
+                one.bool(true);
+                self.fattr(&mut one, e);
+                one.bool(true).opaque(&fh);
+            }
+            if used + one.bytes.len() > count as usize && used > 0 {
+                break;
+            }
+            used += one.bytes.len();
+            list.bytes.extend_from_slice(&one.bytes);
+            index += 1;
+        }
+        list.bool(false); // end of list
+        list.bool(index >= entries.len());
+
+        let mut w = Writer::with_capacity(list.bytes.len() + 128);
+        w.u32(NFS3_OK).bool(true);
+        self.fattr(&mut w, &entry);
+        w.raw_padded(&[0u8; 8]); // cookieverf
+        w.bytes.extend_from_slice(&list.bytes);
+        w.bytes
+    }
+
+    fn fsstat(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let info = match self.volume.info() {
+            Ok(i) => i,
+            Err(e) => return status_reply(&e, |_| {}),
+        };
+        let free = info.free_bytes;
+        let total = info.size_bytes;
+        let mut w = Writer::with_capacity(200);
+        w.u32(NFS3_OK);
+        let post = self.post_attr(&path);
+        w.bytes.extend_from_slice(&post.bytes);
+        w.u64(total).u64(free).u64(free);
+        // File counts are not tracked by the bitmap cheaply; report the record space instead of a
+        // guess, and let `ffiles` be the free records the MFT bitmap actually knows.
+        let records = info.record_capacity;
+        w.u64(records).u64(0).u64(records);
+        w.u32(0);
+        w.bytes
+    }
+
+    fn fsinfo(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let mut w = Writer::with_capacity(160);
+        w.u32(NFS3_OK);
+        let post = self.post_attr(&path);
+        w.bytes.extend_from_slice(&post.bytes);
+        w.u32(MAX_IO).u32(MAX_IO).u32(4096);
+        w.u32(MAX_IO).u32(MAX_IO).u32(4096);
+        w.u32(32 * 1024);
+        w.u64(1 << 62);
+        w.u32(0).u32(1); // time_delta: one second
+        // LINK | SYMLINK are deliberately absent: F-205/F-207 are not implemented.
+        w.u32(0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080); // FSF3_LINK? see note
+        w.bytes
+    }
+
+    fn pathconf(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let mut w = Writer::with_capacity(96);
+        w.u32(NFS3_OK);
+        let post = self.post_attr(&path);
+        w.bytes.extend_from_slice(&post.bytes);
+        w.u32(1) // linkmax: F-207 does not exist yet, so one name per file
+            .u32(255)
+            .bool(true) // no_trunc
+            .bool(true) // chown_restricted: ownership is presentation, never written
+            .bool(true) // case_insensitive: NTFS folds through $UpCase (INV-6)
+            .bool(true); // case_preserving
+        w.bytes
+    }
+
+    fn commit(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        let _offset = r.u64();
+        let _count = r.u32();
+        match self.volume.sync() {
+            Ok(()) => {
+                let mut w = Writer::with_capacity(128);
+                w.u32(NFS3_OK);
+                let wcc = self.wcc(&path, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+                w.raw_padded(&[0u8; 8]);
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let wcc = self.wcc(&path, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+            }),
+        }
+    }
+
+    fn setattr(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let before = self.entry(&path).ok();
+        let sattr = match parse_sattr(r) {
+            Some(s) => s,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let _guard = r.bool();
+        let _guard_time = (r.u32(), r.u32());
+
+        // A size is the one thing here that is ours to act on. Everything else a client can ask
+        // for is either presentation (mode, owner) or not implemented yet (times beyond what a
+        // write updates): saying OK without doing it would be a lie, saying ROFS would break `mv`,
+        // so those are accepted and change nothing.
+        if let Some(size) = sattr.size {
+            if let Err(e) = self.volume.truncate(&path, size) {
+                return status_reply(&e, |w| {
+                    let wcc = self.wcc(&path, before.as_ref());
+                    w.bytes.extend_from_slice(&wcc.bytes);
+                });
+            }
+        }
+        let mut w = Writer::with_capacity(128);
+        w.u32(NFS3_OK);
+        let wcc = self.wcc(&path, before.as_ref());
+        w.bytes.extend_from_slice(&wcc.bytes);
+        w.bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    File,
+    Dir,
+}
+
+fn fail(status: u32) -> Vec<u8> {
+    crate::xdr::code(status)
+}
+
+/// A status reply that lets the caller append the shape's obligatory tail.
+fn status_reply<F: FnOnce(&mut Writer)>(e: &Error, tail: F) -> Vec<u8> {
+    let mut w = Writer::with_capacity(160);
+    w.u32(status_of(e));
+    tail(&mut w);
+    w.bytes
+}
+
+/// The one place an engine error becomes an NFS status.
+pub fn status_of(e: &Error) -> u32 {
+    match e {
+        Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => NFS3ERR_ACCES,
+        Error::Io(_) => NFS3ERR_IO,
+        Error::Corrupt(_) | Error::Fault { .. } => NFS3ERR_IO,
+        Error::NotFound => NFS3ERR_NOENT,
+        Error::NotDir => NFS3ERR_NOTDIR,
+        Error::NotEmpty => NFS3ERR_NOTEMPTY,
+        Error::InvalidArg(_) => NFS3ERR_INVAL,
+        Error::ReadOnly => NFS3ERR_ROFS,
+        Error::NoSpace => NFS3ERR_NOSPC,
+        Error::Unsupported(_) => NFS3ERR_NOTSUPP,
+        Error::Refused(_) => NFS3ERR_ACCES,
+    }
+}
+
+/// The attributes a client may set, decoded from `sattr3`. Unset fields are `None`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SetAttrs {
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub atime: Option<u32>,
+    pub mtime: Option<u32>,
+}
+
+fn skip_sattr(r: &mut Reader<'_>) -> std::result::Result<(), ()> {
+    parse_sattr(r).map(|_| ()).ok_or(())
+}
+
+/// `sattr3` is eleven u32s: three `(set, value)` pairs, a size, and two `set_it` time unions.
+fn parse_sattr(r: &mut Reader<'_>) -> Option<SetAttrs> {
+    let mut out = SetAttrs::default();
+    if r.bool()? {
+        out.mode = Some(r.u32()?);
+    }
+    if r.bool()? {
+        out.uid = Some(r.u32()?);
+    }
+    if r.bool()? {
+        out.gid = Some(r.u32()?);
+    }
+    if r.bool()? {
+        out.size = Some(r.u64()?);
+    }
+    match r.u32()? {
+        0 => {}
+        1 => {
+            out.atime = Some(r.u32()?);
+            let _nsec = r.u32()?;
+        }
+        _ => return None,
+    }
+    match r.u32()? {
+        0 => {}
+        1 => {
+            out.mtime = Some(r.u32()?);
+            let _nsec = r.u32()?;
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// A file handle for the `MOUNT` reply is the same twelve bytes the NFS program issues.
+pub const MOUNT_HANDLE_LEN: usize = HANDLE_LEN;

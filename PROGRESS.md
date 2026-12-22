@@ -402,3 +402,51 @@ clean; `cargo clippy --all-targets` → 0 warnings; `spec-lint` → 86 declared,
 Open, deliberately not decided by me: whether the window should appear on **every** launch
 (`.presented` now) or only the first; and whether the app should carry a preview/demo dataset behind
 a flag for marketing shots. Both are product calls, recorded here rather than guessed twice.
+
+### 2026-12-22 — no Apple Program: a loopback NFSv3 server instead of a signed module (done)
+
+The instruction was "do it without Apple developer program". Measured first, then decided:
+`mount_nfs` is not setuid, `sudo -n` wants a password, and the restricted
+`com.apple.developer.fskit.fsmodule` entitlement only comes with a paid team. INV-1 forbids the
+kext / macFUSE / SIP routes. So `docs/adr/0005-loopback-nfs-instead-of-a-signed-module.md` picks the
+one mechanism left: **our own NFSv3 loopback server** — our process holds the `Volume`, the kernel's
+NFS client is already there, no portmapper, no lockd, no root, no entitlement.
+
+New crate `crates/ferrite-nfs` (depends on `ferrite-core` and nothing else, so INV-8 still holds):
+`xdr`, `rpc` (record marking, `AUTH_NULL` refused), `handles` (12-byte index+generation, renames move
+subtrees), `nfs` (the v3 procedures, writes going through the existing `Writer`), `mount` (exports one
+path), `server` (TCP, one thread per connection, `Mutex<State>`). `ferrite serve <image>` prints the
+mount line to copy. 15 unit tests and 7 wire tests, written from RFC 1813 rather than from our code.
+
+Then it was mounted for real — `mount -t nfs -o vers=3,tcp,port=…,nolocks,nobrowse 127.0.0.1:/export
+/tmp/ferrite-mnt` returns 0 **without root**, and `ls -l`, `cat`, `stat`, append, create, `mv`, `rm`
+all work through a stock macOS client. Four defects only a real client could find:
+
+1. **accept inherited non-blocking.** `set_nonblocking(true)` on the listener made every accepted
+   socket `O_NONBLOCK` too, and the first read failed `EAGAIN`. Cleared per stream after accept.
+2. **`GETATTR3resok` is a bare `fattr3`.** We wrote a `post_op_attr` bool in front of it; the kernel
+   read the bool as the file type and refused the mount with `ENOTDIR`. Our wire test had the same
+   mistake, which is exactly why it passed.
+3. **`LOOKUP3resok` is a bare `nfs_fh3`.** Same mirror error in the test; the kernel read
+   `length = 1` and answered "RPC struct is bad".
+4. **Attributes live in `$STANDARD_INFORMATION`, not `$FILE_NAME`.** `Entry` was reading the
+   `$FILE_NAME` flags (namespace bookkeeping) as attributes, so everything we created printed
+   `-r--r--r--`. `Entry` now carries `attr_flags` filled from a record read, and `posix()` only
+   locks a file the record actually called read-only.
+
+Chasing (4) through a real mount found a second, older bug: `patch_standard_info` — the timestamp
+refresh — was being handed `Record::flags`, the **record header's** in-use/directory bits, and wrote
+it over the attribute flags at `0x20`. Any file big enough to take the grow path came back read-only
+(40 KiB `cp` → `-r--r--r--`, 4-byte write → fine). It now writes timestamps and nothing else.
+Guarded by `t_206b_a_growing_file_keeps_its_attributes` and, at the protocol level,
+`t_107_a_big_file_is_still_writable`.
+
+Verified: `cargo test` all green (117 → 125, plus 15 + 7 in `ferrite-nfs`), `clippy --all-targets` 0
+warnings, `cargo fmt --all --check` clean, `spec-lint` unchanged at 86/86 pinned with the same 12
+pending. Mount evidence, from this machine, freshly built:
+`-rw-r--r--@ big.txt` (40 000 bytes) and `-rw-r--r--@ small.txt`, both readable back byte for byte.
+
+Still open, and recorded rather than guessed: the 12 pending rows are still written in FSKit terms and
+need their mechanism changed to the NFS path; `features.md`, `SPEC.md` and `AGENTS.md` do not mention
+`ferrite serve` yet; xattrs degrade to AppleDouble `._*` companions because we advertise none; the
+client's uid/gid are not yet used for anything (`--uid/--gid` are fixed at the mount).

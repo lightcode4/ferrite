@@ -1,7 +1,7 @@
 //! `ferrite` — thin CLI over `ferrite-core`.
 //!
-//! Surface: `info`, `ls`, `cat`, `verify`, `repair`, `rollback`, `image create`, `diag`, and the
-//! write verbs `mkdir`, `put`, `rm`, `mv` (F-216). Every command takes the image
+//! Surface: `info`, `ls`, `cat`, `verify`, `repair`, `rollback`, `image create`, `diag`, the write
+//! verbs `mkdir`, `put`, `rm`, `mv` (F-216), and `serve` — the loopback NFS server (ADR-0005). Every command takes the image
 //! (or, later, device) explicitly; nothing defaults to "the first NTFS volume found"
 //! (AGENTS.md §4).
 
@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use ferrite_core::blockdev::{BlockDevice, FileDevice};
+use ferrite_core::fs::MountOptions;
 use ferrite_core::mkfs::{self, ImageOptions, Node};
 use ferrite_core::{Error, Volume};
 
@@ -154,6 +155,70 @@ fn wal_dir_for(args: &[String], path: &str) -> String {
         .unwrap_or_else(|| format!("{path}.ferrite-wal"))
 }
 
+/// `ferrite serve` — hold a volume open and speak NFSv3 to whoever mounts it.
+///
+/// The address defaults to loopback on a port the OS chooses: a server that listens on `0.0.0.0` by
+/// default would export a user's disk to their network, which is not a default anyone asked for.
+fn serve(args: &[String], positional: &[&String], json: bool) -> Result<u8, Error> {
+    let Some(path) = positional.get(1).map(|p| p.as_str()) else {
+        return Ok(usage());
+    };
+    let read_only = args.iter().any(|a| a == "--read-only");
+    let listen = flag(args, "--listen").unwrap_or_else(|| "127.0.0.1:0".to_string());
+    let export = flag(args, "--export").unwrap_or_else(|| "/export".to_string());
+    let uid = flag(args, "--uid")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(501);
+    let gid = flag(args, "--gid")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(20);
+
+    let volume = if read_only {
+        open(path)?
+    } else {
+        open_rw(path, &wal_dir_for(args, path))?
+    };
+    let mut state = ferrite_nfs::State::new(
+        volume,
+        MountOptions::owner(uid, gid),
+        read_only,
+        export.clone(),
+    );
+    state.export = export.clone();
+
+    let server = ferrite_nfs::Server::bind(&listen).map_err(Error::Io)?;
+    let addr = server.local_addr().map_err(Error::Io)?;
+    if json {
+        println!(
+            "{{\"schema\":{},\"command\":\"serve\",\"listen\":\"{}\",\"export\":\"{}\",\"read_only\":{}}}",
+            JSON_SCHEMA,
+            addr,
+            json_string(&export),
+            read_only
+        );
+    } else {
+        println!("ferrite serve: {addr} exporting {export}");
+        println!(
+            "  mount -t nfs -o vers=3,tcp,port={},mountport={},nolocks,nobrowse {}:{} /Volumes/ferrite",
+            addr.port(),
+            addr.port(),
+            addr.ip(),
+            export
+        );
+    }
+    let shared = Arc::new(std::sync::Mutex::new(state));
+    server.run(shared).map_err(Error::Io)?;
+    Ok(EXIT_OK)
+}
+
+/// The value of `--flag VALUE`, if present.
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 fn usage() -> u8 {
     eprintln!(
         "usage:
@@ -176,6 +241,8 @@ fn usage() -> u8 {
   ferrite format <target> [--size BYTES] [--cluster BYTES] [--label NAME] [--quick] [--force] [--json]
   ferrite truncate <image> <path> <size> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
+  ferrite serve <image> [--listen ADDR] [--export PATH] [--read-only] [--wal DIR]
+                          [--uid N] [--gid N] [--json]
 
 exit codes:
   0  ok
@@ -419,6 +486,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             std::io::stdout().write_all(&data)?;
             Ok(EXIT_OK)
         }
+        "serve" => serve(args, &positional, json),
         "rollback" => {
             // `ferrite rollback <image> [--wal DIR]` — restore the session checkpoint (F-407).
             let Some(path) = positional.get(1) else {

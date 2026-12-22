@@ -7,6 +7,7 @@ name = "ferrite-cli"
 version = "0.1.0"
 dependencies = [
  "ferrite-core",
+ "ferrite-nfs",
 ]
 
 [[package]]
@@ -15,6 +16,13 @@ version = "0.1.0"
 
 [[package]]
 name = "ferrite-ffi"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+]
+
+[[package]]
+name = "ferrite-nfs"
 version = "0.1.0"
 dependencies = [
  "ferrite-core",

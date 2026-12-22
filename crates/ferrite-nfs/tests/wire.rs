@@ -1,0 +1,605 @@
+//! Wire tests: we speak NFSv3 to our own server over a real TCP socket.
+//!
+//! These are client-side checks written from RFC 1813, not from the server's code, which is the only
+//! way they can catch a misread field. They run without root and without a mounted volume, because
+//! the mount itself is the one step that needs privilege (ADR-0005) — everything below it does not.
+
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ferrite_core::Volume;
+use ferrite_core::blockdev::MemDevice;
+use ferrite_core::fs::MountOptions;
+use ferrite_core::mkfs::{self, ImageOptions, Node};
+use ferrite_core::txn::Wal;
+use ferrite_nfs::State;
+use ferrite_nfs::rpc;
+use ferrite_nfs::server::{self, MOUNT_PROGRAM, MOUNT_VERSION, NFS_PROGRAM, NFS_VERSION, Server};
+use ferrite_nfs::xdr::{Reader, Writer};
+
+// NFSv3 procedures.
+const NFSPROC_GETATTR: u32 = 1;
+const NFSPROC_LOOKUP: u32 = 3;
+const NFSPROC_READ: u32 = 6;
+const NFSPROC_WRITE: u32 = 7;
+const NFSPROC_CREATE: u32 = 8;
+const NFSPROC_MKDIR: u32 = 9;
+const NFSPROC_REMOVE: u32 = 12;
+const NFSPROC_RMDIR: u32 = 13;
+const NFSPROC_RENAME: u32 = 14;
+const NFSPROC_READDIRPLUS: u32 = 17;
+const NFSPROC_FSSTAT: u32 = 18;
+const NFSPROC_PATHCONF: u32 = 20;
+
+const FILE_SYNC: u32 = 2;
+
+fn wal_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrite-nfs-{}-{}-{}",
+        std::process::id(),
+        tag,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn image_bytes() -> Vec<u8> {
+    let filler: Vec<Node> = (0..40)
+        .map(|i| Node::file(&format!("f{i:03}.dat"), "x"))
+        .collect();
+    mkfs::build(&ImageOptions {
+        tree: vec![
+            Node::file("notes.txt", "ferrite over nfs\n"),
+            Node::dir("filler", filler),
+        ],
+        ..ImageOptions::default()
+    })
+    .expect("image builds")
+}
+
+/// A running server plus the client socket. Dropping it stops the server.
+struct Harness {
+    stream: TcpStream,
+    stop: Arc<AtomicBool>,
+    _wal: std::path::PathBuf,
+}
+
+impl Harness {
+    fn start(read_only: bool) -> Self {
+        let bytes = image_bytes();
+        let dir = wal_dir(if read_only { "ro" } else { "rw" });
+        let dev = Arc::new(MemDevice::new(bytes));
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let volume = Volume::open_rw(dev, wal).expect("open rw");
+        let mut state = State::new(
+            volume,
+            MountOptions::owner(501, 20),
+            read_only,
+            "/export".to_string(),
+        );
+        // The export path is what `MOUNT` compares against; nothing else reads it.
+        state.export = "/export".to_string();
+
+        let server = Server::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+        let stop = server.stop_flag();
+        let shared = Arc::new(Mutex::new(state));
+        std::thread::spawn(move || {
+            let _ = server.run(shared);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("connect: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        Self {
+            stream,
+            stop,
+            _wal: dir,
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Build and send a call, return the reply body after the RPC accept status.
+fn call(
+    stream: &mut TcpStream,
+    program: u32,
+    version: u32,
+    procedure: u32,
+    args: &[u8],
+) -> Vec<u8> {
+    let mut cred = Writer::new();
+    cred.u32(0).string("mac").u32(501).u32(20).u32(1).u32(20);
+    let mut w = Writer::new();
+    w.u32(4242 + procedure)
+        .u32(rpc::MSG_CALL)
+        .u32(rpc::RPC_VERSION)
+        .u32(program)
+        .u32(version)
+        .u32(procedure);
+    w.u32(rpc::AUTH_UNIX).opaque(&cred.bytes);
+    w.u32(rpc::AUTH_NULL).opaque(&[]);
+    w.bytes.extend_from_slice(args);
+
+    let reply = server::round_trip(stream, &w.bytes).expect("reply");
+    assert_eq!(
+        server::accepted_status(&reply),
+        Some(rpc::SUCCESS),
+        "the RPC envelope must be accepted"
+    );
+    // Skip xid, REPLY, ACCEPTED, verifier.
+    let mut r = Reader::new(&reply);
+    let _ = r.u32();
+    let _ = r.u32();
+    let _ = r.u32();
+    let _ = r.u32();
+    let _ = r.opaque();
+    let _ = r.u32();
+    reply[reply.len() - r.left()..].to_vec()
+}
+
+fn nfs(stream: &mut TcpStream, procedure: u32, args: &[u8]) -> Vec<u8> {
+    call(stream, NFS_PROGRAM, NFS_VERSION, procedure, args)
+}
+
+fn status(body: &[u8]) -> u32 {
+    Reader::new(body).u32().unwrap_or(u32::MAX)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct Attr {
+    kind: u32,
+    mode: u32,
+    size: u64,
+    fileid: u64,
+}
+
+/// Read one `fattr3`. 84 bytes, in the order RFC 1813 §2.3 lists them.
+fn fattr(r: &mut Reader<'_>) -> Attr {
+    let kind = r.u32().expect("type");
+    let mode = r.u32().expect("mode");
+    let _nlink = r.u32().expect("nlink");
+    let _uid = r.u32().expect("uid");
+    let _gid = r.u32().expect("gid");
+    let size = r.u64().expect("size");
+    let _used = r.u64().expect("used");
+    let _rdev = r.u64().expect("rdev");
+    let _fsid = r.u64().expect("fsid");
+    let fileid = r.u64().expect("fileid");
+    for _ in 0..3 {
+        let _secs = r.u32().expect("time");
+        let _nsecs = r.u32().expect("time");
+    }
+    Attr {
+        kind,
+        mode,
+        size,
+        fileid,
+    }
+}
+
+fn post_attr(r: &mut Reader<'_>) -> Option<Attr> {
+    if r.bool()? { Some(fattr(r)) } else { None }
+}
+
+fn skip_wcc(r: &mut Reader<'_>) {
+    if r.bool().unwrap_or(false) {
+        let _size = r.u64();
+        let _mtime = (r.u32(), r.u32());
+        let _ctime = (r.u32(), r.u32());
+    }
+    let _post = post_attr(r);
+}
+
+/// `MOUNT` the export and return the root handle.
+fn mount_root(h: &mut Harness) -> Vec<u8> {
+    let mut args = Writer::new();
+    args.string("/export");
+    let body = call(&mut h.stream, MOUNT_PROGRAM, MOUNT_VERSION, 1, &args.bytes);
+    assert_eq!(status(&body), 0, "MNT must succeed for the export");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    r.opaque().expect("root handle").to_vec()
+}
+
+fn lookup(h: &mut Harness, dir: &[u8], name: &str) -> (u32, Vec<u8>) {
+    let mut args = Writer::new();
+    args.opaque(dir).string(name);
+    let body = nfs(&mut h.stream, NFSPROC_LOOKUP, &args.bytes);
+    let st = status(&body);
+    if st != 0 {
+        return (st, Vec::new());
+    }
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    // LOOKUP3resok: a bare handle, no post_op_fh3 bool (RFC 1813 §3.3.3).
+    let fh = r.opaque().unwrap_or(&[]).to_vec();
+    (st, fh)
+}
+
+fn read_file(h: &mut Harness, fh: &[u8]) -> Vec<u8> {
+    let mut args = Writer::new();
+    args.opaque(fh).u64(0).u32(1 << 20);
+    let body = nfs(&mut h.stream, NFSPROC_READ, &args.bytes);
+    assert_eq!(status(&body), 0, "READ must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let _attr = post_attr(&mut r);
+    let count = r.u32().expect("count");
+    let _eof = r.bool();
+    let data = r.opaque().expect("data").to_vec();
+    assert_eq!(count as usize, data.len());
+    data
+}
+
+fn write_file(h: &mut Harness, fh: &[u8], offset: u64, data: &[u8]) -> u32 {
+    let mut args = Writer::new();
+    args.opaque(fh)
+        .u64(offset)
+        .u32(data.len() as u32)
+        .u32(FILE_SYNC);
+    args.opaque(data);
+    let body = nfs(&mut h.stream, NFSPROC_WRITE, &args.bytes);
+    let st = status(&body);
+    if st == 0 {
+        let mut r = Reader::new(&body);
+        let _ = r.u32();
+        skip_wcc(&mut r);
+        assert_eq!(
+            r.u32(),
+            Some(data.len() as u32),
+            "WRITE reports what it wrote"
+        );
+        assert_eq!(r.u32(), Some(FILE_SYNC), "and that it is on the volume");
+    }
+    st
+}
+
+fn sattr_empty() -> Writer {
+    let mut w = Writer::new();
+    w.bool(false).bool(false).bool(false).bool(false);
+    w.u32(0).u32(0); // atime: DONT_CHANGE, mtime: DONT_CHANGE
+    w
+}
+
+/// T-101's shape, over the wire: mount, list, and read a file back byte for byte.
+#[test]
+fn t_101_mount_then_list_and_read_the_fixture() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    // GETATTR on the root: a directory.
+    let mut args = Writer::new();
+    args.opaque(&root);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    // GETATTR3resok is `fattr3` with no post_op_attr wrapper (RFC 1813 §3.3.1).
+    let attr = fattr(&mut r);
+    assert_eq!(attr.kind, 2, "root is a directory");
+
+    // READDIRPLUS: the same names `ls` would show.
+    let mut args = Writer::new();
+    args.opaque(&root)
+        .u64(0)
+        .raw_padded(&[0u8; 8])
+        .u32(8192)
+        .u32(8192);
+    let body = nfs(&mut h.stream, NFSPROC_READDIRPLUS, &args.bytes);
+    assert_eq!(status(&body), 0, "READDIRPLUS must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let _attr = post_attr(&mut r);
+    let _verf = r.fixed(8);
+    let mut names = Vec::new();
+    while r.bool().unwrap_or(false) {
+        let _fileid = r.u64().expect("fileid");
+        names.push(r.string().expect("name"));
+        let _cookie = r.u64();
+        let _attr = post_attr(&mut r);
+        let _fh = if r.bool().unwrap_or(false) {
+            r.opaque().map(|b| b.to_vec())
+        } else {
+            None
+        };
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["filler", "notes.txt"],
+        "the listing is the fixture"
+    );
+
+    let (st, fh) = lookup(&mut h, &root, "notes.txt");
+    assert_eq!(st, 0, "the fixture file is reachable");
+    assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+
+    // A missing name is NOENT, not a stale handle and not a panic.
+    let (st, _) = lookup(&mut h, &root, "absent.txt");
+    assert_eq!(st, ferrite_nfs::nfs::NFS3ERR_NOENT);
+}
+
+/// T-102: create, write, rename, delete — and the handle discipline around them.
+#[test]
+fn t_102_write_path_roundtrips_and_handles_go_stale() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    // CREATE
+    let mut args = Writer::new();
+    args.opaque(&root).string("new.bin").u32(0); // UNCHECKED
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert_eq!(r.bool(), Some(true), "post_op_fh3 carries a handle");
+    let fh = r.opaque().expect("new handle").to_vec();
+    let _attr = post_attr(&mut r);
+    skip_wcc(&mut r);
+
+    assert_eq!(write_file(&mut h, &fh, 0, b"hello"), 0);
+    assert_eq!(write_file(&mut h, &fh, 5, b" world"), 0);
+    assert_eq!(read_file(&mut h, &fh), b"hello world");
+
+    // MKDIR, then RENAME into it: the handle issued before the rename must still work.
+    let mut args = Writer::new();
+    args.opaque(&root).string("sub");
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_MKDIR, &args.bytes);
+    assert_eq!(status(&body), 0, "MKDIR must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert_eq!(r.bool(), Some(true), "post_op_fh3 carries a handle");
+    let sub = r.opaque().expect("dir handle").to_vec();
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("new.bin");
+    args.opaque(&sub).string("moved.bin");
+    let body = nfs(&mut h.stream, NFSPROC_RENAME, &args.bytes);
+    assert_eq!(status(&body), 0, "RENAME must succeed");
+    assert_eq!(
+        read_file(&mut h, &fh),
+        b"hello world",
+        "the handle follows the file through the rename"
+    );
+    let (st, _) = lookup(&mut h, &root, "new.bin");
+    assert_eq!(st, ferrite_nfs::nfs::NFS3ERR_NOENT, "the old name is gone");
+
+    // REMOVE, then the same handle is STALE rather than pointing at a recycled record.
+    let mut args = Writer::new();
+    args.opaque(&sub).string("moved.bin");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(status(&body), 0, "REMOVE must succeed");
+    let mut args = Writer::new();
+    args.opaque(&fh);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(
+        status(&body),
+        ferrite_nfs::nfs::NFS3ERR_STALE,
+        "a deleted file's handle must not resurrect"
+    );
+
+    // REMOVE is for files; a directory must go through RMDIR (NFSv3 keeps them separate, and
+    // getting this wrong is how a driver deletes a directory tree with one call).
+    let mut args = Writer::new();
+    args.opaque(&root).string("sub");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(
+        status(&body),
+        ferrite_nfs::nfs::NFS3ERR_ISDIR,
+        "REMOVE on a directory is ISDIR"
+    );
+
+    // A non-empty directory is NOTEMPTY, not a silent recursive delete.
+    let mut args = Writer::new();
+    args.opaque(&sub).string("blocker.txt").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE inside the subdirectory");
+    let mut args = Writer::new();
+    args.opaque(&root).string("sub");
+    let body = nfs(&mut h.stream, NFSPROC_RMDIR, &args.bytes);
+    assert_eq!(
+        status(&body),
+        ferrite_nfs::nfs::NFS3ERR_NOTEMPTY,
+        "a non-empty directory must be refused"
+    );
+
+    let mut args = Writer::new();
+    args.opaque(&sub).string("blocker.txt");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let mut args = Writer::new();
+    args.opaque(&root).string("sub");
+    let body = nfs(&mut h.stream, NFSPROC_RMDIR, &args.bytes);
+    assert_eq!(status(&body), 0, "an empty directory may be removed");
+}
+
+/// T-101's read-only half: a read-only mount refuses every mutation before the engine sees it.
+#[test]
+fn t_101b_a_read_only_mount_refuses_writes() {
+    let mut h = Harness::start(true);
+    let root = mount_root(&mut h);
+    let (st, fh) = lookup(&mut h, &root, "notes.txt");
+    assert_eq!(st, 0);
+    assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+
+    assert_eq!(
+        write_file(&mut h, &fh, 0, b"nope"),
+        ferrite_nfs::nfs::NFS3ERR_ROFS
+    );
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("no.bin").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_ROFS);
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("notes.txt");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_ROFS);
+
+    // ...and the contents are untouched.
+    assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+}
+
+/// What a client checks before it trusts a mount: free space, limits, and a stable fsid.
+#[test]
+fn t_105_fsstat_and_pathconf_describe_the_volume() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let mut args = Writer::new();
+    args.opaque(&root);
+    let body = nfs(&mut h.stream, NFSPROC_FSSTAT, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let _attr = post_attr(&mut r);
+    let total = r.u64().expect("tbytes");
+    let free = r.u64().expect("fbytes");
+    let avail = r.u64().expect("abytes");
+    assert!(total > 0, "a mounted volume reports its size");
+    assert!(
+        free <= total && avail <= total,
+        "free space cannot exceed the volume"
+    );
+
+    let mut args = Writer::new();
+    args.opaque(&root);
+    let body = nfs(&mut h.stream, NFSPROC_PATHCONF, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let _attr = post_attr(&mut r);
+    assert_eq!(
+        r.u32(),
+        Some(1),
+        "linkmax is 1 until hard links are exposed"
+    );
+    assert_eq!(r.u32(), Some(255), "name_max");
+    assert_eq!(r.bool(), Some(true), "no_trunc");
+    assert_eq!(
+        r.bool(),
+        Some(true),
+        "chown_restricted: ownership is presentation only"
+    );
+    assert_eq!(r.bool(), Some(true), "case_insensitive, folded by $UpCase");
+    assert_eq!(r.bool(), Some(true), "case_preserving");
+}
+
+/// A call with garbage arguments gets a status, never a dropped connection or a panic.
+#[test]
+fn t_102b_garbage_arguments_do_not_take_the_server_down() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    // LOOKUP with no name.
+    let mut args = Writer::new();
+    args.opaque(&root);
+    let body = nfs(&mut h.stream, NFSPROC_LOOKUP, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_INVAL);
+
+    // A handle that is 12 bytes of noise.
+    let mut args = Writer::new();
+    args.opaque(&[0xab; 12]);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_STALE);
+
+    // A handle of the wrong length.
+    let mut args = Writer::new();
+    args.opaque(&[0u8; 3]);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_STALE);
+
+    // The connection is still usable afterwards.
+    let (st, fh) = lookup(&mut h, &root, "notes.txt");
+    assert_eq!(st, 0);
+    assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+}
+
+/// MOUNT only exports what we said it exports.
+#[test]
+fn t_106_mount_refuses_any_other_path() {
+    let mut h = Harness::start(false);
+    let mut args = Writer::new();
+    args.string("/");
+    let body = call(&mut h.stream, MOUNT_PROGRAM, MOUNT_VERSION, 1, &args.bytes);
+    assert_eq!(
+        status(&body),
+        2,
+        "MNT of something we do not export is NOENT"
+    );
+}
+
+/// T-107: a file that grows past one block is still an ordinary, writable file.
+///
+/// Found by mounting the thing: `cp` of a 40 KiB file came back `-r--r--r--`, while a 4-byte one did
+/// not. The attribute flags live in `$STANDARD_INFORMATION`, and the mapping has to keep holding
+/// once `$DATA` turns non-resident and the record grows.
+#[test]
+fn t_107_a_big_file_is_still_writable() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("big.bin").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    // CREATE's `post_op_fh3` is a bool *and* a handle; LOOKUP's is the handle alone. Reading this
+    // one as if it were LOOKUP's is how you get a "handle" one byte long and a STALE on the next
+    // call.
+    assert_eq!(r.bool(), Some(true), "post_op_fh3 carries a handle");
+    let fh = r.opaque().expect("handle").to_vec();
+
+    let payload = vec![b'x'; 40_000];
+    assert_eq!(
+        write_file(&mut h, &fh, 0, &payload),
+        0,
+        "WRITE must succeed"
+    );
+
+    let mut args = Writer::new();
+    args.opaque(&fh);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), 0, "GETATTR must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let attr = fattr(&mut r);
+    assert_eq!(attr.size, 40_000, "the size is what we wrote");
+    assert_eq!(
+        attr.mode, 0o644,
+        "an ordinary file stays writable after it grows past one block"
+    );
+
+    // And it still reads back.
+    assert_eq!(read_file(&mut h, &fh).len(), 40_000);
+}

@@ -1130,7 +1130,7 @@ impl<'a> Writer<'a> {
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
         replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
         replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
-        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        patch_standard_info(&mut raw, times)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
         plan.writes.push((dev_off, raw));
 
@@ -2390,7 +2390,7 @@ impl<'a> Writer<'a> {
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
         replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
         replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
-        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        patch_standard_info(&mut raw, times)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
         plan.writes.push((dev_off, raw));
 
@@ -2586,7 +2586,7 @@ impl<'a> Writer<'a> {
         let usn = unfix_record(&mut raw, self.vol.sector_size())?;
         replace_attr(&mut raw, ATTR_DATA, &new_attr)?;
         replace_attr(&mut raw, ATTR_FILE_NAME, &fn_attr)?;
-        patch_standard_info(&mut raw, times, rec.flags as u32)?;
+        patch_standard_info(&mut raw, times)?;
         Record::protect(&mut raw, self.vol.sector_size(), usn)?;
         plan.writes.push((dev_off, raw));
 
@@ -2843,7 +2843,13 @@ pub(crate) fn replace_attr(raw: &mut Vec<u8>, type_code: u32, new_attr: &[u8]) -
 }
 
 /// Refresh the four timestamps in a resident `$STANDARD_INFORMATION`.
-fn patch_standard_info(raw: &mut [u8], times: u64, flags: u32) -> Result<()> {
+///
+/// It touches the timestamps and nothing else. The flags at `0x20` are the file's attributes, and
+/// this used to be handed `Record::flags` — the *record* header's in-use/directory bits — so a
+/// timestamp refresh wrote `1` (read-only) over them. It only showed up once a file grew big enough
+/// to take this path: a 40 KiB `cp` came back `-r--r--r--` through the mount while a 4-byte one was
+/// fine.
+fn patch_standard_info(raw: &mut [u8], times: u64) -> Result<()> {
     let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
     let used = u32::from_le_bytes(raw[0x18..0x1C].try_into().expect("record header")) as usize;
     let mut pos = start;
@@ -2864,7 +2870,6 @@ fn patch_standard_info(raw: &mut [u8], times: u64, flags: u32) -> Result<()> {
             for i in 0..4 {
                 raw[val + i * 8..val + i * 8 + 8].copy_from_slice(&times.to_le_bytes());
             }
-            raw[val + 0x20..val + 0x24].copy_from_slice(&flags.to_le_bytes());
             return Ok(());
         }
         pos += len;
