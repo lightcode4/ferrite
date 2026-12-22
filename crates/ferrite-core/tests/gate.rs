@@ -265,6 +265,13 @@ fn t_602_the_release_states_what_it_cannot_do() {
         );
     }
 
+    // The same number must reach the Rust half, or its objects are compiled for the SDK's version
+    // and the linker warns that they are newer than the plists promise.
+    assert!(
+        makefile_text.contains("export MACOSX_DEPLOYMENT_TARGET = $(MACOS_MIN)"),
+        "the Rust objects must promise the same macOS as the plists"
+    );
+
     // The app we do build is signed ad-hoc, which is what the file says.
     let makefile = std::fs::read_to_string(root.join("Makefile")).expect("Makefile");
     assert!(

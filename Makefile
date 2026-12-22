@@ -8,6 +8,12 @@
 DEVELOPER_DIR ?= /Library/Developer/CommandLineTools
 export DEVELOPER_DIR
 
+# The Rust half must promise the same macOS as the Swift half, or the static library is compiled for
+# the SDK's own version (27.0 here) and the linker has to warn that it is older than we claim.
+# `t_602` checks the plists against MACOS_MIN; this makes the objects agree with both.
+MACOS_MIN ?= 15.4
+export MACOSX_DEPLOYMENT_TARGET = $(MACOS_MIN)
+
 CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
@@ -62,7 +68,6 @@ bridge-check: bridge
 # so instead of pretending: an MH_BUNDLE signed with `-` silently loses its entitlements, which is
 # why loading a module needs a paid team's provisioning profile (see PROGRESS.md).
 SDK ?= $(shell xcrun --sdk macosx --show-sdk-path)
-MACOS_MIN ?= 15.4
 APPEX := target/appex/Ferrite.appex
 APPEX_BIN := $(APPEX)/Contents/MacOS/FerriteFSModule
 

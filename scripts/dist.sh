@@ -30,7 +30,9 @@ ZIP="$OUT/$NAME.zip"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "dist: building release CLI, app and extension"
-    ( cd "$ROOT" && cargo build --release -p ferrite-cli )
+    # Same promise as the plists: an object built for a newer macOS than we claim is a lie the
+    # linker only warns about.
+    ( cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN:-15.4}" cargo build --release -p ferrite-cli )
     ( cd "$ROOT" && make --no-print-directory app appex >/dev/null )
 fi
 
