@@ -70,6 +70,17 @@ impl Server {
                 Err(e) => return Err(e),
             }
         }
+        // Stopping is the one clean end a client cannot ask for: macOS never sends `UMNT`. Flush
+        // and clear the dirty flag here, so the volume is closed rather than crashed.
+        {
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Err(e) = guard.end_session() {
+                eprintln!("ferrite serve: the volume could not be closed cleanly: {e}");
+            }
+        }
         Ok(())
     }
 }

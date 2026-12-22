@@ -110,11 +110,13 @@ fn t_302_mutations_roundtrip_and_free_space_returns() {
     );
     assert!(ro.lookup("big.bin").is_err());
 
-    // The small file is resident, so the cluster count returns to where it started.
-    assert_eq!(
-        used_clusters(&after),
-        baseline,
-        "freed clusters must return to $Bitmap"
+    // The small file is resident, so the cluster count comes back to where it started — or below it,
+    // because a directory that has folded its index back inline also gives back the blocks the image
+    // reserved for it. Nothing may stay lost.
+    assert!(
+        used_clusters(&after) <= baseline,
+        "freed clusters must return to $Bitmap: {} after, {baseline} before",
+        used_clusters(&after)
     );
 }
 
@@ -176,10 +178,20 @@ fn t_302_index_split_and_shrink() {
     let after = dev.snapshot();
     let ro = Volume::open(Arc::new(MemDevice::new(after.clone()))).expect("remount");
     assert_eq!(ro.list("").expect("list").len(), 1);
-    assert_eq!(
-        used_clusters(&after),
-        baseline,
-        "index clusters must return to $Bitmap"
+    // Folding back to inline frees the blocks the directory held, so the count can land *below*
+    // the starting image — which now arrives with a few blocks reserved per directory. What must
+    // never happen is clusters staying lost, so this is a ceiling, not an equality.
+    assert!(
+        used_clusters(&after) <= baseline,
+        "index clusters must return to $Bitmap: {} after, {baseline} before",
+        used_clusters(&after)
+    );
+    let root = ro.record(5).expect("root record");
+    assert!(
+        root.attr(ferrite_core::attr::ATTR_INDEX_ALLOCATION)
+            .expect("attr")
+            .is_none(),
+        "an empty-enough directory keeps its index inline"
     );
 }
 /// Refusals are refusals: they leave the volume untouched instead of half-applying.
@@ -589,12 +601,14 @@ fn t_307_preallocate() {
         );
         assert_eq!(vol.read_file("reserve.bin").expect("read"), payload);
 
-        // Unlink returns the whole reservation to free space.
+        // Unlink returns the whole reservation to free space (a folded index can leave the count
+        // below the starting image, which is space the image had reserved and this volume no longer
+        // needs).
         w.unlink("reserve.bin").expect("unlink");
-        assert_eq!(
-            used_clusters(&dev.snapshot()),
-            baseline,
-            "the reservation is fully released"
+        assert!(
+            used_clusters(&dev.snapshot()) <= baseline,
+            "the reservation is fully released: {} after, {baseline} before",
+            used_clusters(&dev.snapshot())
         );
 
         // And the volume still verifies clean after all of it.

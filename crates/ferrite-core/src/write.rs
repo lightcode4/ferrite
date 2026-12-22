@@ -1649,8 +1649,12 @@ impl<'a> Writer<'a> {
         }
 
         let block_size = self.vol.info()?.index_block_size as usize;
+        let room = block_size.saturating_sub(crate::index::indx_entries_start(
+            block_size,
+            self.vol.sector_size() as usize,
+        ));
         let fits = index_block_used(&keys, self.vol.sector_size())
-            .map(|used| used <= block_size - 0x40)
+            .map(|used| used <= room)
             .unwrap_or(false);
         let prefix = index_root_prefix(self.vol.info()?.index_block_size);
         let last_key = keys
@@ -1696,7 +1700,13 @@ impl<'a> Writer<'a> {
         }
 
         if fits {
-            let fresh = build_indx_block(vcn, &keys, None, self.vol.sector_size())?;
+            let fresh = build_indx_block(
+                vcn,
+                &keys,
+                None,
+                self.vol.sector_size(),
+                self.vol.index_block_size(),
+            )?;
             let off = block_offset(&runs, vcn, cs)?;
             plan.writes.push((off, fresh));
             if self
@@ -1748,8 +1758,20 @@ impl<'a> Writer<'a> {
             .map(|e| e.name.clone())
             .ok_or(Error::Corrupt("index split left a block empty"))?;
 
-        let low = build_indx_block(vcn, &lower, None, self.vol.sector_size())?;
-        let high = build_indx_block(new_vcn, &upper, None, self.vol.sector_size())?;
+        let low = build_indx_block(
+            vcn,
+            &lower,
+            None,
+            self.vol.sector_size(),
+            self.vol.index_block_size(),
+        )?;
+        let high = build_indx_block(
+            new_vcn,
+            &upper,
+            None,
+            self.vol.sector_size(),
+            self.vol.index_block_size(),
+        )?;
         plan.writes.push((block_offset(&runs, vcn, cs)?, low));
         plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
 
@@ -1903,12 +1925,22 @@ impl<'a> Writer<'a> {
                 keys.insert(pos, entry.clone());
             }
             let block_size = self.vol.info()?.index_block_size as usize;
+            let room = block_size.saturating_sub(crate::index::indx_entries_start(
+                block_size,
+                self.vol.sector_size() as usize,
+            ));
             let fits = index_block_used(&keys, self.vol.sector_size())
-                .map(|used| used <= block_size - 0x40)
+                .map(|used| used <= room)
                 .unwrap_or(false);
 
             if fits {
-                let fresh = build_indx_block(vcn, &keys, next, self.vol.sector_size())?;
+                let fresh = build_indx_block(
+                    vcn,
+                    &keys,
+                    next,
+                    self.vol.sector_size(),
+                    self.vol.index_block_size(),
+                )?;
                 let off = block_offset(&runs, vcn, cs)?;
                 plan.writes.push((off, fresh));
                 return Ok(Some(raw));
@@ -1939,8 +1971,20 @@ impl<'a> Writer<'a> {
             let lower = keys;
 
             let low_vcn = vcn;
-            let low = build_indx_block(low_vcn, &lower, Some(new_vcn), self.vol.sector_size())?;
-            let high = build_indx_block(new_vcn, &upper, next, self.vol.sector_size())?;
+            let low = build_indx_block(
+                low_vcn,
+                &lower,
+                Some(new_vcn),
+                self.vol.sector_size(),
+                self.vol.index_block_size(),
+            )?;
+            let high = build_indx_block(
+                new_vcn,
+                &upper,
+                next,
+                self.vol.sector_size(),
+                self.vol.index_block_size(),
+            )?;
             plan.writes.push((block_offset(&runs, low_vcn, cs)?, low));
             plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
 
@@ -2007,7 +2051,7 @@ impl<'a> Writer<'a> {
                 "index block size differs from cluster size; split path assumes one block per cluster",
             ));
         }
-        let chunks = pack_blocks(&entries, block_size)?;
+        let chunks = pack_blocks(&entries, block_size, self.vol.sector_size() as usize)?;
         let runs = alloc.alloc(chunks.len() as u64)?;
         // Blocks are leaves: the root's separators are what orders them, so no `END` links a
         // block to its sibling. One separator per block, keyed by the block's own last key, is
@@ -2060,7 +2104,13 @@ impl<'a> Writer<'a> {
             } else {
                 (i + 1 < chunks.len()).then_some(vcn + 1)
             };
-            let block = build_indx_block(vcn, chunk, next_vcn, self.vol.sector_size())?;
+            let block = build_indx_block(
+                vcn,
+                chunk,
+                next_vcn,
+                self.vol.sector_size(),
+                self.vol.index_block_size(),
+            )?;
             // The block's device offset is where its VCN actually maps — a run list split by
             // fragmentation does not start every run at VCN 0.
             let off = runs
@@ -3997,10 +4047,20 @@ fn empty_file_name() -> crate::mft::FileName {
 }
 
 /// Split keys into blocks that each fit `block_size` bytes, one end marker per block.
-fn pack_blocks(entries: &[IndexEntry], block_size: usize) -> Result<Vec<Vec<IndexEntry>>> {
-    let capacity = block_size.checked_sub(0x40 + 16).ok_or(Error::InvalidArg(
-        "index block is too small for entries".into(),
-    ))?;
+fn pack_blocks(
+    entries: &[IndexEntry],
+    block_size: usize,
+    sector_size: usize,
+) -> Result<Vec<Vec<IndexEntry>>> {
+    let start = crate::index::indx_entries_start(block_size, sector_size);
+    // The end marker is a full entry: 0x10 of header plus the 8-byte child VCN it points at. Reserving
+    // only 16 for it let a block fill to the brim and then overflow when the marker was appended.
+    let markers = 0x10 + 8;
+    let capacity = block_size
+        .checked_sub(start + markers)
+        .ok_or(Error::InvalidArg(
+            "index block is too small for entries".into(),
+        ))?;
     let mut out: Vec<Vec<IndexEntry>> = Vec::new();
     let mut cur: Vec<IndexEntry> = Vec::new();
     let mut bytes = 0usize;
@@ -4030,8 +4090,9 @@ fn build_indx_block(
     children: &[IndexEntry],
     next_vcn: Option<u64>,
     sector_size: u32,
+    block_size: u32,
 ) -> Result<Vec<u8>> {
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; block_size as usize];
     buf[0..4].copy_from_slice(b"INDX");
     let usa_off = 0x28usize;
     let usa_count = 1 + buf.len() / sector_size as usize;
@@ -4050,9 +4111,14 @@ fn build_indx_block(
         is_last: true,
     })?);
 
-    let entries_start = 0x40usize;
+    let entries_start = crate::index::indx_entries_start(buf.len(), sector_size as usize);
     if entries_start + entries.len() > buf.len() {
-        return Err(Error::InvalidArg("index block overflow".into()));
+        return Err(Error::InvalidArg(format!(
+            "index block overflow: entries_start {entries_start} + {} entries ({} keys, vcn {vcn}, next {next_vcn:?}) > block {}",
+            entries.len(),
+            children.len(),
+            buf.len()
+        )));
     }
     buf[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
     buf[0x1C..0x20].copy_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -4315,10 +4381,13 @@ fn index_block_used(keys: &[IndexEntry], sector_size: u32) -> Result<usize> {
     for k in keys {
         used += encode_index_entry(k)?.len();
     }
+    // The end marker is measured with its widest shape (a child VCN, 24 bytes). A `None` marker is 8
+    // bytes shorter, but a block that fits with the wide marker fits either way, and measuring the
+    // narrow one let a block pass this check and then overflow when the marker carried a child.
     used += encode_index_entry(&IndexEntry {
         file_ref: 0,
         name: empty_file_name(),
-        child_vcn: None,
+        child_vcn: Some(0),
         is_last: true,
     })?
     .len();

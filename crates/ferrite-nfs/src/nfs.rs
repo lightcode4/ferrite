@@ -57,6 +57,23 @@ pub struct State {
 }
 
 impl State {
+    /// End of session: flush the journal and clear the dirty flag, so the volume Windows opens next
+    /// is closed rather than crashed.
+    ///
+    /// The NFS client gives us no unmount signal — macOS sends `MNT` and never `UMNT`, measured —
+    /// so the trigger is our own shutdown (`Server::run` calls this when it stops). Dropping the
+    /// process without it is a crash by design: the next open replays the journal.
+    pub fn end_session(&mut self) -> std::result::Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.volume.set_dirty(false)?;
+        if let Some(wal) = self.volume.wal() {
+            wal.mark_closed()?;
+        }
+        Ok(())
+    }
+
     pub fn new(volume: Volume, options: MountOptions, read_only: bool, export: String) -> Self {
         let serial = volume.info().map(|i| i.serial).unwrap_or(0);
         let root = volume.root_record();
@@ -397,6 +414,11 @@ impl State {
             CreateKind::File => self.volume.create_file(&dir, &name, &[]).map(|_| ()),
             CreateKind::Dir => self.volume.create_dir(&dir, &name).map(|_| ()),
         };
+        if let Err(e) = &outcome {
+            if std::env::var_os("FERRITE_NFS_TRACE3").is_some() {
+                eprintln!("create failed: dir={dir} name={name:?} err={e:?}");
+            }
+        }
         match outcome {
             Ok(()) => match self.entry(&path) {
                 Ok(e) => self.dir_ok(&dir, &path, &e),
@@ -679,8 +701,11 @@ impl State {
             Some(s) => s,
             None => return fail(NFS3ERR_INVAL),
         };
-        let _guard = r.bool();
-        let _guard_time = (r.u32(), r.u32());
+        // The `sattrguard3` that follows is advisory: it says "apply this only if the ctime is still
+        // what I saw". We are the only writer of this volume and every mutation goes through one
+        // mutex, so the condition cannot have changed under the client. It is not parsed, because
+        // macOS writes a `2` in its `bool` — measured on a live mount, and a strict bool would fail
+        // every SETATTR the Finder makes.
 
         // A size is the one thing here that is ours to act on. Everything else a client can ask
         // for is either presentation (mode, owner) or not implemented yet (times beyond what a
@@ -754,34 +779,37 @@ fn skip_sattr(r: &mut Reader<'_>) -> std::result::Result<(), ()> {
 
 /// `sattr3` is eleven u32s: three `(set, value)` pairs, a size, and two `set_it` time unions.
 fn parse_sattr(r: &mut Reader<'_>) -> Option<SetAttrs> {
+    // Deliberately forgiving about what is *missing*. macOS sends a `sattr3` that stops after the
+    // four "set?" booleans when it has no times to give (CREATE arrives with 16 bytes, not 24), and
+    // a strict parser answers every create with INVAL. Times that are absent mean DONT_CHANGE, and
+    // a `set_it` value we do not know is treated the same way rather than as a protocol error:
+    // nothing here can corrupt a volume, and refusing the whole call would.
     let mut out = SetAttrs::default();
-    if r.bool()? {
-        out.mode = Some(r.u32()?);
+    if r.bool().unwrap_or(false) {
+        out.mode = r.u32();
     }
-    if r.bool()? {
-        out.uid = Some(r.u32()?);
+    if r.bool().unwrap_or(false) {
+        out.uid = r.u32();
     }
-    if r.bool()? {
-        out.gid = Some(r.u32()?);
+    if r.bool().unwrap_or(false) {
+        out.gid = r.u32();
     }
-    if r.bool()? {
-        out.size = Some(r.u64()?);
+    if r.bool().unwrap_or(false) {
+        out.size = r.u64();
     }
-    match r.u32()? {
-        0 => {}
-        1 => {
-            out.atime = Some(r.u32()?);
-            let _nsec = r.u32()?;
+    for which in 0..2 {
+        let Some(kind) = r.u32() else {
+            break;
+        };
+        if kind == 1 {
+            let secs = r.u32();
+            let _nsec = r.u32();
+            if which == 0 {
+                out.atime = secs;
+            } else {
+                out.mtime = secs;
+            }
         }
-        _ => return None,
-    }
-    match r.u32()? {
-        0 => {}
-        1 => {
-            out.mtime = Some(r.u32()?);
-            let _nsec = r.u32()?;
-        }
-        _ => return None,
     }
     Some(out)
 }

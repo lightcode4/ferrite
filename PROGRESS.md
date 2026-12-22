@@ -450,3 +450,50 @@ Still open, and recorded rather than guessed: the 12 pending rows are still writ
 need their mechanism changed to the NFS path; `features.md`, `SPEC.md` and `AGENTS.md` do not mention
 `ferrite serve` yet; xattrs degrade to AppleDouble `._*` companions because we advertise none; the
 client's uid/gid are not yet used for anything (`--uid/--gid` are fixed at the mount).
+## Mounted volumes take a directory full of new names (F-230, T-230b)
+
+The e2e harness (`crates/ferrite-nfs/tests/e2e_mount.rs`, five `#[ignore]` tests that mount a real
+NFS export and drive it with `std::fs`) found the last hard wall in the write path: the **62nd file in
+a fresh directory** came back `EINVAL`, with the trace saying `record is too full for this attribute`.
+Growing an inline `$INDEX_ROOT` means adding an `$INDEX_ALLOCATION` header, and by then the record had
+no room left for it.
+
+Fixed by giving a directory its index blocks up front. `ImageOptions::index_growth_room` (off by
+default; on for `ferrite image create`, `ferrite format` and the e2e harness) reserves
+`INDEX_GROWTH_ROOM_BYTES` (16 KiB) of INDX blocks in every directory, root included, so an ordinary
+directory never has to grow its own record — and, with the blocks pre-linked, never has to grow its
+run list either. Fixtures built for reading keep the plain inline root that `core_verify` corrupts on
+purpose.
+
+Reserving blocks exposed three real geometry bugs that only large index blocks could show:
+
+1. **INDX entries started at a fixed `0x40`.** The update-sequence array is two bytes per sector: at
+   4 KiB it ends at `0x3A`, but at 8 KiB (17 entries) it ends at `0x4A`, so the fixed offset wrote the
+   entries straight through the array. Our own reader called the block "index entry length invalid".
+   `index::indx_entries_start(block, sector)` now computes it, and mkfs, the split path and the
+   capacity checks all use it.
+2. **The write path always built 4 KiB blocks.** `$INDEX_ROOT` advertises `index_block_size`, so a
+   volume with 64 KiB clusters had 4 KiB blocks written where 64 KiB were declared and the reader
+   failed with "INDX update sequence count mismatch". `build_indx_block` now takes the volume's real
+   block size.
+3. **`index_block_used` measured the end marker without its child VCN.** A block that passed the
+   "does it fit" check was then 8 bytes too big once the marker carried a child, and the split path
+   died with "index block overflow". The marker is now always measured at its widest (24 bytes), and
+   `pack_blocks` reserves 24 rather than 16 for it.
+
+Two `core_data` assertions changed shape rather than being weakened: a directory that folds back to
+inline **frees the blocks the image reserved for it**, so the cluster count can land *below* the
+starting image. `t_302_index_split_and_shrink`, `t_302_mutations_roundtrip_and_free_space_returns`
+and `t_307_preallocate` now assert a ceiling (nothing may stay lost) plus, in the split case, that the
+root really has no `$INDEX_ALLOCATION` afterwards.
+
+New regression test `crates/ferrite-core/tests/index_growth.rs` (`t_230b_a_fresh_directory_takes_a_
+hundred_names`) writes a hundred names into one directory of a fresh volume and verifies the whole
+volume clean afterwards.
+
+Verified this round: `cargo test -p ferrite-core` all green (12 test binaries, 0 failures),
+`cargo test -p ferrite-nfs` 15 + 7 unit/wire green, and all five e2e mounts green with
+`--ignored --test-threads=1`: read-only fixture reads and refuses writes (`t_101`), full read-write
+cycle verified after unmount (`t_102`), a hundred files then unmount clearing the dirty bit
+(`t_104`), an image mounted read-write (`t_106`), three volumes at once (`t_108`). `clippy
+--all-targets` 0 warnings, `cargo fmt --all --check` clean.

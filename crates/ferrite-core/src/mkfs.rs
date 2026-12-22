@@ -132,6 +132,12 @@ pub struct ImageOptions {
     /// Minimum number of `$MFT` record slots. A fixture meant to be written to needs headroom;
     /// a real volume is generous here too. Zero means "exactly as many as the tree needs".
     pub mft_records: u64,
+    /// Reserve `$INDEX_ALLOCATION` space in every directory, so a mounted volume can take many new
+    /// names without the directory having to grow its record. See `INDEX_GROWTH_ROOM_BYTES`.
+    ///
+    /// Off by default: a fixture meant for reading keeps the plain inline `$INDEX_ROOT` that tests
+    /// and other readers expect to find there.
+    pub index_growth_room: bool,
     pub tree: Vec<Node>,
 }
 
@@ -146,6 +152,7 @@ impl Default for ImageOptions {
             dirty: false,
             busy_logfile: false,
             mft_records: 512,
+            index_growth_room: false,
             tree: demo_tree(),
         }
     }
@@ -198,6 +205,11 @@ struct Plan {
     index_blocks: usize,
     children: Vec<usize>,
 }
+
+/// Bytes of `$FILE_NAME` keys a directory can take before it has to grow its own index allocation.
+///
+/// `index_growth_room` reserves this much in every directory of a fresh volume.
+pub const INDEX_GROWTH_ROOM_BYTES: u32 = 16 * 1024;
 
 /// The geometry every record and index block is cut with (F-230).
 #[derive(Clone, Copy)]
@@ -332,7 +344,23 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         }
         let children: Vec<&Plan> = p.children.iter().map(|c| &plans[*c]).collect();
         if !index_fits_inline(&children, geo, &upcase) {
-            block_plan.push((i, split_children(&children, geo.block).len()));
+            block_plan.push((i, split_children(&children, geo.block, geo.sector).len()));
+        } else if opts.index_growth_room && geo.block >= 1024 {
+            // A directory that starts empty still gets its `$INDEX_ALLOCATION` up front when the
+            // caller asks for growth room. Growing a directory means adding that attribute, and its
+            // header has to fit in the record — which is full by the time the inline root
+            // overflows. Through a real mount the 62nd file in a fresh directory failed with
+            // "record is too full for this attribute".
+            //
+            // Enough blocks for `INDEX_GROWTH_ROOM_BYTES` of keys, so an ordinary directory never
+            // has to grow its run list either. Past that the record genuinely has nowhere to put a
+            // longer list, and that is a known limit rather than a surprise.
+            //
+            // Not for a 512-byte index block: our own reader rejects that geometry
+            // ("INDX update sequence count mismatch", T-309 at cluster 512), so reserving one there
+            // would trade a growth wall for a corrupt block. Those volumes keep the inline root.
+            let blocks = (INDEX_GROWTH_ROOM_BYTES as usize / geo.block).max(1);
+            block_plan.push((i, blocks));
         }
     }
 
@@ -388,11 +416,19 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         }
     }
 
-    // Root directory index blocks, if its children do not fit inline.
+    // Root directory index blocks, if its children do not fit inline. Same reasoning as the other
+    // directories: give the root room for ~16 KiB of keys up front, so adding to it does not need a
+    // new attribute in a full record.
     let root_children_plans: Vec<&Plan> = plans.iter().filter(|p| p.parent == 5).collect();
     let root_blocks_needed = !index_fits_inline(&root_children_plans, geo, &upcase);
-    let root_block_count = split_children(&root_children_plans, geo.block).len();
-    let root_index_lcn = if root_blocks_needed {
+    let root_block_count = if root_blocks_needed {
+        split_children(&root_children_plans, geo.block, geo.sector).len()
+    } else if opts.index_growth_room && geo.block >= 1024 {
+        (INDEX_GROWTH_ROOM_BYTES as usize / geo.block).max(1)
+    } else {
+        0
+    };
+    let root_index_lcn = if root_block_count > 0 {
         Some(alloc(root_block_count as u64, &mut used, &mut next_free)?)
     } else {
         None
@@ -802,7 +838,7 @@ fn build_blocks(
 ) -> Result<Vec<Vec<u8>>> {
     let mut sorted: Vec<&Plan> = children.to_vec();
     sorted.sort_by(|a, b| upcase.cmp_name(&utf16_units(&a.name), &utf16_units(&b.name)));
-    let mut chunks = split_children(&sorted, geo.block);
+    let mut chunks = split_children(&sorted, geo.block, geo.sector);
     let blocks = blocks.max(1);
     while chunks.len() > blocks {
         // Overflow into the last block rather than failing: block layout is an optimisation.
@@ -827,14 +863,15 @@ fn build_blocks(
 }
 
 /// Pack entries into blocks by bytes, not by count: an index block is 4 KiB of `$FILE_NAME` keys.
-fn split_children<'a>(children: &[&'a Plan], block: usize) -> Vec<Vec<&'a Plan>> {
-    let block_capacity = block - 0x40;
+fn split_children<'a>(children: &[&'a Plan], block: usize, sector: usize) -> Vec<Vec<&'a Plan>> {
+    let block_capacity = block - crate::index::indx_entries_start(block, sector);
     let mut out: Vec<Vec<&Plan>> = Vec::new();
     let mut cur: Vec<&Plan> = Vec::new();
     let mut bytes = 0usize;
     for c in children {
         let e = entry_bytes(c);
-        if !cur.is_empty() && (bytes + e + 16 > block_capacity || cur.len() >= ENTRIES_PER_BLOCK) {
+        // 24, not 16: the end marker is a full entry (0x10 of header plus its 8-byte child VCN).
+        if !cur.is_empty() && (bytes + e + 24 > block_capacity || cur.len() >= ENTRIES_PER_BLOCK) {
             out.push(std::mem::take(&mut cur));
             bytes = 0;
         }
@@ -1123,7 +1160,11 @@ fn build_indx_block(
     }
     entries.extend_from_slice(&last_entry_bytes(next_vcn));
 
-    let entries_start = 0x40usize;
+    // The entry area starts after the update-sequence array, not at a fixed 0x40. The array is two
+    // bytes per sector: at a 4 KiB block it ends at 0x3A and 0x40 is clear, but an 8 KiB block has 17
+    // entries and ends at 0x4A — where the fixed 0x40 put them straight through the entries, and our
+    // own reader called the block "index entry length invalid".
+    let entries_start = crate::index::indx_entries_start(buf.len(), geo.sector);
     let alloc_size = (buf.len() - entries_start) as u32;
     buf[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
     buf[0x1C..0x20].copy_from_slice(&(entries.len() as u32).to_le_bytes());

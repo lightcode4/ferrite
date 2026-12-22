@@ -132,6 +132,19 @@ fn zero_name() -> FileName {
     }
 }
 
+/// Where the entries of an INDX block begin: after the update-sequence array, 8-byte aligned.
+///
+/// The array is two bytes per sector, so at a 4 KiB block it ends at 0x3A and 0x40 is clear, but at
+/// an 8 KiB block (17 entries) it ends at 0x4A — a fixed 0x40 would write the entries straight
+/// through the array and every reader would see a mangled first entry.
+pub fn indx_entries_start(block_len: usize, sector_size: usize) -> usize {
+    const USA_OFF: usize = 0x28;
+    let usa_count = 1 + block_len / sector_size.max(1);
+    let after_usa = USA_OFF + usa_count * 2;
+    let start = after_usa.max(0x40);
+    (start + 7) & !7
+}
+
 /// Apply the update-sequence fixup to an INDX block in place.
 pub fn fixup_indx(block: &mut [u8], sector_size: usize) -> Result<()> {
     if block.len() < 0x40 {

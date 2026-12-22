@@ -16,6 +16,11 @@ impl<'a> Reader<'a> {
         Self { bytes, at: 0 }
     }
 
+    /// The bytes from the cursor on. For diagnostics only.
+    pub fn raw(&self) -> &'a [u8] {
+        self.bytes.get(self.at..).unwrap_or_default()
+    }
+
     pub fn left(&self) -> usize {
         self.bytes.len().saturating_sub(self.at)
     }

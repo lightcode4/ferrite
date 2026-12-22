@@ -1307,6 +1307,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 cluster_size: cluster as u32,
                 label,
                 tree: Vec::new(),
+                index_growth_room: true,
                 ..Default::default()
             };
             ferrite_core::mkfs::build_sparse(path, &opts)?;
@@ -1338,7 +1339,12 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let Some(out) = positional.get(2) else {
                 return Ok(usage());
             };
-            let mut opts = ImageOptions::default();
+            // A volume made to be mounted gets growth room in every directory: without it a client
+            // adding its 62nd name to a fresh directory was told the record was too full.
+            let mut opts = ImageOptions {
+                index_growth_room: true,
+                ..ImageOptions::default()
+            };
             let mut from: Option<String> = None;
             let mut i = 0;
             while i < args.len() {
