@@ -824,4 +824,40 @@ fn t_503_the_app_shows_what_is_mounted() {
         after.contains("\"volumes\":[]"),
         "an ejected volume leaves no row: {after}"
     );
+
+    // The other half of the window: a disk that is attached and not mounted is a row too, with the
+    // path a click would use. `FERRITE_DISK_LIST` is the dev hook (the same idea as
+    // `FERRITE_MOUNT_TABLE`), so this needs no NTFS disk plugged into the build machine.
+    let fixture = dir.join("disks.plist");
+    std::fs::write(
+        &fixture,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>AllDisksAndPartitions</key><array>
+  <dict><key>Content</key><string>Windows_NTFS</string>
+        <key>DeviceIdentifier</key><string>disk7</string>
+        <key>Size</key><integer>64000000000</integer>
+        <key>VolumeName</key><string>Camera</string></dict>
+</array></dict></plist>"#,
+    )
+    .expect("write disk fixture");
+
+    let attached = Command::new(&app)
+        .arg("--dump-state")
+        .env("FERRITE_STATE_DIR", &state)
+        .env("FERRITE_DISK_LIST", &fixture)
+        .output()
+        .expect("run app");
+    let text = String::from_utf8_lossy(&attached.stdout).to_string();
+    assert!(
+        text.contains("\"/dev/disk7\"") && text.contains("\"name\":\"Camera\""),
+        "an attached NTFS disk is offered by name and device: {text}"
+    );
+    assert!(
+        text.contains("/Volumes/Camera"),
+        "and the row says where a mount would land: {text}"
+    );
+    assert!(
+        text.contains("\"error\":\"\""),
+        "listing disks is not an error: {text}"
+    );
 }

@@ -190,6 +190,139 @@ func t_115_the_window_says_only_what_is_true() {
     check(VolumeModel.versionLine(short: "", build: "") == "Ferrite 0.0.0 (0)", "a bundle with no version says so instead of rendering blanks")
 }
 
+/// A catalog with no disk behind it: the disks it was told about, the mounts it was told about.
+final class FakeCatalog: DiskCatalog {
+    var disks: [AttachedDisk]
+    var mounts: Set<String>
+    var mountError: Error?
+    var mounted: [(device: String, at: String, readOnly: Bool)] = []
+    var listError: Error?
+
+    init(disks: [AttachedDisk] = [], mounts: Set<String> = []) {
+        self.disks = disks
+        self.mounts = mounts
+    }
+
+    func attachedNTFSDisks() throws -> [AttachedDisk] {
+        if let listError { throw listError }
+        return disks
+    }
+
+    func mountedPaths() throws -> Set<String> { mounts }
+
+    func mount(device: String, at mountPoint: String, readOnly: Bool) throws {
+        if let mountError { throw mountError }
+        mounted.append((device, mountPoint, readOnly))
+        mounts.insert(device)
+        disks.removeAll { $0.device == device }
+    }
+}
+
+struct CatalogFailure: Error, CustomStringConvertible {
+    var description: String { "authopen was cancelled" }
+}
+
+/// The `diskutil list -plist` shape, trimmed to what matters: one whole-disk NTFS stick, one NTFS
+/// partition, and an APFS partition that must not be offered.
+func diskutilFixture() -> String {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>AllDisksAndPartitions</key>
+      <array>
+        <dict>
+          <key>Content</key><string>Windows_NTFS</string>
+          <key>DeviceIdentifier</key><string>disk6</string>
+          <key>Size</key><integer>16000000000</integer>
+          <key>VolumeName</key><string>USB Stick</string>
+        </dict>
+        <dict>
+          <key>Content</key><string>GUID_partition_scheme</string>
+          <key>DeviceIdentifier</key><string>disk4</string>
+          <key>Partitions</key>
+          <array>
+            <dict>
+              <key>Content</key><string>Windows_NTFS</string>
+              <key>DeviceIdentifier</key><string>disk4s1</string>
+              <key>Size</key><integer>500000000000</integer>
+              <key>VolumeName</key><string>Windows</string>
+            </dict>
+            <dict>
+              <key>Content</key><string>Apple_APFS</string>
+              <key>DeviceIdentifier</key><string>disk4s2</string>
+              <key>Size</key><integer>1000000000</integer>
+            </dict>
+          </array>
+        </dict>
+      </array>
+    </dict>
+    </plist>
+    """
+}
+
+// 1. Parsing: only NTFS is offered, and a whole-disk volume counts as much as a partition.
+let parsedDisks = try DiskutilCatalog.parseDisks(plist: diskutilFixture())
+check(parsedDisks.map(\.device) == ["/dev/disk6", "/dev/disk4s1"], "both NTFS volumes are offered, and nothing else is")
+check(parsedDisks.first?.name == "USB Stick", "a label is used as the name")
+check(parsedDisks.last?.sizeBytes == 500_000_000_000, "the partition's size is read, not guessed")
+check(!parsedDisks.contains { $0.device == "/dev/disk4s2" }, "an APFS partition is not offered as an NTFS mount")
+
+// 2. A malformed plist is an error, not an empty list — "no disks" and "cannot read the disks" are
+//    different answers and the window must not confuse them.
+var parseFailed = false
+do { _ = try DiskutilCatalog.parseDisks(plist: "not a plist") } catch { parseFailed = true }
+check(parseFailed, "a broken diskutil listing is refused")
+
+// 3. Filtering: a disk Ferrite already mounted is not offered again.
+let catalog = FakeCatalog(
+    disks: parsedDisks,
+    mounts: ["/dev/disk4s1"]
+)
+let model = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: catalog)
+model.refresh()
+check(model.available.map(\.device) == ["/dev/disk6"], "an already-mounted disk is not offered twice")
+
+// 4. Mount: the mode the toggle holds is the mode that is asked for, at the advertised path.
+let prefs = MemoryStore()
+let mountedModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: catalog)
+mountedModel.setNextMountMode(.readOnly, forDevice: "/dev/disk6")
+let stick = AttachedDisk(device: "/dev/disk6", name: "USB Stick", sizeBytes: 16_000_000_000)
+mountedModel.mount(stick)
+check(catalog.mounted.count == 1, "exactly one mount was asked for")
+check(catalog.mounted.first?.readOnly == true, "the read-only toggle reached the CLI")
+check(catalog.mounted.first?.at == mountedModel.mountPoint(for: stick), "the mount landed at the advertised path")
+check(mountedModel.mountPoint(for: stick).hasSuffix("/Volumes/USB Stick"), "the path is ~/Volumes/<label>")
+check(mountedModel.available.isEmpty, "the row disappears once it is mounted")
+_ = prefs
+
+// 5. A label is Windows' text, not ours: it cannot become a path traversal or an empty component.
+func name(_ label: String) -> String {
+    VolumeModel.directoryName(for: AttachedDisk(device: "/dev/disk9s1", name: label, sizeBytes: 1))
+}
+check(name("a/b:c") == "a-b-c", "separators in a label cannot create directories")
+check(name("  ") == "disk9s1", "a blank label falls back to the device")
+check(name("..") == "disk9s1", "a label cannot walk up a path")
+
+// 6. Failure: the user cancels the authorization dialog, or the disk is busy. The row stays and the
+//    sentence names the volume — the same rule as eject.
+let failing = FakeCatalog(disks: [stick], mounts: [])
+failing.mountError = CatalogFailure()
+let failingModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: failing)
+failingModel.refresh()
+failingModel.mount(stick)
+check(failingModel.lastError.contains("USB Stick"), "a failed mount names the volume")
+check(failingModel.lastError.contains("authopen"), "the CLI's own reason survives to the window")
+check(!failingModel.available.isEmpty, "a disk that failed to mount is still offered")
+
+// 7. A catalog that cannot be read says so instead of showing an empty machine.
+let blind = FakeCatalog()
+blind.listError = CatalogFailure()
+let blindModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: blind)
+blindModel.refresh()
+check(blindModel.lastError.contains("attached disks"), "an unreadable disk list is admitted")
+
 t_110_volume_model_reflects_and_persists()
 t_115_the_window_says_only_what_is_true()
 

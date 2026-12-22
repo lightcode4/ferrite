@@ -691,3 +691,42 @@ Choices made without asking, as instructed:
   needs the device open for minutes, not one mount) would build on; deleting it would only lose tests.
 - **Linux in CI, even though the product is macOS.** It caught nothing this round, which is the point:
   the day the engine grows a `cfg(target_os = "macos")` that hides a bug, this leg goes red.
+
+## Round: the menu bar can mount
+
+The one thing the app could not do was the thing it exists for. It listed what Ferrite had already
+mounted and could eject it, but a person who plugged in a Windows disk still had to leave the window
+and type `ferrite mount /dev/disk4s1`. That is the step NTFS for Mac removes, so it is now a row:
+every attached NTFS partition Ferrite is not already serving, with its label, its device, the path a
+click will use, a read-only/read-write toggle, and a Mount button that runs the same CLI a person
+would (`docs` said `nfs`; the app now says "Mount").
+
+- `apps/Ferrite/Sources/DiskCatalog.swift` — `diskutil list -plist` parsed for `Windows_NTFS`
+  (whole-disk sticks and partitions; APFS/FAT never offered), `ferrite volume list --json` for what is
+  already mounted (the only source that knows an NFS mount came from `/dev/disk4s1`), and one
+  shell-out to mount. `FERRITE_DISK_LIST` is the dev hook that makes this testable without hardware,
+  the same way `FERRITE_MOUNT_TABLE` already was.
+- `VolumeModel` gained `available`, `mountPoint(for:)`, `directoryName(for:)` and `mount(_:)`; the mode
+  preference is now keyed by device so a mounted row and an attached row share one setting.
+- `--dump-state` gained `attached[]` (device, name, size, mount point, mode), because F-503 says a row
+  that cannot be asserted on headlessly will rot.
+- Tests: `appcheck` grew 16 checks (parse, APFS exclusion, malformed plist, already-mounted filtering,
+  the toggle's mode reaching the CLI, `~/Volumes/<label>`, label sanitization, a failed mount naming
+  the volume with the CLI's reason, an unreadable disk list being admitted); `t_503` now also proves
+  the attached row appears in the dump with its mount point.
+
+Two bugs the tests caught while being written, both worth the ask:
+
+1. **A failed mount's message was wiped by the next poll.** `mount()` set `lastError` and then called
+   `refresh()`, which clears it on a healthy machine — so the "authopen was cancelled" sentence would
+   have flashed for under five seconds. The order is now refresh, *then* report.
+2. **`F-506` was already taken** (non-Latin names). The feature is `F-507`; `spec-lint` said so.
+
+Verified: `spec-lint` 89/89, 0 problems; `make appcheck` all checks passed; `t_503` green (real mount,
+eject, then the attached row from a fixture); `cargo fmt --check` clean; `clippy -D warnings` zero;
+`--dump-state` run by hand against fixtures shows the row and the path it advertises.
+
+Not verified, and stated plainly: **no screenshot**. The Mac's screen locked while the app was
+running, so the visual check of the new rows is the one thing this round could not do — the headless
+dump is what stands in for it. Mounting a real `/dev/diskN` end to end still needs a dialog the user
+must approve; the CLI half of that is unchanged from the previous round.

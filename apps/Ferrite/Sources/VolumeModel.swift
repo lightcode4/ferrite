@@ -92,18 +92,25 @@ public final class VolumeModel {
 
     private let source: VolumeSource
     private let prefs: PreferenceStore
+    private let catalog: DiskCatalog
 
     /// The last failure, surfaced by the UI until the next successful action. Empty means none.
     public private(set) var lastError: String = ""
     public private(set) var volumes: [VolumeRecord] = []
+    /// NTFS partitions that are attached and not mounted by Ferrite yet — the "Mount" rows.
+    public private(set) var available: [AttachedDisk] = []
 
-    public init(source: VolumeSource, prefs: PreferenceStore) {
+    public init(source: VolumeSource, prefs: PreferenceStore, catalog: DiskCatalog = DiskutilCatalog()) {
         self.source = source
         self.prefs = prefs
+        self.catalog = catalog
     }
 
-    /// Re-read the mount table. Failures are reported, not swallowed: an app that shows an empty
-    /// list when it could not read the table is lying about the machine.
+    /// Re-read the mount table and the attached disks. Failures are reported, not swallowed: an app
+    /// that shows an empty list when it could not read the machine is lying about the machine.
+    ///
+    /// The two questions are independent — a broken `diskutil` must not blank out the volumes that
+    /// *are* mounted — so each has its own failure and the volume list wins if both go wrong.
     public func refresh() {
         do {
             volumes = try source.list().sorted { $0.mountPoint < $1.mountPoint }
@@ -112,23 +119,91 @@ public final class VolumeModel {
             volumes = []
             lastError = "Could not read the mount table: \(error)"
         }
+        refreshAvailable()
     }
 
-    /// The mode the *next* mount of this volume will use. Defaults to read-write: that is what a
-    /// user asks for when they install an NTFS driver, and the engine refuses (F-107) when it is
-    /// unsafe, so the default is safe to be optimistic about.
-    public func nextMountMode(for record: VolumeRecord) -> NextMountMode {
-        guard let raw = prefs.string(forKey: Self.nextModePrefix + record.device),
+    /// Which attached disks are worth offering: NTFS ones Ferrite has not already mounted.
+    ///
+    /// A failure to list disks is not fatal — a Mac with `diskutil` unreadable still has volumes to
+    /// eject — but it is said out loud rather than shown as "no disks attached".
+    private func refreshAvailable() {
+        let disks: [AttachedDisk]
+        do {
+            disks = try catalog.attachedNTFSDisks()
+        } catch {
+            available = []
+            if lastError.isEmpty { lastError = "Could not list attached disks: \(error)" }
+            return
+        }
+        let mounted = (try? catalog.mountedPaths()) ?? []
+        available = disks.filter { !mounted.contains($0.device) }
+    }
+
+    /// Where a mount of this disk will land: `~/Volumes/<label>`, with anything a path cannot hold
+    /// replaced. A label is chosen by Windows and can be almost anything, so it is sanitized rather
+    /// than trusted.
+    public func mountPoint(for disk: AttachedDisk) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/Volumes/\(VolumeModel.directoryName(for: disk))"
+    }
+
+    /// A label made safe for one path component: no separators, no leading dot, never empty.
+    public static func directoryName(for disk: AttachedDisk) -> String {
+        let cleaned = disk.name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return disk.device.split(separator: "/").last.map(String.init) ?? "NTFS"
+        }
+        return cleaned
+    }
+
+    /// Mount one attached disk, using the mode this device's toggle asked for, then re-read the
+    /// machine so the row that appears is the mount that happened rather than the one requested.
+    public func mount(_ disk: AttachedDisk) {
+        let point = mountPoint(for: disk)
+        let readOnly = nextMountMode(forDevice: disk.device) == .readOnly
+        var failure: String?
+        do {
+            try FileManager.default.createDirectory(
+                atPath: point, withIntermediateDirectories: true)
+            try catalog.mount(device: disk.device, at: point, readOnly: readOnly)
+        } catch {
+            failure = "Could not mount \(disk.name): \(error)"
+        }
+        // Refresh *before* reporting: `refresh` clears `lastError` on a healthy machine, and a
+        // failure that a poll wipes off the screen a second later is a failure nobody reads.
+        refresh()
+        if let failure { lastError = failure }
+    }
+
+    /// The mode preference is keyed by the stable device path, the same key the mounted rows use, so
+    /// toggling a mounted volume and mounting a freshly attached one speak the same language.
+    public func nextMountMode(forDevice device: String) -> NextMountMode {
+        guard let raw = prefs.string(forKey: Self.nextModePrefix + device),
             let mode = NextMountMode(rawValue: raw)
         else { return .readWrite }
         return mode
     }
 
+    public func setNextMountMode(_ mode: NextMountMode, forDevice device: String) {
+        prefs.set(mode.rawValue, forKey: Self.nextModePrefix + device)
+        lastError = ""
+    }
+
+
+    /// The mode the *next* mount of this volume will use. Defaults to read-write: that is what a
+    /// user asks for when they install an NTFS driver, and the engine refuses (F-107) when it is
+    /// unsafe, so the default is safe to be optimistic about.
+    public func nextMountMode(for record: VolumeRecord) -> NextMountMode {
+        nextMountMode(forDevice: record.device)
+    }
+
     /// Remember the mode for the next mount. The current mount is untouched — changing it would
     /// mean unmounting under whatever is copying a file.
     public func setNextMountMode(_ mode: NextMountMode, for record: VolumeRecord) {
-        prefs.set(mode.rawValue, forKey: Self.nextModePrefix + record.device)
-        lastError = ""
+        setNextMountMode(mode, forDevice: record.device)
     }
 
     /// True when the current mount already matches what the user asked for next time.

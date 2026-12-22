@@ -113,7 +113,8 @@ APP := target/app/Ferrite.app
 appcheck:
 	mkdir -p target/appcheck
 	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
-		apps/Ferrite/Sources/VolumeModel.swift apps/Ferrite/Tests/main.swift \
+		apps/Ferrite/Sources/VolumeModel.swift apps/Ferrite/Sources/DiskCatalog.swift \
+		apps/Ferrite/Tests/main.swift \
 		-o target/appcheck/appcheck
 	target/appcheck/appcheck
 

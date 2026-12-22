@@ -22,8 +22,7 @@ enum StateDump {
             build: info["CFBundleVersion"] as? String ?? "0"
         )
 
-        let rows: [String] = model.volumes.map { record in
-            let mode = model.modeIsApplied(for: record)
+        let rows: [String] = model.volumes.map { record in            let mode = model.modeIsApplied(for: record)
                 ? VolumeModel.modeLabel(record)
                 : "\(VolumeModel.modeLabel(record)) (next mount: \(model.nextMountMode(for: record).label))"
             return """
@@ -39,7 +38,19 @@ enum StateDump {
             "version":\(quote(versionLine))}
             """
         }
-        print("{\"schema\":1,\"command\":\"dump-state\",\"volumes\":[\(rows.joined(separator: ","))],\"error\":\(quote(model.lastError))}")
+        // Attached-but-unmounted disks are rows in the same window, so they are rows in the same
+        // dump: a "Mount" button that cannot be asserted on is the thing F-503 exists to prevent.
+        let attached: String = model.available.map { disk in
+            """
+            {"device":\(quote(disk.device)),\
+            "name":\(quote(disk.name)),\
+            "size_bytes":\(disk.sizeBytes),\
+            "mount_point":\(quote(model.mountPoint(for: disk))),\
+            "mode":\(quote(model.nextMountMode(forDevice: disk.device).label))}
+            """
+        }.joined(separator: ",")
+
+        print("{\"schema\":1,\"command\":\"dump-state\",\"volumes\":[\(rows.joined(separator: ","))],\"attached\":[\(attached)],\"error\":\(quote(model.lastError))}")
         return true
     }
 

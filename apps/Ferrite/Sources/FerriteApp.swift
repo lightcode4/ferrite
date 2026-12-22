@@ -52,6 +52,7 @@ struct FerriteApp: App {
 /// Thin bridge between the model and SwiftUI's observation.
 final class AppState: ObservableObject {
     @Published var volumes: [VolumeRecord] = []
+    @Published var available: [AttachedDisk] = []
     @Published var lastError: String = ""
 
     private let model: VolumeModel
@@ -71,7 +72,20 @@ final class AppState: ObservableObject {
     func refresh() {
         model.refresh()
         volumes = model.volumes
+        available = model.available
         lastError = model.lastError
+    }
+
+    func mount(_ disk: AttachedDisk) {
+        model.mount(disk)
+        refresh()
+    }
+
+    func mountPoint(for disk: AttachedDisk) -> String { model.mountPoint(for: disk) }
+    func nextMode(forDevice device: String) -> VolumeModel.NextMountMode { model.nextMountMode(forDevice: device) }
+    func setNextMode(_ mode: VolumeModel.NextMountMode, forDevice device: String) {
+        model.setNextMountMode(mode, forDevice: device)
+        refresh()
     }
 
     func nextMode(for record: VolumeRecord) -> VolumeModel.NextMountMode { model.nextMountMode(for: record) }
@@ -99,13 +113,19 @@ struct VolumeList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if state.volumes.isEmpty {
+            if state.volumes.isEmpty && state.available.isEmpty {
                 EmptyState().frame(maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(state.volumes, id: \.device) { record in
                             VolumeRow(state: state, record: record, compact: compact)
+                            Divider()
+                        }
+                        // Attached but not mounted: the row a person with a Windows disk is looking
+                        // for. It sits below the mounted ones because those are what is happening.
+                        ForEach(state.available, id: \.device) { disk in
+                            AttachedRow(state: state, disk: disk, compact: compact)
                             Divider()
                         }
                     }
@@ -219,6 +239,62 @@ struct VolumeRow: View {
                 Button("Eject") { state.eject(record) }
                     .disabled(record.mountPoint == "/")
                     .accessibilityLabel("Eject \(record.name)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+}
+
+/// An NTFS disk that is attached and not mounted: one button, and the path it will use.
+struct AttachedRow: View {
+    @ObservedObject var state: AppState
+    let disk: AttachedDisk
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: "externaldrive.badge.plus")
+                    .foregroundStyle(.secondary)
+                Text(disk.name).font(.headline)
+                Spacer()
+                Text(disk.sizeBytes > 0 ? VolumeModel.bytes(disk.sizeBytes) : "size unavailable")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(disk.device)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            Text("Not mounted by Ferrite; will mount at \(state.mountPoint(for: disk))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            HStack(spacing: 10) {
+                Picker(
+                    "Mode",
+                    selection: Binding(
+                        get: { state.nextMode(forDevice: disk.device) },
+                        set: { state.setNextMode($0, forDevice: disk.device) }
+                    )
+                ) {
+                    Text("Read-write").tag(VolumeModel.NextMountMode.readWrite)
+                    Text("Read-only").tag(VolumeModel.NextMountMode.readOnly)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Mode for mounting \(disk.name)")
+                .frame(maxWidth: compact ? 200 : 260)
+
+                Spacer()
+
+                Button("Mount") { state.mount(disk) }
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityLabel("Mount \(disk.name)")
             }
         }
         .padding(.horizontal, 12)
