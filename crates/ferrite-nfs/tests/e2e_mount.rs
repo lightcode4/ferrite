@@ -610,6 +610,104 @@ fn t_103_a_saved_mode_is_what_the_next_mount_uses() {
     );
 }
 
+/// T-205 through a real mount: `ls -l` shows a link as a link, `readlink` follows it, and `ln`
+/// adds a second name that a reopen of the image still sees.
+///
+/// This is the test the wire tests cannot write: the macOS client decides what to send based on the
+/// type in `fattr`, so serving `NF3REG` for a reparse point made `readlink(1)` fail with EINVAL even
+/// though READLINK worked on the wire.
+#[test]
+#[ignore = "mounts a real volume through the kernel client"]
+fn t_205_links_work_through_a_real_mount() {
+    let mounted = Mounted::start(
+        "links",
+        vec![
+            Node::file("notes.txt", "ferrite\n"),
+            Node::symlink("shortcut.lnk", "\\??\\C:\\Windows\\notepad.exe"),
+        ],
+        false,
+        16 * 1024 * 1024,
+    );
+
+    // The listing says `l`, and `-> target` beside it.
+    let listing = String::from_utf8_lossy(&mounted.ls().stdout).to_string();
+    let line = listing
+        .lines()
+        .find(|l| l.contains("shortcut.lnk"))
+        .unwrap_or_else(|| panic!("no shortcut.lnk in:\n{listing}"));
+    assert!(line.starts_with('l'), "a symlink must list as one: {line}");
+    assert!(
+        line.contains("C:/Windows/notepad.exe"),
+        "the target is shown: {line}"
+    );
+
+    // readlink(1) over the mount agrees.
+    let out = Command::new("/usr/bin/readlink")
+        .arg(mounted.path("shortcut.lnk"))
+        .output()
+        .expect("readlink");
+    assert!(
+        out.status.success(),
+        "readlink failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "C:/Windows/notepad.exe"
+    );
+
+    // `ln` makes a hard link; both names read the same bytes and the link count is 2.
+    let out = Command::new("/bin/ln")
+        .arg(mounted.path("notes.txt"))
+        .arg(mounted.path("second.txt"))
+        .output()
+        .expect("ln");
+    assert!(
+        out.status.success(),
+        "ln failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second = std::fs::read(mounted.path("second.txt")).expect("read the second name");
+    assert_eq!(second, b"ferrite\n", "the second name reads the same bytes");
+    let stat = Command::new("/usr/bin/stat")
+        .args([
+            "-f",
+            "%l",
+            mounted.path("notes.txt").to_str().expect("path"),
+        ])
+        .output()
+        .expect("stat");
+    assert_eq!(
+        String::from_utf8_lossy(&stat.stdout).trim(),
+        "2",
+        "the link count counts the names"
+    );
+
+    // Creating a *symlink* is not implemented, and it must fail loudly rather than make a file
+    // with a path in it.
+    let out = Command::new("/bin/ln")
+        .args(["-s", "/target/nowhere"])
+        .arg(mounted.path("dangling"))
+        .output()
+        .expect("ln -s");
+    assert!(
+        !out.status.success(),
+        "creating a symlink must be refused until F-205 can write reparse points"
+    );
+
+    mounted.unmount();
+    let vol = mounted.reopen();
+    assert_eq!(
+        vol.read_file("/second.txt").expect("second name survived"),
+        b"ferrite\n"
+    );
+    assert_eq!(
+        vol.read_link("/shortcut.lnk").expect("link survived"),
+        "C:/Windows/notepad.exe"
+    );
+    assert!(verify_deep(&vol).is_empty(), "the volume stays clean");
+}
+
 /// T-105: one add and one remove per volume, each carrying the row a UI needs.
 #[test]
 #[ignore = "mounts a real volume; run with `make gate-e2e SUITE=e2e_mount`"]

@@ -40,6 +40,7 @@ pub const NFS3ERR_SERVERFAULT: u32 = 10006;
 // File types.
 const NF3REG: u32 = 1;
 const NF3DIR: u32 = 2;
+const NF3LNK: u32 = 5;
 
 /// Largest single READ/WRITE we advertise; the client will not ask for more.
 pub const MAX_IO: u32 = 128 * 1024;
@@ -109,10 +110,10 @@ impl State {
             19 => self.fsinfo(&mut r),
             20 => self.pathconf(&mut r),
             21 => self.commit(&mut r),
-            5 => fail(NFS3ERR_NOTSUPP), // READLINK: F-205 is not implemented yet
+            5 => self.readlink(&mut r),
             10 => fail(NFS3ERR_NOTSUPP), // SYMLINK
             11 => fail(NFS3ERR_NOTSUPP), // MKNOD
-            15 => fail(NFS3ERR_NOTSUPP), // LINK
+            15 => self.link(&mut r),
             _ => fail(NFS3ERR_NOTSUPP),
         }
     }
@@ -158,7 +159,14 @@ impl State {
         } else {
             self.volume.nlink(&self.child_path(e)).unwrap_or(1)
         };
-        w.u32(if e.is_dir { NF3DIR } else { NF3REG })
+        let kind = if e.is_dir {
+            NF3DIR
+        } else if e.is_symlink {
+            NF3LNK
+        } else {
+            NF3REG
+        };
+        w.u32(kind)
             .u32(posix.mode)
             .u32(nlink)
             .u32(posix.uid)
@@ -533,6 +541,87 @@ impl State {
         }
     }
 
+    /// READLINK (F-205): the recorded target of a Windows symlink or junction.
+    ///
+    /// A reparse point we do not understand is not a link and not an error: the engine refuses it
+    /// with `Unsupported`, and the client is told `NFS3ERR_INVAL`, which is what `readlink(2)` on
+    /// macOS turns into `EINVAL` — the same answer a non-link gives on a local filesystem.
+    fn readlink(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        let path = match self.resolve(r) {
+            Ok((p, _)) => p,
+            Err(code) => return fail(code),
+        };
+        match self.volume.read_link(&path) {
+            Ok(target) => {
+                let mut w = Writer::with_capacity(200);
+                w.u32(NFS3_OK);
+                let post = self.post_attr(&path);
+                w.bytes.extend_from_slice(&post.bytes);
+                w.string(&target);
+                w.bytes
+            }
+            Err(e) => {
+                // Not a link is EINVAL, not "we don't do readlink": the procedure works, this entry
+                // is simply not a link. `Unsupported` from the engine means exactly that.
+                let code = match e {
+                    Error::Unsupported(_) => NFS3ERR_INVAL,
+                    other => status_of(&other),
+                };
+                let mut w = Writer::with_capacity(120);
+                w.u32(code);
+                let post = self.post_attr(&path);
+                w.bytes.extend_from_slice(&post.bytes);
+                w.bytes
+            }
+        }
+    }
+
+    /// LINK (F-205): a second name for an existing file, in the same volume.
+    ///
+    /// The link count in `fattr` comes from the record's own `$FILE_NAME` list, so a client that
+    /// asks `stat` after this sees 2 rather than 1. A directory is refused, as NFSv3 requires.
+    fn link(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let (existing, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let (dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        if name.is_empty() || name.contains('/') || name.contains('\0') {
+            return fail(NFS3ERR_INVAL);
+        }
+        if matches!(self.entry(&existing), Ok(e) if e.is_dir) {
+            return fail(NFS3ERR_ISDIR);
+        }
+        let new_path = self.child(&dir, &name);
+        match self.volume.link(&existing, &new_path) {
+            Ok(()) => {
+                let mut w = Writer::with_capacity(200);
+                w.u32(NFS3_OK);
+                let file = self.post_attr(&new_path);
+                w.bytes.extend_from_slice(&file.bytes);
+                let dirwcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&dirwcc.bytes);
+                w.bytes
+            }
+            Err(e) => status_reply(&e, |w| {
+                let file = self.post_attr(&existing);
+                w.bytes.extend_from_slice(&file.bytes);
+                let dirwcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&dirwcc.bytes);
+            }),
+        }
+    }
+
     fn readdir(&mut self, r: &mut Reader<'_>, plus: bool) -> Vec<u8> {
         let path = match self.resolve(r) {
             Ok((p, _)) => p,
@@ -642,8 +731,9 @@ impl State {
         w.u32(32 * 1024);
         w.u64(1 << 62);
         w.u32(0).u32(1); // time_delta: one second
-        // LINK | SYMLINK are deliberately absent: F-205/F-207 are not implemented.
-        w.u32(0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080); // FSF3_LINK? see note
+        // FSF3_LINK is on because hard links work; FSF3_SYMLINK is off because creating a reparse
+        // point is not implemented — a client that asks gets NOTSUPP rather than a broken link.
+        w.u32(0x0001 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080);
         w.bytes
     }
 
@@ -656,7 +746,7 @@ impl State {
         w.u32(NFS3_OK);
         let post = self.post_attr(&path);
         w.bytes.extend_from_slice(&post.bytes);
-        w.u32(1) // linkmax: F-207 does not exist yet, so one name per file
+        w.u32(1023) // linkmax: one record can carry many $FILE_NAME entries (F-205)
             .u32(255)
             .bool(true) // no_trunc
             .bool(true) // chown_restricted: ownership is presentation, never written

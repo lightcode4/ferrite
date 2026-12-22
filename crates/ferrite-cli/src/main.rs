@@ -144,9 +144,40 @@ fn split_path(path: &str) -> (String, String) {
 
 /// Open the image read-write with its WAL beside it, which is what every write verb needs.
 fn open_rw(path: &str, wal_dir: &str) -> Result<Volume, Error> {
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_rw_device(path)?);
     let wal = Arc::new(ferrite_core::txn::Wal::open(wal_dir)?);
     Volume::open_rw(dev, wal)
+}
+
+fn open_rw_device(path: &str) -> ferrite_core::Result<FileDevice> {
+    open_device(path, true)
+}
+
+/// An image or a raw disk, read-only or read-write — asking the user only when macOS says no
+/// (F-604).
+///
+/// An image needs nothing. A raw device answers `EACCES` for *reads* as well as writes on a modern
+/// Mac (measured: `/dev/disk0` is `root:operator 0640` and still refuses a plain read), so that one
+/// error is the one case where we ask. The question is asked by Apple's `authopen`, in a system
+/// dialog, for that single path; nothing is installed, nothing keeps running, and the answer dies
+/// with the descriptor. Anything else — a missing file, a directory, a device with no NTFS boot
+/// sector — is reported as it is, because a dialog for those would be a lie.
+fn open_device(path: &str, writable: bool) -> ferrite_core::Result<FileDevice> {
+    match FileDevice::open_device(path, writable) {
+        Ok(dev) => Ok(dev),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let authorized = ferrite_ffi::device_open::authorized_file(path, writable);
+            match authorized {
+                Ok(file) => FileDevice::from_file(file, writable),
+                Err(why) => {
+                    eprintln!("ferrite: {why}");
+                    eprintln!("  {}", ferrite_ffi::device_open::authorization_hint(path));
+                    Err(Error::Refused("the device was not authorized"))
+                }
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// The `--wal DIR` argument, defaulted next to the image.
@@ -448,7 +479,8 @@ every --json object carries \"schema\": 1"
 }
 
 fn open(path: &str) -> ferrite_core::Result<Volume> {
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
+    // A device has no length in `stat`; `open_device` asks the boot sector instead.
+    let dev: Arc<dyn BlockDevice> = Arc::new(open_device(path, false)?);
     Volume::open(dev)
 }
 

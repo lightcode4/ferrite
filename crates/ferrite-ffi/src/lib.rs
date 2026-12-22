@@ -15,6 +15,8 @@
 
 #![allow(unsafe_code)]
 
+pub mod device_open;
+
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 

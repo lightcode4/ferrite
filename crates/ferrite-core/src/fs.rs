@@ -99,6 +99,9 @@ pub struct Entry {
     pub flags: u32,
     /// `$STANDARD_INFORMATION` attribute flags, when the record was read to find out.
     pub attr_flags: Option<u32>,
+    /// The record carries a reparse point we can follow (F-205). Filled in where the record is read
+    /// anyway, so `ls -l` in a mount can show `l` instead of `-` without a second walk.
+    pub is_symlink: bool,
     pub created: u64,
     pub modified: u64,
     pub accessed: u64,
@@ -116,6 +119,7 @@ impl Entry {
             alloc_size: e.name.alloc_size,
             flags: e.name.flags,
             attr_flags: None,
+            is_symlink: false,
             created: e.name.created,
             modified: e.name.modified,
             accessed: e.name.accessed,
@@ -162,6 +166,7 @@ impl Entry {
             alloc_size: fname.alloc_size,
             flags: fname.flags,
             attr_flags: None,
+            is_symlink: false,
             created: fname.created,
             modified: fname.modified,
             accessed: fname.accessed,
@@ -191,6 +196,7 @@ impl Volume {
                 // instead of inferring it from a namespace field.
                 if let Ok(rec) = self.record(entry.record) {
                     entry.attr_flags = self.file_attributes(&rec).unwrap_or(None);
+                    entry.is_symlink = self.reparse_link_of(&rec).unwrap_or(None).is_some();
                 }
                 return Ok(entry);
             }
@@ -213,6 +219,7 @@ impl Volume {
         for e in &mut entries {
             if let Ok(rec) = self.record(e.record) {
                 e.attr_flags = self.file_attributes(&rec).unwrap_or(None);
+                e.is_symlink = self.reparse_link_of(&rec).unwrap_or(None).is_some();
             }
         }
         Ok(entries)
@@ -379,6 +386,7 @@ impl Volume {
             alloc_size: name.alloc_size,
             flags: name.flags,
             attr_flags: None,
+            is_symlink: false,
             created: name.created,
             modified: name.modified,
             accessed: name.accessed,
@@ -443,7 +451,10 @@ impl Volume {
 
     fn reparse_link(&self, path: &str) -> Result<Option<String>> {
         let entry = self.lookup(path)?;
-        let rec = self.record(entry.record)?;
+        self.reparse_link_of(&self.record(entry.record)?)
+    }
+
+    fn reparse_link_of(&self, rec: &Record) -> Result<Option<String>> {
         let Some(attr) = rec.attr(ATTR_REPARSE_POINT)? else {
             return Ok(None);
         };
@@ -807,6 +818,7 @@ impl DirCursor<'_> {
                 alloc_size: k.alloc_size,
                 flags: k.flags,
                 attr_flags: None,
+                is_symlink: false,
                 created: k.created,
                 modified: k.modified,
                 accessed: k.accessed,

@@ -47,6 +47,9 @@ get is a build macOS pre-approves — hence the first-open warning, which is sta
   nobody — so macOS will warn on first open and Gatekeeper will ask for a right-click → Open.
 - They do **not** get a double-clickable `.dmg` that installs silently, an FSKit volume that appears
   in Disk Utility as a native filesystem, or an App Store listing.
+- Mounting a **raw disk** asks for authorization in a system dialog (`authopen`), because macOS gives
+  no unprivileged process access to `/dev/diskN` at all — not even a read. That dialog is Apple's,
+  it names the device, and it lasts exactly as long as the mount. Images need no dialog.
 
 When the program is joined, three things become possible in order: a Developer ID signature with the
 restricted entitlement (turning the FSKit module back on), notarization and stapling of the existing

@@ -498,3 +498,29 @@ fn mkfs_reports_geometry_it_wrote() {
         "system records must all be readable"
     );
 }
+
+/// A device has no length of its own: `st_size` is 0 for every block device, so the only size that
+/// can be trusted is the one the volume writes about itself in sector 0 (F-604).
+#[test]
+fn a_device_declares_its_own_length() {
+    let fx = demo();
+    let first_sector = &fx.bytes[..512];
+
+    assert_eq!(
+        ferrite_core::blockdev::declared_length(first_sector).expect("a real boot sector"),
+        fx.bytes.len() as u64,
+        "the BPB's sector count times the sector size is the image's size"
+    );
+
+    // A disk that is not NTFS is refused by name, not guessed at.
+    let mut other = first_sector.to_vec();
+    other[3..11].copy_from_slice(b"NOTNTFS ");
+    let err = ferrite_core::blockdev::declared_length(&other).expect_err("not NTFS");
+    assert!(
+        err.to_string().contains("NTFS signature"),
+        "the refusal names what is missing: {err}"
+    );
+
+    // A truncated read is refused too: no size is better than a wrong one.
+    assert!(ferrite_core::blockdev::declared_length(&first_sector[..100]).is_err());
+}

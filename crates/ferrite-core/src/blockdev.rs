@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -54,6 +55,71 @@ impl FileDevice {
             writable: true,
         })
     }
+
+    /// Wrap a descriptor somebody else opened — the authorization path (F-604) hands us one.
+    pub fn from_file(file: File, writable: bool) -> Result<Self> {
+        let len = Self::length_of(&file)?;
+        Ok(Self {
+            file,
+            len,
+            writable,
+        })
+    }
+
+    /// Open an image *or* a raw disk device, read-only or read-write.
+    ///
+    /// A block device has no length in `stat`: `st_size` is 0, so the volume's own boot sector is
+    /// asked instead. The BPB's sector count is what NTFS itself believes the volume to be, which is
+    /// exactly the bound the engine should enforce, and it needs no privileged ioctl to read.
+    pub fn open_device(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
+        let path = path.as_ref();
+        let file = if writable {
+            OpenOptions::new().read(true).write(true).open(path)?
+        } else {
+            File::open(path)?
+        };
+        Self::from_file(file, writable)
+    }
+
+    fn length_of(file: &File) -> Result<u64> {
+        let meta = file.metadata()?;
+        if meta.file_type().is_block_device() || meta.len() == 0 {
+            return boot_sector_length(file);
+        }
+        Ok(meta.len())
+    }
+}
+
+/// Bytes the volume declares about itself, from the boot sector at offset 0.
+///
+/// `total_sectors × bytes_per_sector`; a boot sector that does not parse is not guessed at.
+fn boot_sector_length(file: &File) -> Result<u64> {
+    let mut boot = [0u8; 512];
+    let mut f = file;
+    f.seek(SeekFrom::Start(0))?;
+    f.read_exact(&mut boot)?;
+    declared_length(&boot)
+}
+
+/// The pure half of the above: what a 512-byte boot sector says the volume's size is.
+///
+/// A raw device answers `st_size == 0`, so this is the only size a device ever reports. Reading the
+/// volume's own declaration also means the engine bounds itself to what NTFS believes, not to what
+/// the partition table says.
+pub fn declared_length(boot: &[u8]) -> Result<u64> {
+    if boot.len() < 512 || &boot[3..11] != b"NTFS    " {
+        return Err(Error::InvalidArg(
+            "not an NTFS volume: no NTFS signature in the boot sector".into(),
+        ));
+    }
+    let bytes_per_sector = u16::from_le_bytes([boot[0x0B], boot[0x0C]]) as u64;
+    let total_sectors = u64::from_le_bytes(boot[0x28..0x30].try_into().unwrap_or_default());
+    if bytes_per_sector == 0 || total_sectors == 0 {
+        return Err(Error::InvalidArg(
+            "the boot sector declares a zero-size volume".into(),
+        ));
+    }
+    Ok(bytes_per_sector * total_sectors)
 }
 
 impl BlockDevice for FileDevice {

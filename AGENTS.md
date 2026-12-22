@@ -82,6 +82,14 @@ Two consequences for anyone touching this: the engine sees exactly one writer (t
 `Mutex<State>`), so do not add a second path that mutates a mounted volume; and anything that ends a
 session must go through `State::end_session`, because the protocol will not ask for it.
 
+A **raw disk** is a different problem: macOS denies `/dev/diskN` to every unprivileged process, reads
+included, so there is no "just open it" path. `open_device` in the CLI tries a plain open first and,
+only on `PermissionDenied`, asks Apple's `/usr/libexec/authopen` for that one path and receives the
+descriptor over a socketpair (ADR-0006). The receiving half lives in `ferrite-ffi` because
+`recvmsg` cannot be safe Rust; the engine never sees it. Consequences: never prompt for a path that
+failed for any other reason, never keep the descriptor after the mount ends, and never claim a device
+mount "needs no privilege" — it needs the user's, once, which is the point.
+
 ### 6.4 The CLI is tested through its own binary
 
 Every verb a user can type is reachable from `crates/ferrite-cli/scripts/
@@ -154,6 +162,7 @@ crates/
     src/mounts.rs         # saved per-volume mode, `ferrite mount`/`unmount`, the add/remove event log
   ferrite-nfs/            # loopback NFSv3 server (ADR-0005): xdr, rpc, handles, nfs, mount, server
   ferrite-ffi/            # C ABI (`frt_*`) exposing the VFS to Swift; no business logic (F-239)
+    src/device_open.rs    # `authopen` + SCM_RIGHTS: a device descriptor the user authorized (ADR-0006)
 apps/
   Ferrite/                # SwiftUI menu-bar + volume window (`make app`)
     Sources/VolumeModel.swift   # mount table + per-volume mode + eject — no SwiftUI, so it is testable

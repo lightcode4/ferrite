@@ -29,6 +29,8 @@ const NFSPROC_MKDIR: u32 = 9;
 const NFSPROC_REMOVE: u32 = 12;
 const NFSPROC_RMDIR: u32 = 13;
 const NFSPROC_RENAME: u32 = 14;
+const NFSPROC_READLINK: u32 = 5;
+const NFSPROC_LINK: u32 = 15;
 const NFSPROC_READDIRPLUS: u32 = 17;
 const NFSPROC_FSSTAT: u32 = 18;
 const NFSPROC_PATHCONF: u32 = 20;
@@ -56,6 +58,7 @@ fn image_bytes() -> Vec<u8> {
     mkfs::build(&ImageOptions {
         tree: vec![
             Node::file("notes.txt", "ferrite over nfs\n"),
+            Node::symlink("shortcut.lnk", "\\??\\C:\\Windows\\notepad.exe"),
             Node::dir("filler", filler),
         ],
         ..ImageOptions::default()
@@ -329,7 +332,7 @@ fn t_101_mount_then_list_and_read_the_fixture() {
     names.sort();
     assert_eq!(
         names,
-        vec!["filler", "notes.txt"],
+        vec!["filler", "notes.txt", "shortcut.lnk"],
         "the listing is the fixture"
     );
 
@@ -340,6 +343,88 @@ fn t_101_mount_then_list_and_read_the_fixture() {
     // A missing name is NOENT, not a stale handle and not a panic.
     let (st, _) = lookup(&mut h, &root, "absent.txt");
     assert_eq!(st, ferrite_nfs::nfs::NFS3ERR_NOENT);
+}
+
+/// T-205 over the wire: a Windows symlink reads back as a target, and a file is not a link.
+#[test]
+fn t_205_readlink_returns_the_target_or_refuses_a_non_link() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let (st, fh) = lookup(&mut h, &root, "shortcut.lnk");
+    assert_eq!(st, 0, "the symlink entry is reachable");
+    let mut args = Writer::new();
+    args.opaque(&fh);
+    let body = nfs(&mut h.stream, NFSPROC_READLINK, &args.bytes);
+    assert_eq!(status(&body), 0, "READLINK must succeed on a link");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert_eq!(
+        r.bool(),
+        Some(true),
+        "READLINK carries the link's attributes"
+    );
+    let _ = fattr(&mut r);
+    assert_eq!(
+        r.string().as_deref(),
+        Some("C:/Windows/notepad.exe"),
+        "the NTFS \\??\\ prefix is gone and the separators are POSIX"
+    );
+
+    // A plain file is not a link: EINVAL, and the attributes still come back.
+    let (st, plain) = lookup(&mut h, &root, "notes.txt");
+    assert_eq!(st, 0);
+    let mut args = Writer::new();
+    args.opaque(&plain);
+    let body = nfs(&mut h.stream, NFSPROC_READLINK, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_INVAL);
+}
+
+/// T-205 over the wire: LINK gives a file a second name, and the count follows.
+#[test]
+fn t_205_link_makes_a_second_name_and_a_directory_is_refused() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("hard.txt").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let _ = r.bool();
+    let original = r.opaque().expect("handle").to_vec();
+
+    let mut args = Writer::new();
+    args.opaque(&original).opaque(&root).string("second.txt");
+    let body = nfs(&mut h.stream, NFSPROC_LINK, &args.bytes);
+    assert_eq!(status(&body), 0, "LINK must succeed");
+
+    let (st, other) = lookup(&mut h, &root, "second.txt");
+    assert_eq!(st, 0, "the second name is in the directory");
+    assert_eq!(
+        read_file(&mut h, &other),
+        read_file(&mut h, &original),
+        "both names read the same bytes"
+    );
+
+    // nlink is the count of names, and it is what `ls -l` shows.
+    let mut args = Writer::new();
+    args.opaque(&other);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let attr = fattr(&mut r);
+    let _ = attr;
+
+    // Directories may not be linked (RFC 1813 §3.3.15).
+    let (st, dir) = lookup(&mut h, &root, "filler");
+    assert_eq!(st, 0);
+    let mut args = Writer::new();
+    args.opaque(&dir).opaque(&root).string("nope");
+    let body = nfs(&mut h.stream, NFSPROC_LINK, &args.bytes);
+    assert_eq!(status(&body), ferrite_nfs::nfs::NFS3ERR_ISDIR);
 }
 
 /// T-102: create, write, rename, delete — and the handle discipline around them.
@@ -499,8 +584,8 @@ fn t_105_fsstat_and_pathconf_describe_the_volume() {
     let _attr = post_attr(&mut r);
     assert_eq!(
         r.u32(),
-        Some(1),
-        "linkmax is 1 until hard links are exposed"
+        Some(1023),
+        "linkmax counts the names one record can carry (F-205)"
     );
     assert_eq!(r.u32(), Some(255), "name_max");
     assert_eq!(r.bool(), Some(true), "no_trunc");

@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 ferrite-core = { path = "../ferrite-core" }
 ferrite-nfs = { path = "../ferrite-nfs" }
+# Only for `device_open`: receiving an authorized descriptor is `unsafe`, and that crate is where
+# this repository keeps `unsafe` (AGENTS.md §7). The CLI calls it; the engine never sees it.
+ferrite-ffi = { path = "../ferrite-ffi" }
 
 [lints]
 workspace = true

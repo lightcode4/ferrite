@@ -16,11 +16,17 @@ cp ~/Downloads/thing.zip ~/mnt/data/
 ferrite umount ~/mnt/data
 ```
 
-On a Windows disk, pass the device — and read it first:
+On a Windows disk, pass the device (`diskutil list` names it). macOS keeps raw disks from every
+unprivileged process, so the first device mount asks for authorization in a **system dialog** — for
+that one disk, for that one mount. Nothing is installed, no daemon keeps running, and there is no
+`sudo` anywhere:
 
 ```sh
-ferrite mount /dev/disk4s1 --mode ro --at ~/mnt/windows
+ferrite mount /dev/disk4s1 --mode ro --at ~/mnt/windows   # look first
+ferrite mount /dev/disk4s1 --at ~/mnt/windows             # then write
 ```
+
+Images need no dialog at all.
 
 ## Install
 
