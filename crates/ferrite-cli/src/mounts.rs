@@ -329,10 +329,13 @@ pub fn unmount(dir: &Path, target: &str) -> Result<Event, String> {
         let _ = std::fs::write(stop, b"stop");
     }
     if let Some(pid) = entry.pid {
+        // `kill -0` says "No such process" on stderr when the server has already gone, which is the
+        // normal case; a routine unmount must not print that at the user.
         let alive = || -> bool {
             Command::new("/bin/kill")
                 .arg("-0")
                 .arg(pid.to_string())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
@@ -346,6 +349,7 @@ pub fn unmount(dir: &Path, target: &str) -> Result<Event, String> {
             let _ = Command::new("/bin/kill")
                 .arg("-9")
                 .arg(pid.to_string())
+                .stderr(std::process::Stdio::null())
                 .status();
         }
     }
