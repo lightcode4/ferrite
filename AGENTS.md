@@ -135,6 +135,7 @@ apps/
     Sources/VolumeModel.swift   # mount table + per-volume mode + eject — no SwiftUI, so it is testable
     Sources/FerriteApp.swift    # MenuBarExtra + volume list; renders the model, decides nothing
     Sources/LicensePolicy.swift # trial clock, Ed25519 key, and the rule that expiry blocks no I/O
+    Sources/UpdatePolicy.swift  # signed package, mounted-volume veto, resumable install journal
     Tests/main.swift            # `make appcheck`: the model against a fake source and a memory store
     Tests/License/main.swift    # `make licensecheck`: the licence decisions, with a minted key pair
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
@@ -209,6 +210,7 @@ make appcheck                         # the menu-bar state model, headless: moun
 make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
 make helpercheck                      # the privileged helper's request policy: shape, target, tokens (F-111)
 make licensecheck                     # trial clock + offline licence + "never blocks I/O" (F-112)
+make updatecheck                      # signed package, mounted-volume veto, resumable journal (F-113)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
 # `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
@@ -334,6 +336,10 @@ never says "clean" about a volume that still has findings.
   The signature on this machine is ad-hoc, an ad-hoc `MH_BUNDLE` carries no entitlements, and FSKit
   will not load a module without `com.apple.developer.fskit.fsmodule`. Say "builds and signs", never
   "mounts", until `e2e_mount` passes on a signed build.
+- **An update never lands under a mounted volume:** `UpdatePolicy.decide` is the only place that may
+  answer yes, and `mountedVolumes > 0` is a veto there, not a reminder in the updater. Installation is
+  a journal (`UpdateJournal`) whose states are each safe to be killed in and whose `resume` is
+  deterministic, so a relaunch finishes and a double launch cannot install twice.
 - **A licence never blocks a file:** `LicensePolicy` may refuse to *start* a new write after expiry
   and may ask, at most once a day and never while a copy is in flight. It may not touch reads, writes
   already in progress, or unmounting — those calls do not consult it at all. Any new licensing idea

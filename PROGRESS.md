@@ -33,6 +33,8 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 12 | F-604 installable helper daemon | blocked | needs a signed app bundle to register with `SMAppService` |
 | 13 | F-112 licence/trial policy (trial clock, offline key, never blocks I/O) | done | `make licensecheck` (32 checks) |
 | 14 | F-603 licence *install flow* in the app | blocked | needs a notarized app and a sales-side signing key |
+| 15 | F-113 update decision + resumable install journal | done | `make updatecheck` (24 checks) |
+| 16 | F-605 updater binary + notarized delivery | blocked | needs a Developer ID identity and a signed feed |
 
 ## Log
 
@@ -310,3 +312,33 @@ Decisions made without asking (recorded here as instructed):
 Verified: `make licensecheck` → 32 checks, all passed; `make app` still builds and signs with the new
 source; `spec-lint` → 83 declared, 83 pinned, 12 pending, 0 problems; `cargo fmt --all --check`
 clean; `cargo clippy --all-targets` 0 warnings.
+
+### 2026-12-22 — F-113 an update cannot be talked into installing itself (done)
+
+`apps/Ferrite/Sources/UpdatePolicy.swift` holds the three promises the product makes about updates,
+as decisions rather than habits. A package is `version + archive digest + Ed25519 signature`; the
+signature covers `ferrite-update|<version>|<digest>`, so neither can be swapped, the digest must be
+exactly 64 lowercase hex characters (one spelling, because we quote it back to the user), and another
+seller's key fails. Then the vetoes, in the order a person would want to hear them: **any mounted
+volume** blocks the install — a driver swapped under an in-flight copy is a corrupted file, so the
+updater waits — followed by a too-new macOS, a not-newer version, and a major-version jump.
+
+Installation is a journal: `staged → replaced → verifiedRunning → done`. Each `advance` is idempotent,
+a failed step stays put rather than skipping, resuming from any state reaches `done`, and two resumes
+of the same state give the same answer — so a relaunch finishes the job and a double launch cannot
+install twice. Volume toggles live in the app's defaults and are never part of what an update
+replaces.
+
+`make updatecheck` runs 24 checks, minting its own signing key.
+
+Decisions made without asking (recorded here as instructed):
+- The mounted-volume veto is checked **before** version arithmetic, so a user with a disk attached
+  reads "2 volumes are mounted" instead of a confusing "0.3.0 is not newer".
+- Major upgrades are refused by the automatic path on purpose. A 0.x → 1.0 is a reinstall decision by
+  a person, not something a background check should do while nobody is looking.
+- `UpdateVersion` is numeric-only. Prerelease tags and build metadata invite ordering arguments that
+  no filesystem driver needs; the release feed uses plain `major.minor.patch`.
+
+Verified: `make updatecheck` → 24 checks, all passed; `make app` still builds and signs; `spec-lint`
+→ 84 declared, 84 pinned, 12 pending, 0 problems; `cargo fmt --all --check` clean;
+`cargo clippy --all-targets` 0 warnings.

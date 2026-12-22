@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck
 
 all: spec test
 
@@ -134,6 +134,15 @@ licensecheck:
 		apps/Ferrite/Sources/LicensePolicy.swift apps/Ferrite/Tests/License/main.swift \
 		-o target/licensecheck/licensecheck
 	target/licensecheck/licensecheck
+
+# The update policy (F-113): a signed package, a veto while anything is mounted, and a journal that
+# resumes correctly after being killed at any step. Pure decisions, so it runs headlessly.
+updatecheck:
+	mkdir -p target/updatecheck
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		apps/Ferrite/Sources/UpdatePolicy.swift apps/Ferrite/Tests/Update/main.swift \
+		-o target/updatecheck/updatecheck
+	target/updatecheck/updatecheck
 
 clean:
 	$(CARGO) clean
