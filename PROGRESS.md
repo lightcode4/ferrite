@@ -31,6 +31,8 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 10 | F-110 menu-bar volume list, per-volume mode, eject (state model) | done | `make appcheck` (all checks passed); `make app` builds and signs |
 | 11 | F-111 privileged helper request policy (shape, target, single-use tokens) | done | `make helpercheck` (30 checks) |
 | 12 | F-604 installable helper daemon | blocked | needs a signed app bundle to register with `SMAppService` |
+| 13 | F-112 licence/trial policy (trial clock, offline key, never blocks I/O) | done | `make licensecheck` (32 checks) |
+| 14 | F-603 licence *install flow* in the app | blocked | needs a notarized app and a sales-side signing key |
 
 ## Log
 
@@ -277,3 +279,34 @@ Verified: `make helpercheck` → 30 checks, all passed; `make appcheck` → all 
 `make app` → built and signed; `make appex` → built, signature verified (entitlement warning as
 designed); `cargo clippy --all-targets` 0 warnings; `cargo fmt --all --check` clean; `spec-lint` →
 82 declared, 82 pinned, 12 pending, 0 problems.
+
+### 2026-12-22 — F-112 a licence never blocks a file (done)
+
+`apps/Ferrite/Sources/LicensePolicy.swift` is the licensing promise as a pure decision. The 14-day
+trial counts from first launch; the effective day is `max(today, lastSeenDay)`, so winding the clock
+back cannot restart it — the failure mode of every naive trial. A key is one pastable line,
+`FERRITE-<expiryDay>-<base64>`, and verification is Ed25519 over `product|expiryDay` against a
+public key compiled into the app: offline by construction, and tampering with either field (or using
+another seller's key) fails. A key that does not verify never falls back to "licensed" — it falls
+back to the trial, which is the only honest default.
+
+The load-bearing rule: `mayStartWrite` is consulted only when a *new* write begins. Reads, writes
+already in flight, and unmounting never ask the licence anything, and expiry's status line says so
+in those words. Prompting is `shouldPrompt(entitlement:copiesInFlight:alreadyShownToday:)` — never
+during a copy, at most once a day, never when licensed.
+
+`make licensecheck` runs 32 checks, minting its own key pair so both the accept and the reject paths
+are exercised without a secret on this machine.
+
+Decisions made without asking (recorded here as instructed):
+- Expiry is a **day**, not a timestamp. It removes time-zone and daylight-saving arguments from a
+  support conversation, and a day is the resolution a person actually cares about.
+- Ed25519 with the public key in the binary rather than a server check: the app must work on a plane,
+  and a licensing service that can be down is a filesystem that cannot write.
+- `lastSeenDay` lives in the same defaults domain as the trial start, and is written on every launch.
+  Removing both restarts the trial — unavoidable without an account, and cheaper for a user than the
+  alternative (a licence server in the I/O path).
+
+Verified: `make licensecheck` → 32 checks, all passed; `make app` still builds and signs with the new
+source; `spec-lint` → 83 declared, 83 pinned, 12 pending, 0 problems; `cargo fmt --all --check`
+clean; `cargo clippy --all-targets` 0 warnings.

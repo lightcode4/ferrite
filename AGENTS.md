@@ -134,7 +134,9 @@ apps/
   Ferrite/                # SwiftUI menu-bar + volume window (`make app`)
     Sources/VolumeModel.swift   # mount table + per-volume mode + eject — no SwiftUI, so it is testable
     Sources/FerriteApp.swift    # MenuBarExtra + volume list; renders the model, decides nothing
+    Sources/LicensePolicy.swift # trial clock, Ed25519 key, and the rule that expiry blocks no I/O
     Tests/main.swift            # `make appcheck`: the model against a fake source and a memory store
+    Tests/License/main.swift    # `make licensecheck`: the licence decisions, with a minted key pair
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
     Sources/              # FerriteExtension, FerriteFileSystem (probe/load), FerriteFSVolume
     Bridge/               # FerriteBridge.swift + main.swift (`make bridge-check`)
@@ -206,6 +208,7 @@ make appex                            # build + sign the FSKit extension bundle 
 make appcheck                         # the menu-bar state model, headless: mount table, mode, eject (F-110)
 make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
 make helpercheck                      # the privileged helper's request policy: shape, target, tokens (F-111)
+make licensecheck                     # trial clock + offline licence + "never blocks I/O" (F-112)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
 # `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
@@ -331,6 +334,11 @@ never says "clean" about a volume that still has findings.
   The signature on this machine is ad-hoc, an ad-hoc `MH_BUNDLE` carries no entitlements, and FSKit
   will not load a module without `com.apple.developer.fskit.fsmodule`. Say "builds and signs", never
   "mounts", until `e2e_mount` passes on a signed build.
+- **A licence never blocks a file:** `LicensePolicy` may refuse to *start* a new write after expiry
+  and may ask, at most once a day and never while a copy is in flight. It may not touch reads, writes
+  already in progress, or unmounting — those calls do not consult it at all. Any new licensing idea
+  lands as a case in `Entitlement` with a check in `make licensecheck`, never as a guard inside the
+  I/O path.
 - **Privilege is a decision function:** everything the root helper may do is decided by
   `HelperPolicy.decide`, before any `Process` exists. Requests are structured records; a value that
   would need escaping is refused instead of escaped; tokens are single-use, per-device and expiring.

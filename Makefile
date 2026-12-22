@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck
 
 all: spec test
 
@@ -125,6 +125,15 @@ helpercheck:
 		apps/FerriteHelper/Sources/HelperPolicy.swift apps/FerriteHelper/Tests/main.swift \
 		-o target/helpercheck/helpercheck
 	target/helpercheck/helpercheck
+
+# The licence policy (F-112): a trial clock, an offline Ed25519 licence, and the rule that neither
+# may ever block a read, an in-flight write or an unmount. Pure functions, so it runs headlessly.
+licensecheck:
+	mkdir -p target/licensecheck
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		apps/Ferrite/Sources/LicensePolicy.swift apps/Ferrite/Tests/License/main.swift \
+		-o target/licensecheck/licensecheck
+	target/licensecheck/licensecheck
 
 clean:
 	$(CARGO) clean
