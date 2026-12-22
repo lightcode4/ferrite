@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck
 
 all: spec test
 
@@ -116,6 +116,15 @@ app:
 	codesign --force --sign - --timestamp=none $(APP)
 	codesign --verify --strict $(APP)
 	@echo "app: $(APP) built and signed (ad-hoc; notarisation needs a Developer ID, F-602)"
+
+# The privileged helper's policy (F-111): pure functions, so the whole least-privilege argument is
+# checkable without root, XPC or a signature. Installing the daemon itself is F-604.
+helpercheck:
+	mkdir -p target/helpercheck
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		apps/FerriteHelper/Sources/HelperPolicy.swift apps/FerriteHelper/Tests/main.swift \
+		-o target/helpercheck/helpercheck
+	target/helpercheck/helpercheck
 
 clean:
 	$(CARGO) clean

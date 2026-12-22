@@ -140,7 +140,8 @@ apps/
     Bridge/               # FerriteBridge.swift + main.swift (`make bridge-check`)
     Resources/Info.plist  # the extension point, principal class, FSShortName
     FerriteFSModule.entitlements  # exactly one key: com.apple.developer.fskit.fsmodule
-  FerriteHelper/          # privileged helper (SMAppService daemon) for mount/format
+  FerriteHelper/          # privileged helper: `Sources/HelperPolicy.swift` decides every request
+                          # (F-111, `make helpercheck`); the XPC daemon shell installs as F-604
 tests/
   fixtures/               # fixture generator inputs + manifest (images are generated, not committed)
   gate/                   # release-machine half of the no-kext gate (kmutil/csrutil before vs after)
@@ -204,6 +205,7 @@ cargo xtask fixture                   # build NTFS test images (requires `mkntfs
 make appex                            # build + sign the FSKit extension bundle (F-109, needs Xcode)
 make appcheck                         # the menu-bar state model, headless: mount table, mode, eject (F-110)
 make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
+make helpercheck                      # the privileged helper's request policy: shape, target, tokens (F-111)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
 # `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
@@ -329,6 +331,11 @@ never says "clean" about a volume that still has findings.
   The signature on this machine is ad-hoc, an ad-hoc `MH_BUNDLE` carries no entitlements, and FSKit
   will not load a module without `com.apple.developer.fskit.fsmodule`. Say "builds and signs", never
   "mounts", until `e2e_mount` passes on a signed build.
+- **Privilege is a decision function:** everything the root helper may do is decided by
+  `HelperPolicy.decide`, before any `Process` exists. Requests are structured records; a value that
+  would need escaping is refused instead of escaped; tokens are single-use, per-device and expiring.
+  If a new privileged verb is ever added, it lands with a case in `HelperVerb`, a rule in the policy
+  and a check in `make helpercheck` — never as an ad-hoc `Process` call inside the daemon.
 - **The app decides nothing:** `VolumeModel` owns every judgement (which rows exist, what the
   next-mount mode is, whether an eject failed and why); `FerriteApp.swift` only renders it. That is
   what lets `make appcheck` run the whole state machine with no window server — and it is why a UI

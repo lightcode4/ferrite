@@ -122,6 +122,7 @@ architecture does not preclude it.
 | F-602 | Notarized + App Store-ready packaging | Signed Developer ID build that notarizes cleanly, and an App Store configuration of the same FSModule. | P0 | Parity |
 | F-603 | Licensing and trial | 14-day full trial, offline-tolerant license check, no nag during file operations. | P1 | Parity |
 | F-604 | Authorized privileged helper | A `SMAppService` daemon performs mount/format after explicit user authorization; the app itself never runs as root. | P0 | Parity on capability; better on least privilege |
+| F-111 | The privileged helper cannot be talked into anything else | A helper request is a structured record, never a command line: shell metacharacters and whitespace in a device or path are refused rather than escaped, devices must be `/dev/diskN` (or a slice), mount points must be absolute, non-`/` and outside `/System`, `format` must name `ntfs`, and every request needs an unexpired, single-use token for that exact device — otherwise `EPERM` and nothing runs. A refusal never burns the token. Checked headlessly (`make helpercheck`). | P0 | Better: the least-privilege claim is a decision function with tests, not a comment above a `Process` |
 | F-605 | Signed auto-update | Updates are signature-verified before install and never interrupt a mounted volume. | P1 | Parity |
 
 ---

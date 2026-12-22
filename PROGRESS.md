@@ -29,6 +29,8 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 8 | F-602, F-604, F-605 (notarize, helper, update) | blocked | need a Developer ID identity and a clean VM |
 | 9 | F-603 (licensing/trial) | blocked | needs a notarized app; the app target itself now exists |
 | 10 | F-110 menu-bar volume list, per-volume mode, eject (state model) | done | `make appcheck` (all checks passed); `make app` builds and signs |
+| 11 | F-111 privileged helper request policy (shape, target, single-use tokens) | done | `make helpercheck` (30 checks) |
+| 12 | F-604 installable helper daemon | blocked | needs a signed app bundle to register with `SMAppService` |
 
 ## Log
 
@@ -236,3 +238,42 @@ Part 3 continues, and the remaining work is now measurable rather than blocked i
 
 The two things that do not need Apple are the helper's least-privilege proof (its request format is
 ours) and the diagnostic/log surfaces the support flow uses. Both are next in line.
+
+### 2026-12-22 — F-111 privilege, decided before anything privileged (done)
+
+The helper exists so the app never runs as root, which makes its input surface the whole security
+story. `apps/FerriteHelper/Sources/HelperPolicy.swift` is that story as a pure function, with no XPC,
+no root and no disk: `HelperPolicy.decide(request, ledger:)` answers `allow` or `deny(code, reason)`.
+
+Three layers, applied in order. **Shape:** a request is a structured record; a device, path or
+filesystem containing `; | & \` $ > < ' " * ?`, whitespace or a newline is refused with `EINVAL`
+rather than escaped — a value we would have to escape is a value we do not accept. **Target:**
+`/dev/disk4`, `/dev/disk4s1`, `/dev/disk10s12` and nothing else (no `/tmp/x`, no `/etc/passwd`, no
+bare `disk4s1`); mount points must be absolute, non-empty, not `/`, not under `/System`, and for
+`unmount` must actually exist (`ENOENT`); `format` must name `ntfs` — the only verb that writes
+bytes is the strictest. **Authorization:** the app issues tokens, each bound to one device,
+single-use, expiring (60 s default); missing, unknown, reused, expired or wrong-device is `EPERM`.
+
+Two details that are easy to get wrong and are tested: a token is spent only when the request is
+otherwise valid, so a validation refusal does not lock the user out of the legitimate retry; and a
+token for `disk4s1` cannot be presented for `disk5s1`, because the token names the device.
+
+`make helpercheck` runs 30 checks with no root, no XPC and no signature. What it deliberately does
+**not** claim: that the helper installs. `F-604` stays pending — its gate is a signed
+`SMAppService` daemon performing a real mount on a clean machine, and that needs the identity we do
+not have.
+
+Decisions made without asking (recorded here as instructed):
+- The daemon shell is not written yet. An XPC listener that cannot be registered, launched or
+  reached is untestable code, and untestable privileged code is exactly what this project refuses to
+  grow. The policy — the part with security content — is done and tested; the shell lands with the
+  signed bundle.
+- `eject` needs a token but no mount point: it does not write to the volume, but releasing a device
+  the user did not ask to release is still an action that needs authorization.
+- Tokens live in memory, not on disk. Across a helper restart they are gone, which is the safe
+  failure: the app re-authorizes.
+
+Verified: `make helpercheck` → 30 checks, all passed; `make appcheck` → all checks passed;
+`make app` → built and signed; `make appex` → built, signature verified (entitlement warning as
+designed); `cargo clippy --all-targets` 0 warnings; `cargo fmt --all --check` clean; `spec-lint` →
+82 declared, 82 pinned, 12 pending, 0 problems.
