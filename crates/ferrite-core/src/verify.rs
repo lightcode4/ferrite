@@ -579,7 +579,9 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
             format!("$LogFile is non-empty ({} bytes)", info.logfile_size),
         ));
     }
-    if info.dirty {
+    // A live writable handle sets the dirty bit on itself (F-402); flagging that would be
+    // reporting our own session as a crash. Only a third-party read sees it as unfinished work.
+    if info.dirty && vol.wal().is_none() {
         out.push(Finding::new(
             JOURNAL_DIRTY,
             Class::Journal,

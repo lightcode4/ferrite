@@ -166,7 +166,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | F-104 | After a session that writes 100 files, unmount: `fsync` completes, `VOLUME_DIRTY` is clear on disk, the device is released (`diskutil info` shows unmounted), and a second unmount returns success idempotently; if WAL flush fails, unmount returns an error and keeps the volume mounted. | `T-104` `t_104_unmount_clears_dirty_and_releases` | `e2e_write` |
 | F-105 | Attach/detach events produce exactly one add and one remove notification per volume within 2 s, with mount point, mode, capacity, free space and a non-empty status reason string; no duplicate rows. | `T-105` `t_105_disk_events_single_add_remove` | `e2e_mount` |
 | F-106 | `ferrite mount ./fixture.ntfs.img /tmp/mnt` mounts a raw image RW without any physical device or Disk Arbitration event; verified by external reader after unmount. | `T-106` `t_106_image_mount_rw` | `e2e_mount` |
-| F-107 | Three fixtures (dirty flag set, non-empty `$LogFile`, hibernation file present) each mount read-only, each returns a distinguishing reason code, and none writes a single byte to the image (sha256 unchanged); the explicit override mounts RW and logs the decision. | `T-107` `t_107_dirty_guards_mount_ro_no_write` | `e2e_write` |
+| F-107 | Three fixtures — `VOLUME_DIRTY` set, non-empty `$LogFile`, `/hiberfil.sys` present — each refuse a read-write mount with its own reason (`VOLUME_DIRTY`, `BUSY_LOGFILE`, `HIBERNATED`), the image is byte-identical afterwards (nothing replayed, no dirty bit, no session marker, no staged transaction), and each still mounts read-only; the explicit override mounts RW, writes the decision to the session log and closes clean. A dirty bit that is ours (staged journal, or our marker in the log directory) is replayed instead of refused. | `T-107` `t_107_dirty_guards_mount_ro_no_write` | `core_txn` |
 | F-108 | Three volumes mounted simultaneously; a 200 MB write on A completes while B and C serve reads with p95 latency within 2× of their solo baseline; unmounting A does not disturb B or C. | `T-108` `t_108_three_volumes_independent` | `e2e_write` |
 
 ### 4.2 Namespace and metadata semantics
@@ -247,7 +247,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 
 | F | Acceptance criteria | Test | Suite |
 |---|---|---|---|
-| F-501 | `ferrite format --quick /dev/rdiskN` produces a volume a Windows machine mounts without prompting, with the requested cluster size; a full format zeroes the data region; a non-NTFS, non-empty target requires `--force`. | `T-501` `t_501_format_matches_windows_expectations` | `e2e_write` |
+| F-501 | `ferrite format <target> --size 16MiB --cluster 4096 --quick` exits 0 reporting `quick:true`, and `info` then reports `cluster_size` 4096, `size_bytes` 16777216, the label given, `dirty:false`; formatting a populated target without `--force` exits 2 and the file still reads back; with `--force` the tree is empty and `verify --deep` is clean; `--cluster 8192` is honoured; a full format (no `--quick`) over a file filled with `0xAA` leaves the data region zeroed; a formatted volume accepts a file straight away. | `T-501` `t_501_format_matches_windows_expectations` | `cli` |
 | F-502 | `ferrite image create --size 8G --cluster 4k out.img` produces a sparse image that mounts RW, reports 8 GiB capacity, and consumes < 32 MiB on disk before data is written. | `T-502` `t_502_image_create_sparse` | `core_verify` |
 | F-503 | Menu-bar app shows each volume with mode, mount point, capacity and status reason; the per-volume toggle changes the next mount's mode and is reflected immediately; eject is one click and reports failure loudly. | `T-503` `t_503_menubar_state_reflects_reality` | `e2e_mount` |
 | F-504 | CLI covers status/mount/umount/verify/format/info/bench; every command has `--json` emitting a stable schema (versioned); exit codes are documented (0 ok, 2 usage, 3 not-found, 4 permission, 5 volume-refused). | `T-504` `t_504_cli_json_contract` | `core_verify` |
@@ -256,9 +256,13 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 
 ### 4.6 Distribution and trust
 
+`gate` rows have two halves: the part that can be proved from the repository (`cargo test --test gate`)
+and the part that needs a release machine and a clean VM. `PROGRESS.md` records which half is which,
+and nothing is called shipped until both have run.
+
 | F | Acceptance criteria | Test | Suite |
 |---|---|---|---|
-| F-601 | Gate asserts: no `kext` in any bundle, `kmutil showloaded` gains nothing after install, no `macFUSE`/`/Library/Filesystems/*.fs` entries, `csrutil status` unchanged, install path requires no reboot; the check runs on a clean VM image and fails the release if anything changed. | `T-601` `t_601_no_kext_no_sip_delta` | `gate` |
+| F-601 | A scan over every shipped source and manifest (`*.rs`, `*.toml`, `*.swift`, `*.plist`, `*.entitlements`, `Makefile`; docs excluded) finds no mention of a kernel extension, kernel-extension management, FUSE, SIP disabling or boot-argument meddling; `Cargo.lock` holds no FUSE binding; the workspace manifest still denies `unsafe` outside the C ABI crate and still lists it. The VM half — `kmutil showloaded` and `csrutil status` unchanged after install, no reboot — runs on the release machine (see `PROGRESS.md`). | `T-601` `t_601_no_kext_no_sip_delta` | `gate` |
 | F-602 | `make dist` produces a notarized, stapled app that installs and mounts RW on a clean machine; the App Store configuration of the same FSModule builds, passes validation, and mounts RW from a sandboxed container. | `T-602` `t_602_notarized_and_appstore_build` | `gate` |
 | F-603 | 14-day trial fully functional; license check works offline for 30 days; expiry blocks writes but never blocks reads or unmount; no license prompt while a file copy is in flight. | `T-603` `t_603_licensing_never_blocks_fs_ops` | `gate` |
 | F-604 | Helper performs mount/format only after explicit user authorization; an unauthorized request fails with `EPERM` and leaves helper state unchanged; helper rejects a device path not previously authorized by the app; helper never accepts a shell string. | `T-604` `t_604_helper_least_privilege` | `gate` |

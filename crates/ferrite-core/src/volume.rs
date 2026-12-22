@@ -34,12 +34,49 @@ pub struct VolumeInfo {
     pub free_bytes: u64,
 }
 
+/// Why a mount was refused read-write (F-107). Each hazard gets its own code, because "the
+/// volume is dirty" and "Windows is asleep inside it" need different answers from the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `$LogFile` holds a transaction only Windows can replay (F-403).
+    BusyLogFile,
+    /// `VOLUME_DIRTY` was set by a session that did not finish.
+    Dirty,
+    /// The root holds a hibernation file: a sleeping Windows session owns these clusters.
+    Hibernated,
+}
+
+impl Refusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::BusyLogFile => "BUSY_LOGFILE",
+            Refusal::Dirty => "VOLUME_DIRTY",
+            Refusal::Hibernated => "HIBERNATED",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Refusal::BusyLogFile => {
+                "$LogFile is non-empty: a Windows session must replay it before we write"
+            }
+            Refusal::Dirty => "VOLUME_DIRTY is set and no journal of ours explains it",
+            Refusal::Hibernated => {
+                "/hiberfil.sys is present: a sleeping Windows session owns these clusters"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WritePolicy {
     /// Mount RW even though `$LogFile` has content that only Windows can replay.
     pub allow_busy_logfile: bool,
     /// Mount RW even though `VOLUME_DIRTY` was already set on arrival.
     pub allow_dirty: bool,
+    /// Mount RW even though `/hiberfil.sys` says a Windows session is sleeping in the image
+    /// (F-107). Writing under a hibernation file corrupts both sessions at once.
+    pub allow_hibernated: bool,
     /// Rewrite a compressed file uncompressed when it is written to. Off by default: a silent
     /// decompression is a silent format change, and F-304 says the caller has to ask for it.
     pub decompress_on_write: bool,
@@ -58,6 +95,8 @@ pub struct Volume {
     policy: WritePolicy,
     /// Sticky fail-stop state (INV-5). Once set, every write returns EIO with this code.
     fault: std::sync::Mutex<Option<(&'static str, String)>>,
+    /// Whether this session has already set `VOLUME_DIRTY` (F-402).
+    dirty_marked: std::sync::atomic::AtomicBool,
     /// Serialises mutations against every other reader and writer (F-308). A commit touches
     /// several regions; without this a reader could see the new record with the old clusters.
     gate: Gate,
@@ -133,9 +172,16 @@ impl Volume {
         Self::open_rw_with_policy(dev, wal, WritePolicy::default())
     }
 
-    /// Open for writing under an explicit policy. A non-empty `$LogFile` means Windows did not
-    /// finish a transaction; we refuse rather than guess, unless the caller says otherwise
-    /// (F-403). Mounting RW also marks the volume dirty for this session's lifetime.
+    /// Open for writing under an explicit policy.
+    ///
+    /// The order matters more than the code (F-107): every hazard is decided from a read-only
+    /// probe, so a refused mount has written nothing at all — no replay, no dirty bit, not one
+    /// byte. Only after the volume passes does the sidecar log replay (F-404) and the handle
+    /// become writable.
+    ///
+    /// A non-empty `$LogFile` means Windows did not finish a transaction (F-403); we refuse
+    /// rather than guess. `VOLUME_DIRTY` with no journal of ours is somebody else's unfinished
+    /// session; with one of ours pending it is our own crash, which replay repairs.
     pub fn open_rw_with_policy(
         dev: Arc<dyn BlockDevice>,
         wal: Arc<crate::txn::Wal>,
@@ -144,18 +190,54 @@ impl Volume {
         if !dev.is_writable() {
             return Err(Error::ReadOnly);
         }
+
+        let probe = Self::open_inner(dev.clone(), None, policy.clone())?;
+        let info = probe.info()?;
+        let hibernated = probe.lookup("/hiberfil.sys").is_ok();
+        drop(probe);
+
+        if info.logfile_size > 0 && !policy.allow_busy_logfile {
+            return Err(Error::Refused(Refusal::BusyLogFile.detail()));
+        }
+
+        // A dirty bit is only repairable when it is ours: either a transaction of ours is
+        // still staged, or our marker in the log directory says a session of ours mounted here
+        // and never closed. Otherwise the bit belongs to a session we cannot see, and writing
+        // over it would be guessing.
+        let our_journal = wal.pending().unwrap_or(0) > 0;
+        let ours = our_journal || wal.mounted();
+        if info.dirty && !policy.allow_dirty && !ours {
+            return Err(Error::Refused(Refusal::Dirty.detail()));
+        }
+
+        if hibernated && !policy.allow_hibernated {
+            return Err(Error::Refused(Refusal::Hibernated.detail()));
+        }
+
         let vol = Self::open_inner(dev, Some(wal), policy.clone())?;
-        let info = vol.info()?;
+        // Announce the session (F-107/F-402): the marker makes the dirty bit, once the first
+        // write sets it, explainable as ours. It lives in the log directory, so it costs the
+        // image nothing.
+        vol.wal
+            .as_ref()
+            .expect("writable handle has a log")
+            .mark_mounted()?;
+        if info.dirty {
+            vol.dirty_marked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if info.logfile_size > 0 {
-            if !policy.allow_busy_logfile {
-                return Err(Error::Refused(
-                    "$LogFile is non-empty: a Windows session must replay it before we write",
-                ));
-            }
             vol.log_session("mount: logfile override accepted, $LogFile left untouched")?;
         }
-        if policy.allow_dirty {
-            vol.log_session("mount: dirty-flag override accepted")?;
+        if info.dirty {
+            if our_journal {
+                vol.log_session("mount: dirty with our own pending journal, replayed")?;
+            } else {
+                vol.log_session("mount: dirty-flag override accepted")?;
+            }
+        }
+        if hibernated {
+            vol.log_session("mount: hibernation override accepted")?;
         }
         Ok(vol)
     }
@@ -239,6 +321,7 @@ impl Volume {
             wal,
             policy,
             fault: std::sync::Mutex::new(None),
+            dirty_marked: std::sync::atomic::AtomicBool::new(false),
             gate: Gate::new(),
         })
     }
@@ -314,6 +397,36 @@ impl Volume {
         self.wal.as_ref()
     }
 
+    /// Fold the dirty bit into the transaction that is about to commit this session's first
+    /// mutation (F-402). Riding along means the announcement costs no extra barrier and rolls
+    /// back with the write it announces: either both landed or neither did.
+    pub(crate) fn stage_dirty(&self, txn: &mut crate::txn::Txn<'_>) -> Result<()> {
+        if self
+            .dirty_marked
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let (dev_off, mut raw) = self.mft().read_record_raw(3)?;
+        crate::mft::Record::unfix(&mut raw, self.sector_size)?;
+        let value_off = resident_value_offset(&raw, ATTR_VOLUME_INFORMATION)
+            .ok_or(Error::Corrupt("$Volume has no $VOLUME_INFORMATION"))?;
+        if value_off + 6 > raw.len() {
+            return Err(Error::Corrupt("$VOLUME_INFORMATION value truncated"));
+        }
+        let mut flags = u16::from_le_bytes([raw[value_off + 4], raw[value_off + 5]]);
+        if flags & 0x0001 != 0 {
+            return Ok(());
+        }
+        flags |= 0x0001;
+        raw[value_off + 4..value_off + 6].copy_from_slice(&flags.to_le_bytes());
+        crate::mft::Record::refix(&mut raw, self.sector_size)?;
+        txn.write(dev_off, &raw)?;
+        let moff = self.mft_mirror_offset() + 3 * self.record_size as u64;
+        txn.write(moff, &raw)?;
+        Ok(())
+    }
+
     /// Set or clear `VOLUME_DIRTY` in `$Volume` (records 3), through the WAL (F-402).
     ///
     /// Windows and every other NTFS reader interpret this bit the same way, so a crash that
@@ -343,13 +456,20 @@ impl Volume {
 
         let mut txn = wal.begin(self.dev.as_ref());
         txn.write(dev_off, &raw)?;
+        // `$Volume` (record 3) is mirrored verbatim in `$MFTMirr`; a flag change that skips the
+        // copy leaves a volume whose two halves disagree (F-229/F-402).
+        let moff = self.mft_mirror_offset() + 3 * self.record_size as u64;
+        txn.write(moff, &raw)?;
         txn.commit()
     }
 
     /// Clean-unmount sequence: clear the dirty flag, then release the handle.
     pub fn close_clean(self) -> Result<()> {
-        if self.wal.is_some() {
+        if let Some(wal) = &self.wal {
             self.set_dirty(false)?;
+            // Only after the bit is clear may the marker go: a crash between the two leaves a
+            // clean volume with a stale marker, which costs one needless replay, not correctness.
+            wal.mark_closed()?;
         }
         Ok(())
     }
@@ -678,7 +798,11 @@ impl Volume {
                     i.logfile_size
                 ),
             )),
-            Ok(i) if i.dirty => findings.push((0x3002, "volume dirty flag is set".to_string())),
+            // Our own writable session sets the bit (F-402); only a read-only look at it is a
+            // finding about unfinished work.
+            Ok(i) if i.dirty && self.wal.is_none() => {
+                findings.push((0x3002, "volume dirty flag is set".to_string()))
+            }
             Err(e) => findings.push((0x3003, format!("$Volume unreadable: {e}"))),
             _ => {}
         }

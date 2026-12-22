@@ -140,6 +140,61 @@ impl Wal {
         Ok(())
     }
 
+    fn mounted_path(&self) -> PathBuf {
+        self.dir.join("mounted")
+    }
+
+    /// Announce that a session owns this volume's dirty bit (F-107/F-402). Written and `fsync`ed
+    /// before the bit itself, so a bit found on disk is never unexplained by a marker: either the
+    /// marker says the session was ours, or the bit is somebody else's and we refuse.
+    pub fn mark_mounted(&self) -> Result<()> {
+        if self.mounted() {
+            return Ok(());
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(self.mounted_path())?;
+        f.write_all(b"mounted\n")?;
+        f.sync_all()?;
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Did a session of ours mount this volume? Reading it writes nothing.
+    pub fn mounted(&self) -> bool {
+        self.mounted_path().exists()
+    }
+
+    /// The session ended cleanly: nothing of ours is outstanding any more.
+    pub fn mark_closed(&self) -> Result<()> {
+        let _ = fs::remove_file(self.mounted_path());
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Transactions staged but never marked committed: what a crash leaves behind. Reading
+    /// this must not write (F-107), so it only looks at the files already on disk.
+    pub fn pending(&self) -> Result<usize> {
+        let mut pending = 0;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_suffix(".wal") {
+                let ok = self.dir.join(format!("{stem}.ok"));
+                if !ok.exists() {
+                    pending += 1;
+                }
+            }
+        }
+        Ok(pending)
+    }
+
     /// Append a decision-log line next to the log (F-503/F-505). Line-oriented, append-only,
     /// `fsync`ed: an override that is not durable is not an audit trail.
     pub fn log(&self, event: &str) -> Result<()> {

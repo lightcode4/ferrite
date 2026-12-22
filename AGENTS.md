@@ -43,6 +43,20 @@ finding no LCN. The same rule runs the other way (F-232): a cluster this write c
 left holding only zeros is freed and turned back into a hole (`sparsify_at` then `coalesce`), so
 "write zeros" never quietly keeps paying for space it no longer needs.
 
+### 6.2e A refusal is decided before the first byte
+
+Every read-write mount answers three questions from a read-only probe — is `$LogFile` busy, is
+`VOLUME_DIRTY` set, is there a hibernation file — and refuses with `Refusal::code()`
+(`BUSY_LOGFILE`, `VOLUME_DIRTY`, `HIBERNATED`) before replaying anything, before setting the dirty
+bit, before writing the session marker (F-107). A refused mount must leave the image byte-identical;
+that is what makes "mount it read-only and look" a safe default for a stranger's disk.
+
+A dirty bit is only repairable when it is ours: a staged journal (`Wal::pending`) or our `mounted`
+marker in the log directory. Anything else belongs to a session we cannot see, so it is refused
+unless the caller opts in. The dirty bit itself is written *inside* the first mutation's own
+transaction (`Volume::stage_dirty`) — never as a separate barrier — so a crash either keeps the bit
+and the write or neither.
+
 ### 6.3 Host directories are copied literally
 
 `host::tree_from_dir` and `host::export` (F-226, F-227) move data between a real directory and an
@@ -155,6 +169,7 @@ cargo run -p ferrite-cli -- ls      <image> [dir] [-R] [--depth N] [-l] [--json]
 cargo run -p ferrite-cli -- cat     <image> <path>
 cargo run -p ferrite-cli -- verify  <image> [--deep]   # all commands accept --json
 cargo run -p ferrite-cli -- repair  <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror]
+cargo run -p ferrite-cli -- format  <target> --size 16MiB --cluster 4096 [--quick] [--force]  # F-501
 cargo run -p ferrite-cli -- image create <out> --from DIR   # a real directory into an image
 cargo run -p ferrite-cli -- export <image> <dest>          # and back out again
 cargo run -p ferrite-cli -- mkdir   <image> <path> [--wal DIR]

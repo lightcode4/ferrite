@@ -30,4 +30,4 @@ pub mod write;
 pub mod mkfs;
 
 pub use error::{Error, Result};
-pub use volume::{Volume, VolumeInfo};
+pub use volume::{Refusal, Volume, VolumeInfo, WritePolicy};

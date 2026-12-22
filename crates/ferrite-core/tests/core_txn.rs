@@ -118,10 +118,14 @@ fn t_401_all_metadata_goes_through_wal() {
         after, original,
         "commit must change exactly the record it staged"
     );
-    assert_eq!(
-        std::fs::read_dir(&dir).expect("list wal").count(),
-        0,
-        "a committed transaction leaves no log behind",
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .expect("list wal")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".wal") || n.ends_with(".ok"))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "a committed transaction leaves no log behind, found {left:?}",
     );
 
     // (c) structural: the raw write API is only reachable from the log and the builder.
@@ -603,9 +607,11 @@ fn t_306_durability_barriers() {
             vol.read_file("durable.bin").expect("read"),
             b"first version"
         );
+        let findings = verify::verify_deep(&vol);
         assert!(
-            verify::verify_deep(&vol).is_empty(),
-            "a synced volume must verify clean"
+            !findings.iter().any(verify::is_blocking),
+            "a synced volume must verify structurally clean (the dirty bit after a power cut is \
+             the point, and is not structural damage): {findings:?}"
         );
     }
 
@@ -614,7 +620,17 @@ fn t_306_durability_barriers() {
     let dev2 = Arc::new(VolatileDevice::new(after_fsync.clone()));
     dev2.set_syncing(false);
     let wal2 = Arc::new(Wal::open(wal_dir("durable-3")).expect("wal"));
-    let vol2 = Volume::open_rw(dev2.clone(), wal2.clone()).expect("open rw");
+    // The volume was left dirty by the power cut above, with no marker of ours in this fresh log
+    // directory: mounting it again is an explicit override, not an accident (F-107).
+    let vol2 = Volume::open_rw_with_policy(
+        dev2.clone(),
+        wal2.clone(),
+        ferrite_core::volume::WritePolicy {
+            allow_dirty: true,
+            ..Default::default()
+        },
+    )
+    .expect("open rw under override");
     let w3 = Writer::new(&vol2);
     w3.append("durable.bin", b" lost update")
         .expect("append onto volatile cache");
@@ -626,9 +642,10 @@ fn t_306_durability_barriers() {
         content, b"first version",
         "an unsynced write must not appear"
     );
+    let lost = verify::verify_deep(&vol3);
     assert!(
-        verify::verify_deep(&vol3).is_empty(),
-        "a volume that lost an unflushed write must still be structurally sound"
+        !lost.iter().any(verify::is_blocking),
+        "a volume that lost an unflushed write must still be structurally sound: {lost:?}"
     );
     vol.close_clean().expect("clean unmount");
     vol2.close_clean().expect("clean unmount");
@@ -698,5 +715,132 @@ fn t_408_fail_stop_readonly() {
     assert_eq!(
         vol.info().expect("info").label.as_deref(),
         Some("FerriteTest")
+    );
+}
+
+/// A cheap order-sensitive digest, so "not one byte changed" is asserted without pulling in a
+/// hashing crate.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    }) ^ bytes.len() as u64
+}
+
+/// T-107: each hazard mounts read-only with its own reason code, a refused mount writes nothing
+/// at all, and the explicit override mounts RW and records the decision.
+#[test]
+fn t_107_dirty_guards_mount_ro_no_write() {
+    use ferrite_core::mkfs::Node;
+    use ferrite_core::volume::Refusal;
+
+    // Three volumes, one hazard each.
+    let dirty_img = mkfs::build(&ImageOptions {
+        dirty: true,
+        ..ImageOptions::default()
+    })
+    .expect("dirty fixture");
+
+    let busy_img = mkfs::build(&ImageOptions {
+        busy_logfile: true,
+        ..ImageOptions::default()
+    })
+    .expect("busy-logfile fixture");
+
+    let hibernated_img = mkfs::build(&ImageOptions {
+        tree: vec![Node::file("hiberfil.sys", "a sleeping Windows session")],
+        ..ImageOptions::default()
+    })
+    .expect("hibernation fixture");
+
+    let cases = [
+        ("dirty", &dirty_img, Refusal::Dirty),
+        ("busy", &busy_img, Refusal::BusyLogFile),
+        ("hibernated", &hibernated_img, Refusal::Hibernated),
+    ];
+
+    let mut messages: Vec<String> = Vec::new();
+    for (tag, img, reason) in &cases {
+        let before = digest(img);
+        let dev = Arc::new(MemDevice::new((*img).clone()));
+        let wal = Arc::new(Wal::open(wal_dir(&format!("t107-{tag}"))).expect("wal"));
+
+        let err = Volume::open_rw(dev.clone(), wal.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: a hazard must not mount read-write"));
+        let text = err.to_string();
+        assert!(
+            text.contains(reason.detail()),
+            "{tag}: refusal must name its hazard ({:?}), got {text}",
+            reason.code(),
+        );
+        messages.push(text);
+
+        // Nothing was written: not a replay, not a dirty bit, not the session marker.
+        assert_eq!(
+            digest(&dev.snapshot()),
+            before,
+            "{tag}: a refused mount must not touch the image",
+        );
+        assert!(
+            !wal.mounted(),
+            "{tag}: a refused mount must not claim the volume"
+        );
+        assert_eq!(
+            wal.pending().expect("pending"),
+            0,
+            "{tag}: a refused mount stages no transaction"
+        );
+
+        // Read-only still works: the hazard blocks writing, never reading.
+        let ro = Volume::open(dev.clone()).expect("read-only mount");
+        assert!(
+            !ro.list("").expect("list").is_empty(),
+            "{tag}: reading still works"
+        );
+        assert!(matches!(ro.set_dirty(true), Err(Error::ReadOnly)), "{tag}");
+    }
+
+    messages.sort();
+    messages.dedup();
+    assert_eq!(
+        messages.len(),
+        3,
+        "each hazard gets its own reason: {messages:?}"
+    );
+
+    // The override mounts RW, says so in the session log, and the session is real.
+    let dev = Arc::new(MemDevice::new(dirty_img.clone()));
+    let wal = Arc::new(Wal::open(wal_dir("t107-override")).expect("wal"));
+    let vol = Volume::open_rw_with_policy(
+        dev.clone(),
+        wal.clone(),
+        WritePolicy {
+            allow_dirty: true,
+            ..Default::default()
+        },
+    )
+    .expect("override mounts");
+    {
+        use ferrite_core::write::Writer;
+        Writer::new(&vol)
+            .create_file("", "after-override.txt", b"written under protest")
+            .expect("write under override");
+    }
+    let log = wal.session_log().expect("session log");
+    assert!(
+        log.iter()
+            .any(|l| l.contains("dirty-flag override accepted")),
+        "the override must be logged: {log:?}"
+    );
+    vol.close_clean().expect("clean unmount");
+
+    let after = Volume::open(Arc::new(MemDevice::new(dev.snapshot()))).expect("reopen");
+    assert!(
+        !after.info().expect("info").dirty,
+        "clean close clears the bit"
+    );
+    assert_eq!(
+        after.read_file("after-override.txt").expect("read"),
+        b"written under protest"
     );
 }

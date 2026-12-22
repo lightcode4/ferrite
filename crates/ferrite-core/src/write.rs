@@ -1231,6 +1231,10 @@ impl<'a> Writer<'a> {
     ) -> Result<()> {
         let mut txn = self.vol.txn()?;
 
+        // −1. The session announces itself in the same transaction as its first mutation
+        //     (F-402): one barrier, and a crash either keeps both or neither.
+        self.vol.stage_dirty(&mut txn)?;
+
         // 0. Record 0 carries `$MFT`'s own `$BITMAP`. Any transaction that claims or releases a
         //    record rewrites it here, together with its `$MFTMirr` copy, so the two never diverge.
         let record0 = self.vol.record(0)?;

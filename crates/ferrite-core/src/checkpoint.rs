@@ -1,8 +1,10 @@
 //! Session checkpoint and rollback (F-407).
 //!
-//! Before the first byte of a session is written, we snapshot the three structures whose loss
-//! would make a volume unmountable or unbootable-by-Windows: the boot region, the `$MFT` stream
-//! and the `$Bitmap` stream. `restore` puts them back verbatim, which is the coarse escape hatch
+//! Before the first byte of a session is written, we snapshot the four structures whose loss
+//! would make a volume unmountable or unbootable-by-Windows: the boot region, the `$MFT` stream,
+//! its verbatim mirror `$MFTMirr`, and the `$Bitmap` stream. The mirror is captured separately
+//! because a rollback that restored `$MFT` and left `$MFTMirr` stale would leave the volume
+//! looking damaged to every other reader. `restore` puts them back verbatim, which is the coarse escape hatch
 //! for a session that went wrong in a way the per-transaction log could not undo (for example a
 //! bug that wrote through the wrong mapping).
 //!
@@ -24,6 +26,7 @@ const MAGIC: &str = "ferrite-checkpoint 1";
 pub struct RestoreReport {
     pub boot_bytes: u64,
     pub mft_bytes: u64,
+    pub mirror_bytes: u64,
     pub bitmap_bytes: u64,
 }
 
@@ -62,20 +65,28 @@ impl Checkpoint {
 
         let mft = vol.mft_stream()?;
         let bitmap = vol.bitmap_stream()?;
+        // `$MFTMirr` repeats records 0–3 verbatim; four is the number Windows keeps.
+        let mirror_off = vol.mft_mirror_offset();
+        let mirror_len = 4 * vol.record_size() as u64;
+        let mut mirror = vec![0u8; mirror_len as usize];
+        vol.dev().read_at(mirror_off, &mut mirror)?;
 
         let manifest = format!(
-            "{MAGIC}\nserial {}\ncluster {}\nboot_len {}\nmft_len {}\nmft_runs {}\nbitmap_len {}\nbitmap_runs {}\n",
+            "{MAGIC}\nserial {}\ncluster {}\nboot_len {}\nmft_len {}\nmft_runs {}\nmirror_off {}\nmirror_len {}\nbitmap_len {}\nbitmap_runs {}\n",
             vol.info()?.serial,
             cluster,
             boot_len,
             mft.len(),
             fmt_runs(&vol.mft_runs()),
+            mirror_off,
+            mirror_len,
             bitmap.len(),
             fmt_runs(&vol.bitmap_runs()?),
         );
 
         write_synced(&self.dir.join("boot.bin"), &boot)?;
         write_synced(&self.dir.join("mft.bin"), &mft)?;
+        write_synced(&self.dir.join("mirror.bin"), &mirror)?;
         write_synced(&self.dir.join("bitmap.bin"), &bitmap)?;
         write_synced(&self.manifest_path(), manifest.as_bytes())?;
         if let Ok(d) = File::open(&self.dir) {
@@ -97,6 +108,8 @@ impl Checkpoint {
         let mut mft_runs = Vec::new();
         let mut bitmap_runs = Vec::new();
         let mut mft_len = 0u64;
+        let mut mirror_off = 0u64;
+        let mut mirror_len = 0u64;
         let mut bitmap_len = 0u64;
         let mut boot_len = 0u64;
         let mut cluster = 0u64;
@@ -108,6 +121,8 @@ impl Checkpoint {
                 "cluster" => cluster = parse_u64(value)?,
                 "boot_len" => boot_len = parse_u64(value)?,
                 "mft_len" => mft_len = parse_u64(value)?,
+                "mirror_off" => mirror_off = parse_u64(value)?,
+                "mirror_len" => mirror_len = parse_u64(value)?,
                 "bitmap_len" => bitmap_len = parse_u64(value)?,
                 "mft_runs" => mft_runs = parse_runs(value)?,
                 "bitmap_runs" => bitmap_runs = parse_runs(value)?,
@@ -128,6 +143,11 @@ impl Checkpoint {
         let mft = read_exact_file(&self.dir.join("mft.bin"), mft_len)?;
         write_stream(dev, &mft_runs, cluster as u32, &mft)?;
 
+        if mirror_len > 0 {
+            let mirror = read_exact_file(&self.dir.join("mirror.bin"), mirror_len)?;
+            dev.write_at(mirror_off, &mirror)?;
+        }
+
         let bitmap = read_exact_file(&self.dir.join("bitmap.bin"), bitmap_len)?;
         write_stream(dev, &bitmap_runs, cluster as u32, &bitmap)?;
 
@@ -135,6 +155,7 @@ impl Checkpoint {
         Ok(RestoreReport {
             boot_bytes: boot_len,
             mft_bytes: mft_len,
+            mirror_bytes: mirror_len,
             bitmap_bytes: bitmap_len,
         })
     }

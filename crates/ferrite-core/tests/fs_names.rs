@@ -699,7 +699,7 @@ fn t_212_remove_tree_is_one_transaction() {
     vol.create_files("/", &batch)
         .expect("reuse the freed space");
 
-    drop(vol);
+    vol.close_clean().expect("clean unmount");
     let dev2 = Arc::new(MemDevice::new(dev.inner.snapshot()));
     let vol = Volume::open(dev2).expect("remount");
     assert!(
@@ -797,7 +797,7 @@ fn t_213_move_children_is_one_transaction() {
         Err(ferrite_core::Error::InvalidArg(_))
     ));
 
-    drop(vol);
+    vol.close_clean().expect("clean unmount");
     let dev2 = Arc::new(MemDevice::new(dev.inner.snapshot()));
     let vol = Volume::open(dev2).expect("remount");
     assert_eq!(vol.list("/archive/deep").expect("list").len(), FILES);

@@ -23,7 +23,7 @@ architecture does not preclude it.
 | F-104 | Safe unmount / eject | Eject flushes, clears the dirty flag, and releases the volume so Windows never sees a dirty disk. | P0 | Better: we clear `VOLUME_DIRTY` only after a successful WAL close, and refuse eject if that fails |
 | F-105 | Live volume discovery + status | Drives appear/disappear in the app immediately with mount point, mode, capacity, and health. | P0 | Parity on discovery; we surface *why* a volume is read-only instead of a generic error |
 | F-106 | Mount NTFS inside a raw disk image | `.img`/raw VM disks mount like physical volumes — the primary dev/test path and a real VM feature. | P0 | Differentiator; incumbents rely on Disk Arbitration only and mostly require physical media |
-| F-107 | Dirty / hibernated volume guard | Volume with a non-empty `$LogFile`, a hibernation file, or Fast Startup state mounts read-only with a one-line reason and an explicit override that warns before writing. | P0 | Better: incumbents generally force-mount or fail opaquely; we never silently write to a volume Windows did not close |
+| F-107 | Dirty / hibernated volume guard | Volume with a non-empty `$LogFile`, a dirty flag or a hibernation file refuses a read-write mount with its own code (`BUSY_LOGFILE`, `VOLUME_DIRTY`, `HIBERNATED`) and is left byte-identical — no replay, no dirty bit, no session marker — while reading and the logged explicit override still work; a dirty bit that is ours is replayed, not refused. | P0 | Better: incumbents generally force-mount or fail opaquely; we never silently write to a volume Windows did not close |
 | F-108 | Multi-volume, multi-disk concurrency | Several NTFS volumes mounted at once, independent state, no cross-volume blocking. | P1 | Parity |
 
 ## 2. Namespace and metadata semantics (F-2xx)
@@ -92,7 +92,7 @@ architecture does not preclude it.
 | ID | Feature | What the user gets | Pri | Parity / difference |
 |---|---|---|---|---|
 | F-401 | Internal write-ahead log | Every metadata mutation is a transaction; a torn update is replayed or rolled back, never left half-applied. | P0 | Better: this is our core engineering bet (see `SPEC.md` §3) |
-| F-402 | Dirty-flag discipline | We set `VOLUME_DIRTY` on first write and clear it only after a clean close — exactly what Windows expects. | P0 | Better: drivers that skip this make Windows run chkdsk |
+| F-402 | Dirty-flag discipline | The first write of a session sets `VOLUME_DIRTY` in its own transaction — one barrier, and a crash keeps both or neither — and only a clean close clears it, exactly what Windows expects; the session marker in the log directory says the bit was ours. | P0 | Better: drivers that skip this make Windows run chkdsk |
 | F-403 | `$LogFile` awareness | A volume whose NTFS journal is non-empty is treated as "Windows did not finish"; we refuse write unless the user explicitly overrides, and we never truncate the journal ourselves. | P0 | Better: competitors mount and hope |
 | F-404 | Crash replay | After a crash mid-write, remount either shows the old state or the new state, and the volume stays mountable in Windows. | P0 | Better |
 | F-405 | Volume verify | `ferrite verify` structurally checks boot sector, MFT records, runlists, bitmap/`$UpCase` consistency and reports findings without touching data. | P1 | Parity (Paragon/Tuxera offer check-and-repair) with a read-only default |
@@ -104,7 +104,7 @@ architecture does not preclude it.
 
 | ID | Feature | What the user gets | Pri | Parity / difference |
 |---|---|---|---|---|
-| F-501 | Format as NTFS | Quick format (and optional zero-fill) to NTFS with selectable cluster size, from the app or CLI. | P1 | Parity |
+| F-501 | Format as NTFS | `ferrite format IMAGE --size 16MiB --cluster 4096 [--quick] [--force]` lays a fresh volume down in place with the cluster size asked for; without `--quick` the data region is zeroed first, and a target that already holds data is only replaced when `--force` is said out loud. | P1 | Better: no incumbent CLI formats without a partition tool in the middle |
 | F-502 | Create NTFS disk image | Build a sparse raw image with a valid NTFS filesystem, sized by the user — useful for VMs and for tests. | P1 | Differentiator (Tuxera sells image creation; we make it a one-liner) |
 | F-503 | Menu-bar app | Volume list, per-volume read-only/write toggle, mount point, one-click eject, clear status text. | P0 | Parity on function; the difference is honest state reporting (see F-107) |
 | F-504 | CLI | `ferrite status/mount/umount/verify/format/info/bench` with machine-readable `--json`. | P0 | Better: scriptable, which incumbents largely are not |
@@ -115,7 +115,7 @@ architecture does not preclude it.
 
 | ID | Feature | What the user gets | Pri | Parity / difference |
 |---|---|---|---|---|
-| F-601 | No-kext invariant, verifiable | Install needs no reboot, no Recovery Mode, no reduced security; Apple Pay and SIP stay on. The property is asserted by a test, not a marketing line. | P0 | Better: the main reason to switch away from kext drivers |
+| F-601 | No-kext invariant, verifiable | Install needs no reboot, no Recovery Mode, no reduced security; Apple Pay and SIP stay on. The property is asserted by a test that scans every shipped source and manifest for a kernel extension, FUSE, SIP-disabling or boot-argument code and for a FUSE dependency — not a marketing line — with the clean-VM comparison run by the release gate. | P0 | Better: the main reason to switch away from kext drivers |
 | F-602 | Notarized + App Store-ready packaging | Signed Developer ID build that notarizes cleanly, and an App Store configuration of the same FSModule. | P0 | Parity |
 | F-603 | Licensing and trial | 14-day full trial, offline-tolerant license check, no nag during file operations. | P1 | Parity |
 | F-604 | Authorized privileged helper | A `SMAppService` daemon performs mount/format after explicit user authorization; the app itself never runs as root. | P0 | Parity on capability; better on least privilege |
