@@ -64,6 +64,18 @@ const SOCK_STREAM: i32 = 1;
 const SOL_SOCKET: i32 = 0xffff;
 const SCM_RIGHTS: i32 = 1;
 
+/// Whether a failed open is the one failure that authorization can fix.
+///
+/// A dialog is a thing the user has to look at, so it is asked for exactly one reason: the kernel
+/// said no. A missing path, a directory, a file that is not a device — those are answered by their
+/// own error, and prompting for them would teach the user to type their password at anything.
+///
+/// This is a pure function on an `io::Error`, so it is tested on every platform, including the ones
+/// that have no `authopen` to call.
+pub fn needs_authorization(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 /// Ask the user for permission to open `path`, and return the descriptor they authorized.
 ///
 /// `writable` asks for the read-write right; that is what a write mount of a real disk needs.
@@ -214,5 +226,29 @@ mod tests {
         assert!(!err.is_empty(), "the refusal says something: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The decision that leads to a password dialog, tested where no dialog can appear.
+#[cfg(test)]
+mod policy_tests {
+    use super::needs_authorization;
+
+    #[test]
+    fn t_604_only_a_refused_open_asks_the_user() {
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(needs_authorization(&refused));
+
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            assert!(
+                !needs_authorization(&std::io::Error::from(kind)),
+                "{kind:?} must be reported, not put behind a password"
+            );
+        }
     }
 }

@@ -165,7 +165,7 @@ fn open_rw_device(path: &str) -> ferrite_core::Result<FileDevice> {
 fn open_device(path: &str, writable: bool) -> ferrite_core::Result<FileDevice> {
     match FileDevice::open_device(path, writable) {
         Ok(dev) => Ok(dev),
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(Error::Io(e)) if ferrite_ffi::device_open::needs_authorization(&e) => {
             let authorized = ferrite_ffi::device_open::authorized_file(path, writable);
             match authorized {
                 Ok(file) => FileDevice::from_file(file, writable),
