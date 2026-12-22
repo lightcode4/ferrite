@@ -372,3 +372,105 @@ fn t_237_copy_a_whole_tree() {
     assert_eq!(code, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-501 / F-501: `ferrite format` lays a volume down in place — quick or full, with the cluster
+/// size asked for, refusing to overwrite somebody else's data without `--force`.
+#[test]
+fn t_501_format_matches_windows_expectations() {
+    let dir = scratch("fmt");
+    let img = dir.join("fresh.img");
+    let img = img.to_str().expect("path");
+    let wal = dir.to_str().expect("path");
+
+    let (code, out) = ferrite(&[
+        "format",
+        img,
+        "--size",
+        "16MiB",
+        "--cluster",
+        "4096",
+        "--label",
+        "Fresh",
+        "--quick",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"command\":\"format\""), "{out}");
+    assert!(out.contains("\"quick\":true"), "{out}");
+
+    let (code, out) = ferrite(&["info", img, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(json_field(&out, "cluster_size"), "4096", "{out}");
+    assert_eq!(json_field(&out, "size_bytes"), "16777216", "{out}");
+    assert_eq!(json_field(&out, "label"), "Fresh", "{out}");
+    assert_eq!(json_field(&out, "dirty"), "false", "{out}");
+
+    // A volume that has something in it is not reformatted by accident.
+    let host = dir.join("keep.txt");
+    std::fs::write(&host, b"do not lose me").expect("payload");
+    assert_eq!(
+        ferrite(&[
+            "put",
+            img,
+            host.to_str().unwrap(),
+            "/keep.txt",
+            "--wal",
+            wal
+        ])
+        .0,
+        0
+    );
+    let (code, _) = ferrite(&["format", img, "--quick"]);
+    assert_eq!(code, 2, "a populated volume needs --force");
+    let (code, out) = ferrite(&["cat", img, "/keep.txt"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "do not lose me");
+
+    let (code, out) = ferrite(&["format", img, "--quick", "--force", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = ferrite(&["ls", img, "/", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"entries\":[]"), "{out}");
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    // The requested cluster size is the one the volume reports.
+    let (code, out) = ferrite(&["format", img, "--cluster", "8192", "--quick", "--force"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = ferrite(&["info", img, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(json_field(&out, "cluster_size"), "8192", "{out}");
+
+    // A full format leaves no readable bytes behind: fill the file with junk first.
+    std::fs::write(img, vec![0xAAu8; 16 << 20]).expect("junk");
+    let (code, out) = ferrite(&["format", img, "--force", "--cluster", "4096"]);
+    assert_eq!(code, 0, "{out}");
+    let raw = std::fs::read(img).expect("read");
+    let mid = raw.len() / 2;
+    assert!(
+        raw[mid..mid + 4096].iter().all(|b| *b == 0),
+        "the data region was not zeroed"
+    );
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    // And a formatted volume is usable straight away.
+    assert_eq!(
+        ferrite(&[
+            "put",
+            img,
+            host.to_str().unwrap(),
+            "/again.txt",
+            "--wal",
+            wal
+        ])
+        .0,
+        0
+    );
+    let (code, out) = ferrite(&["cat", img, "/again.txt"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "do not lose me");
+    let _ = std::fs::remove_dir_all(&dir);
+}

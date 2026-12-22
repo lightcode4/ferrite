@@ -173,6 +173,7 @@ fn usage() -> u8 {
   ferrite stat <image> <path> [--json]
   ferrite cp <image> <from> <to> [-R] [--wal DIR] [--json]
   ferrite ln <image> <existing> <new> [--wal DIR] [--json]
+  ferrite format <target> [--size BYTES] [--cluster BYTES] [--label NAME] [--quick] [--force] [--json]
   ferrite truncate <image> <path> <size> [--wal DIR] [--json]
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
 
@@ -1167,6 +1168,97 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 println!(
                     "{path}: {} file(s), {} dir(s), {} bytes exported to {dest}",
                     report.files, report.dirs, report.bytes
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        "format" => {
+            // `ferrite format <target> [--size BYTES] [--cluster BYTES] [--label NAME]
+            //                    [--quick] [--force]` — lay a fresh volume down (F-501).
+            //
+            // The target is formatted in place. A non-empty target that is not already such a
+            // volume needs `--force`, because that is somebody's data. `--quick` writes metadata
+            // only; without it the data region is zeroed first, which is what a full format means.
+            let Some(path) = positional.get(1) else {
+                return Ok(usage());
+            };
+            let force = args.iter().any(|a| a == "--force");
+            let quick = args.iter().any(|a| a == "--quick");
+            let cluster = args
+                .iter()
+                .position(|a| a == "--cluster")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| parse_size(s))
+                .unwrap_or(4096);
+            let label = args
+                .iter()
+                .position(|a| a == "--label")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_else(|| "Ferrite".to_string());
+            let existing = std::fs::metadata(path).ok();
+            let existing_len = existing.as_ref().map(|m| m.len()).unwrap_or(0);
+            let size = match args
+                .iter()
+                .position(|a| a == "--size")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| parse_size(s))
+            {
+                Some(n) => n,
+                None if existing_len > 0 => existing_len,
+                None => {
+                    eprintln!("ferrite: {path} has no length to format; pass --size");
+                    return Ok(EXIT_USAGE);
+                }
+            };
+            // Any bytes at all may be somebody's data, whether or not they look like a volume
+            // header we recognise: rewriting them takes `--force`, said out loud.
+            if !force && existing_len > 0 {
+                eprintln!("ferrite: {path} already holds data; pass --force to replace it");
+                return Ok(EXIT_USAGE);
+            }
+
+            if !quick {
+                // A full format leaves no readable bytes behind: zero everything, then lay the
+                // metadata over it.
+                use std::io::Write;
+                let mut f = std::fs::File::create(path)?;
+                f.set_len(size)?;
+                let zeros = vec![0u8; 8 << 20];
+                let mut left = size;
+                while left > 0 {
+                    let n = left.min(zeros.len() as u64) as usize;
+                    f.write_all(&zeros[..n])?;
+                    left -= n as u64;
+                }
+                f.sync_all()?;
+            }
+
+            let opts = ferrite_core::mkfs::ImageOptions {
+                size_bytes: size,
+                cluster_size: cluster as u32,
+                label,
+                tree: Vec::new(),
+                ..Default::default()
+            };
+            ferrite_core::mkfs::build_sparse(path, &opts)?;
+
+            let vol = open(path)?;
+            let info = vol.info()?;
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"format\",\"path\":{},\"size_bytes\":{},\"cluster_size\":{},\"bytes_per_sector\":{},\"quick\":{}}}",
+                    JSON_SCHEMA,
+                    json_string(path),
+                    info.size_bytes,
+                    info.cluster_size,
+                    info.bytes_per_sector,
+                    quick
+                );
+            } else {
+                println!(
+                    "{path}: formatted, {} bytes, {} B clusters, {} B sectors",
+                    info.size_bytes, info.cluster_size, info.bytes_per_sector
                 );
             }
             Ok(EXIT_OK)
