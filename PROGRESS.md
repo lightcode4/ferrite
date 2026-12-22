@@ -622,3 +622,72 @@ Choices made without asking, as instructed:
 - **The extension ships in the archive.** It cannot load, but a user who wants to inspect the FSKit
   surface should not have to build it, and copying an inert bundle is cheaper than explaining its
   absence.
+
+## Round: real disks, links, and a piece of CI that can go red
+
+Three things stood between "it works on images" and "it works on the disk in the user's bag", and the
+first one was only visible by measuring it.
+
+**A raw disk is not readable either.** The plan assumed reads were free and only writes needed a
+privileged helper. Measured on this machine: `/dev/disk0` is `root:operator 0640`, this user is in
+`operator`, and `head -c 16 /dev/disk0` is still `Permission denied`. Modern macOS gives no
+unprivileged process the device at all. So the helper daemon was the wrong answer to the right
+question — it would have been an installer, a launch agent and a permanent privileged process for a
+task that lasts one mount. Instead the CLI tries a plain open, and only on `EACCES` asks Apple's own
+`/usr/libexec/authopen` for that one path: a system dialog, once, whose answer comes back as a
+descriptor over `SCM_RIGHTS` and dies with the mount (ADR-0006). The receiving half is 90 lines of
+`recvmsg` in `ferrite-ffi`, the crate this project already reserves for `unsafe`; no new dependency.
+A device has no length in `stat`, so the size comes from the volume's own boot sector
+(`total_sectors × bytes_per_sector`) rather than a privileged ioctl.
+
+**Links.** `Entry` now carries `is_symlink` from the same record read that fills everything else, the
+server answers `READLINK` and `LINK`, `fattr` reports `NF3LNK` so the client knows to ask, `fs_info`
+stops advertising symlink creation (NTFS has no reparse point to create), and `pathconf` says 1023
+instead of 1. Through a real mount: `ls -l` shows `l`, `readlink` returns the target, `ln` makes a
+second name with `nlink` 2, `ln -s` fails by name, and both survive an unmount.
+
+**The release lied about its own floor, twice.** v0.1.1 already fixed `minos 27.0` against a plist
+promise of 15.4. The same lie was still inside the Rust static library: objects were compiled for the
+SDK's 27.0 and the linker warned on every build. `MACOSX_DEPLOYMENT_TARGET` now comes from the same
+`MACOS_MIN` the plists are checked against, `dist.sh` passes it too, and `t_602` fails if the Makefile
+stops exporting it.
+
+**Distribution without the Program.** v0.1.2 on GitHub, then a formula in the existing
+`lightcode4/homebrew-tap`, installed and tested for real: `brew install lightcode4/tap/ferrite` →
+`ferrite image create` → mount → write → unmount → verify, all from `/opt/homebrew/bin/ferrite`, plus
+`brew test` green. The cask/folder-stripping detail cost two attempts (`url` interpolates `#{version}`
+at load time, so `version` must be declared first).
+
+**A fuzzer we can run.** `cargo-fuzz` needs nightly, which this machine does not have. The property
+that matters is narrower than fuzzing: no panic, ever, on a damaged disk. `t_117` does 200
+deterministic mutations of a real image — bit flips, 16-bit writes into the boot sector and record
+table, zeroed runs, truncation — and under `catch_unwind` opens, walks, reads, verifies and writes to
+each one, asserting only survival and that at least 20 mutated images still open (so the harness
+cannot pass by never reaching the engine). 11 seconds, fixed seed, reproduces verbatim.
+
+**CI.** `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, the workspace tests, `spec-lint`
+and a real `image create`/`info` round trip on macOS and Linux — the Linux leg is what proves the
+engine is not quietly macOS-only. Two failures on the first run were the workflow's fault, not the
+tree's: `macos-14` requests an arm64 runner this plan does not have (now `macos-13`), and the
+`authopen` test cannot run without Apple's binary (now `#[cfg(target_os = "macos")]`, with a comment
+saying the rest of the workspace deliberately does run everywhere).
+
+Verified this round: `spec-lint` 88 declared / 88 pinned / 0 pending; `cargo fmt --check` clean;
+`clippy --all-targets -D warnings` zero; full workspace `cargo test` green; `e2e_mount` 9/9 real
+mounts; `t_117` green; `make distcheck` green on `Ferrite-0.1.2-macos-arm64.zip`; `brew install` +
+`brew test` green; GitHub CI green on ubuntu-22.04 for run 51147710223.
+
+Choices made without asking, as instructed:
+
+- **No rustup, so no universal binary yet.** `brew`'s rust has only the host target, and adding
+  `x86_64-apple-darwin` means installing rustup (hundreds of MB, and it can shadow the user's `cargo`
+  on `PATH`). That is a change to this machine, not to the repository, and the archive already says
+  `macos-arm64` in its name. Recorded as blocked-on-a-decision rather than papered over.
+- **`authopen`, not an `AuthorizationExternalForm`.** Passing `-extauth` would put "Ferrite" on the
+  dialog instead of "authopen", but it needs `AuthorizationCreate`, which `t_604` forbids and which
+  would mean holding an authorization reference of our own. The dialog names the tool; the CLI prints
+  a line beforehand so it is not a surprise.
+- **The helper stays, dormant.** Its policy and tests are the work that a future *format* action (which
+  needs the device open for minutes, not one mount) would build on; deleting it would only lose tests.
+- **Linux in CI, even though the product is macOS.** It caught nothing this round, which is the point:
+  the day the engine grows a `cfg(target_os = "macos")` that hides a bug, this leg goes red.
