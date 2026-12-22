@@ -136,6 +136,9 @@ AGENTS.md                 # this file — rules
 features.md               # product feature catalogue (F-xxx), priority, competitor contrast
 SPEC.md                   # spec: acceptance criteria + one test per feature + build plan
 RELEASE.md                # what this build is and what an ad-hoc signature cannot do (checked by T-602)
+scripts/dist.sh           # `make dist`: release CLI + app + extension, checksummed, zipped (F-116)
+scripts/install.sh        # installs into $HOME only; verifies SHA256SUMS; --dry-run (F-116)
+docs/dist/README.txt      # the note that ships in the archive: install, limits, how to verify
 research/rea-ntfs-for-mac.md  # REA study of the incumbent NTFS-for-mac products
 docs/adr/                 # architecture decision records (0001-…)
 crates/
@@ -245,6 +248,8 @@ cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extensi
 # loadable build needs an Apple Development identity for a paid team (see PROGRESS.md).
 make app                              # build + codesign app, extension, helper (needs Xcode)
 make gate-e2e SUITE=e2e_mount         # the real mounts above, through the mount table (no admin needed)
+make dist                             # release CLI + app + extension -> dist/Ferrite-<ver>-macos-arm64.zip (F-116)
+make distcheck                        # unpack that archive and prove it: checksums, signatures, installer
 ```
 
 Rules:

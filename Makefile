@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck dist distcheck
 
 all: spec test
 
@@ -143,6 +143,16 @@ updatecheck:
 		apps/Ferrite/Sources/UpdatePolicy.swift apps/Ferrite/Tests/Update/main.swift \
 		-o target/updatecheck/updatecheck
 	target/updatecheck/updatecheck
+
+# The distributable (F-116): release CLI + app + dormant extension, checksummed, zipped with `ditto`
+# so the signatures survive. No notarization, no answer to be had from Apple — see RELEASE.md.
+dist:
+	./scripts/dist.sh $(if $(OUT),--out $(OUT),)
+
+# Proves the archive above is what it says: contents, checksums, ad-hoc signatures, a dry-run
+# installer that writes nothing, and a binary that runs outside the build tree.
+distcheck:
+	$(CARGO) test -p ferrite-cli --test dist -- --ignored --test-threads=1
 
 clean:
 	$(CARGO) clean

@@ -27,6 +27,20 @@ below are still true (`T-602`).
 3. **App Store distribution.** App Store validation needs a distribution certificate and a provisioning
    profile. Neither exists here.
 
+## How it is distributed, then
+
+`make dist` builds the release CLI, the app and the extension and packs them into
+`dist/Ferrite-<version>-macos-arm64.zip`, with `Ferrite-<version>-macos-arm64.zip.sha256` beside it and
+a `SHA256SUMS` inside covering every file. `scripts/install.sh` verifies those checksums before copying
+anything, then writes the app to `~/Applications` and the CLI to `~/.local/bin` — no password, no
+launch agent, no reboot, `--dry-run` to look first. `make distcheck` unpacks the archive and proves it:
+contents, checksums, both signatures, a dry run that creates nothing, and a release binary that runs
+outside the build tree.
+
+Distribution is GitHub, not the App Store: anyone can download, verify and install it. What they cannot
+get is a build macOS pre-approves — hence the first-open warning, which is stated in the archive's
+`README.txt` rather than discovered.
+
 ## What a user sees, therefore
 
 - They get a menu-bar app and a CLI that mount, read, write and eject real NTFS volumes, signed by

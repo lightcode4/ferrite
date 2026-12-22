@@ -18,6 +18,9 @@ xcuserdata/
 *.ntfs.img
 *.ntfs.img.zst
 
+# Built distributables (rebuilt by `make dist`)
+/dist/
+
 # Local artifacts
 /output/
 /logs/

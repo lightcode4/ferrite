@@ -1,0 +1,65 @@
+#!/bin/sh
+# Ferrite — build a distributable archive that tells the truth about itself.
+#
+# There is no Developer ID here, so there is nothing to notarize, nothing to staple and nothing to
+# put in the App Store. What there *is*: a release CLI, a menu-bar app, an FSKit extension that
+# builds but cannot load, and an installer that needs no password. This packages exactly that, with
+# checksums, so a stranger can verify what they downloaded without trusting us.
+#
+# Usage: scripts/dist.sh [--out DIR] [--skip-build]
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT="$ROOT/dist"
+SKIP_BUILD=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT=$2; shift 2 ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        *) echo "dist: unknown argument $1" >&2; exit 2 ;;
+    esac
+done
+
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
+[ -n "$VERSION" ] || { echo "dist: no version in Cargo.toml" >&2; exit 1; }
+ARCH=arm64
+NAME="Ferrite-$VERSION-macos-$ARCH"
+STAGE="$OUT/$NAME"
+ZIP="$OUT/$NAME.zip"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    echo "dist: building release CLI, app and extension"
+    ( cd "$ROOT" && cargo build --release -p ferrite-cli )
+    ( cd "$ROOT" && make --no-print-directory app appex >/dev/null )
+fi
+
+for f in "$ROOT/target/release/ferrite" "$ROOT/target/app/Ferrite.app" \
+         "$ROOT/target/appex/Ferrite.appex"; do
+    [ -e "$f" ] || { echo "dist: missing $f (run without --skip-build)" >&2; exit 1; }
+done
+
+rm -rf "$STAGE" "$ZIP" "$ZIP.sha256"
+mkdir -p "$STAGE"
+
+cp "$ROOT/target/release/ferrite" "$STAGE/ferrite"
+chmod 755 "$STAGE/ferrite"
+cp -R "$ROOT/target/app/Ferrite.app" "$STAGE/Ferrite.app"
+cp -R "$ROOT/target/appex/Ferrite.appex" "$STAGE/Ferrite.appex"
+cp "$ROOT/scripts/install.sh" "$STAGE/install.sh"
+chmod 755 "$STAGE/install.sh"
+cp "$ROOT/RELEASE.md" "$STAGE/RELEASE.md"
+cp "$ROOT/docs/dist/README.txt" "$STAGE/README.txt"
+chmod 644 "$STAGE/README.txt" "$STAGE/RELEASE.md"
+
+# Checksums cover every file we ask the user to trust, so the installer can refuse a tampered tree.
+( cd "$STAGE" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | sed 's|^\./||' \
+    | while IFS= read -r f; do shasum -a 256 "$f"; done > SHA256SUMS )
+
+# `ditto` rather than `zip`: it preserves the code signature and resource forks that a plain zip
+# would strip, and the result still unpacks with `unzip` on any machine.
+( cd "$OUT" && ditto -c -k --keepParent "$NAME" "$ZIP" )
+( cd "$OUT" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256" )
+
+echo "dist: $ZIP"
+echo "dist: $(cat "$ZIP.sha256")"
