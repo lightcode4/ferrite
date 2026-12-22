@@ -488,3 +488,242 @@ fn t_108_three_volumes_independent() {
     assert_eq!(read(c.path("after.txt")), b"still here");
     assert_eq!(read(b.path("b.txt")), b"b");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The tool path: `ferrite mount` / `ferrite unmount`, what the mode file remembers, and what the
+// menu-bar app reports about it. These drive the CLI rather than the crate directly, because the
+// behaviour under test (a saved mode, one event per change, a row in the app) only exists there.
+
+/// Repo root, so tests can reach the `ferrite` binary and the built app bundle.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn ferrite_bin() -> PathBuf {
+    repo_root().join("target/debug/ferrite")
+}
+
+/// Run the CLI with its state in `state_dir`, so tests never touch the user's real settings.
+fn ferrite(state_dir: &Path, args: &[&str]) -> Output {
+    Command::new(ferrite_bin())
+        .args(args)
+        .env("FERRITE_STATE_DIR", state_dir)
+        .output()
+        .expect("run ferrite")
+}
+
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// A fresh image, mount point and state directory for one test.
+fn scratch(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let base = std::env::temp_dir().join(format!(
+        "ferrite-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("scratch");
+    let image = base.join("volume.img");
+    mkfs::build_sparse(
+        &image,
+        &ImageOptions {
+            tree: vec![Node::file("seed.txt", "seed")],
+            size_bytes: 16 * 1024 * 1024,
+            index_growth_room: true,
+            ..ImageOptions::default()
+        },
+    )
+    .expect("image");
+    let dir = base.join("mnt");
+    std::fs::create_dir_all(&dir).expect("mount point");
+    let state = base.join("state");
+    (image, dir, state)
+}
+
+/// T-103: the mode a volume mounts with comes from its saved setting and survives a restart.
+///
+/// "Automount" for us is `ferrite mount` reading a file, so the property to hold it to is: set it
+/// read-only, a fresh process mounts read-only and the client cannot write; set it back, the same
+/// fresh process mounts read-write and the write lands.
+#[test]
+#[ignore = "mounts a real volume; run with `make gate-e2e SUITE=e2e_mount`"]
+fn t_103_a_saved_mode_is_what_the_next_mount_uses() {
+    let (image, dir, state) = scratch("t103");
+    let image_s = image.to_str().expect("utf-8").to_string();
+    let dir_s = dir.to_str().expect("utf-8").to_string();
+
+    let out = ferrite(&state, &["volume", "mode", &image_s, "ro"]);
+    assert!(out.status.success(), "set ro: {}", stdout_of(&out));
+
+    // A separate process, so nothing is remembered in memory.
+    let out = ferrite(&state, &["mount", &image_s, "--at", &dir_s, "--json"]);
+    let said = stdout_of(&out);
+    assert!(out.status.success(), "mount ro: {said}");
+    assert!(
+        said.contains("\"mode\":\"ro\""),
+        "read-only is what was asked: {said}"
+    );
+    assert_eq!(read(dir.join("seed.txt")), b"seed", "reads work read-only");
+    let refused = std::fs::write(dir.join("nope.txt"), b"should not land");
+    assert!(refused.is_err(), "a read-only mount must refuse writes");
+    assert!(!dir.join("nope.txt").exists(), "and leave nothing behind");
+    let out = ferrite(&state, &["unmount", &dir_s]);
+    assert!(out.status.success(), "unmount ro: {}", stdout_of(&out));
+
+    let out = ferrite(&state, &["volume", "mode", &image_s, "rw"]);
+    assert!(out.status.success(), "set rw: {}", stdout_of(&out));
+    let out = ferrite(&state, &["volume", "list", "--json"]);
+    let listed = stdout_of(&out);
+    assert!(
+        listed.contains("\"mode\":\"rw\""),
+        "the setting persisted: {listed}"
+    );
+
+    let out = ferrite(&state, &["mount", &image_s, "--at", &dir_s, "--json"]);
+    let said = stdout_of(&out);
+    assert!(out.status.success(), "mount rw: {said}");
+    assert!(said.contains("\"mode\":\"rw\""), "read-write now: {said}");
+    std::fs::write(dir.join("made.txt"), b"landed").expect("write on a read-write mount");
+    assert_eq!(read(dir.join("made.txt")), b"landed");
+    let out = ferrite(&state, &["unmount", &dir_s]);
+    assert!(out.status.success(), "unmount rw: {}", stdout_of(&out));
+
+    // Whatever the client wrote stayed on disk.
+    let vol = Volume::open(Arc::new(
+        FileDevice::open_read_only(&image).expect("open image"),
+    ))
+    .expect("reopen");
+    assert_eq!(vol.read_file("/made.txt").expect("read back"), b"landed");
+    let findings = verify_deep(&vol);
+    assert!(
+        findings.is_empty(),
+        "and the volume verifies clean: {findings:?}"
+    );
+}
+
+/// T-105: one add and one remove per volume, each carrying the row a UI needs.
+#[test]
+#[ignore = "mounts a real volume; run with `make gate-e2e SUITE=e2e_mount`"]
+fn t_105_each_mount_is_one_add_and_one_remove() {
+    let (image, dir, state) = scratch("t105");
+    let image_s = image.to_str().expect("utf-8").to_string();
+    let dir_s = dir.to_str().expect("utf-8").to_string();
+
+    assert!(
+        ferrite(&state, &["mount", &image_s, "--at", &dir_s])
+            .status
+            .success()
+    );
+    assert!(ferrite(&state, &["unmount", &dir_s]).status.success());
+
+    let out = ferrite(&state, &["events", "--json"]);
+    let said = stdout_of(&out);
+    assert!(out.status.success(), "events: {said}");
+    let adds = said.matches("\"kind\":\"add\"").count();
+    let removes = said.matches("\"kind\":\"remove\"").count();
+    assert_eq!(adds, 1, "exactly one add for one mount: {said}");
+    assert_eq!(removes, 1, "exactly one remove for one unmount: {said}");
+    assert_eq!(
+        said.matches(&format!("\"mount_point\":\"{dir_s}\""))
+            .count(),
+        2,
+        "both records name this mount point: {said}"
+    );
+
+    // The add record is the one a status row is drawn from: it has to carry real numbers and a
+    // sentence, not zeros and a placeholder.
+    let add_line = said
+        .split("{\"kind\":\"add\"")
+        .nth(1)
+        .expect("an add record");
+    let add_line = &add_line[..add_line.find('}').expect("end of record")];
+    for field in ["capacity_bytes", "free_bytes"] {
+        let value: u64 = add_line
+            .split(&format!("\"{field}\":"))
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{field} is a number in {add_line}"));
+        assert!(value > 0, "{field} is measured, not zero: {add_line}");
+    }
+    assert!(
+        add_line.contains("changes go through the journal"),
+        "the record says why it is read-write: {add_line}"
+    );
+}
+
+/// T-503: the app's own answer about what is mounted matches the mount table.
+#[test]
+#[ignore = "mounts a real volume; run with `make gate-e2e SUITE=e2e_mount`"]
+fn t_503_the_app_shows_what_is_mounted() {
+    let app = repo_root().join("target/app/Ferrite.app/Contents/MacOS/Ferrite");
+    if !app.exists() {
+        panic!(
+            "build the app first: `make app` ({} is missing)",
+            app.display()
+        );
+    }
+    let dump = |state: &Path| -> String {
+        let out = Command::new(&app)
+            .arg("--dump-state")
+            .env("FERRITE_STATE_DIR", state)
+            .output()
+            .expect("run app");
+        assert!(out.status.success(), "the app answered: {out:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let (image, dir, state) = scratch("t503");
+    let image_s = image.to_str().expect("utf-8").to_string();
+    let dir_s = dir.to_str().expect("utf-8").to_string();
+
+    let before = dump(&state);
+    assert!(
+        before.contains("\"volumes\":[]"),
+        "nothing mounted yet: {before}"
+    );
+
+    assert!(
+        ferrite(&state, &["mount", &image_s, "--at", &dir_s])
+            .status
+            .success()
+    );
+    let during = dump(&state);
+    assert_eq!(
+        during.matches("\"mount_point\"").count(),
+        1,
+        "one row per volume, not one per refresh: {during}"
+    );
+    assert!(
+        during.contains("\"read_only\":false"),
+        "read-write row: {during}"
+    );
+    assert!(
+        during.contains("\"capacity_bytes\":16777216"),
+        "the row carries the volume's own capacity: {during}"
+    );
+    assert!(
+        during.contains("changes go through the journal"),
+        "and a reason in words: {during}"
+    );
+    assert!(
+        during.contains("\"mode\":\"Read-write\""),
+        "and the mode: {during}"
+    );
+
+    assert!(ferrite(&state, &["unmount", &dir_s]).status.success());
+    let after = dump(&state);
+    assert!(
+        after.contains("\"volumes\":[]"),
+        "an ejected volume leaves no row: {after}"
+    );
+}

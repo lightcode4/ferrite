@@ -5,6 +5,9 @@
 //! (or, later, device) explicitly; nothing defaults to "the first NTFS volume found"
 //! (AGENTS.md §4).
 
+mod mounts;
+
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -207,6 +210,18 @@ fn serve(args: &[String], positional: &[&String], json: bool) -> Result<u8, Erro
         );
     }
     let shared = Arc::new(std::sync::Mutex::new(state));
+    // `--stop-file PATH`: the caller asks for a clean stop by creating that file. A signal cannot do
+    // this job — a killed server never flushes or clears the dirty flag — and macOS never sends
+    // `UMNT` on unmount, so this is how `ferrite unmount` closes a volume (F-103).
+    if let Some(path) = flag(args, "--stop-file") {
+        let stop = server.stop_flag();
+        std::thread::spawn(move || {
+            while !std::path::Path::new(&path).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     server.run(shared).map_err(Error::Io)?;
     Ok(EXIT_OK)
 }
@@ -219,6 +234,175 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// `ferrite mount <image> [--at DIR] [--mode rw|ro] [--json]`
+///
+/// The mode comes from the volume's saved setting unless `--mode` overrides it for this mount, so a
+/// restart does not lose it (F-103).
+fn mount_cmd(args: &[String], positional: &[&String], json: bool) -> Result<u8, Error> {
+    let Some(image) = positional.get(1).map(|p| p.as_str()) else {
+        return Ok(usage());
+    };
+    let dir = mounts::state_dir();
+    let mode = flag(args, "--mode").unwrap_or_else(|| mounts::mode_for(&dir, image));
+    let mount_point = flag(args, "--at").unwrap_or_else(|| {
+        let name = Path::new(image)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ferrite");
+        format!("/Volumes/{name}")
+    });
+    if let Err(why) = std::fs::create_dir_all(&mount_point) {
+        return Err(Error::Io(why));
+    }
+    let exe = std::env::current_exe()?;
+    let event = mounts::mount(&dir, &exe, image, &mode, &mount_point).map_err(Error::InvalidArg)?;
+    if json {
+        println!(
+            "{{\"schema\":{},\"command\":\"mount\",\"image\":{},\"mount_point\":{},\"mode\":{},\"capacity_bytes\":{},\"free_bytes\":{},\"reason\":{}}}",
+            JSON_SCHEMA,
+            json_string(image),
+            json_string(&event.mount_point),
+            json_string(&event.mode),
+            event.capacity_bytes,
+            event.free_bytes,
+            json_string(&event.reason)
+        );
+    } else {
+        println!("{} on {} ({})", image, event.mount_point, event.mode);
+        println!("  {}", event.reason);
+    }
+    Ok(EXIT_OK)
+}
+
+/// `ferrite unmount <mount point | image> [--json]`
+fn unmount_cmd(positional: &[&String], json: bool) -> Result<u8, Error> {
+    let Some(target) = positional.get(1).map(|p| p.as_str()) else {
+        return Ok(usage());
+    };
+    let dir = mounts::state_dir();
+    let event = mounts::unmount(&dir, target).map_err(Error::InvalidArg)?;
+    if json {
+        println!(
+            "{{\"schema\":{},\"command\":\"unmount\",\"mount_point\":{},\"mode\":{}}}",
+            JSON_SCHEMA,
+            json_string(&event.mount_point),
+            json_string(&event.mode)
+        );
+    } else {
+        println!("unmounted {}", event.mount_point);
+    }
+    Ok(EXIT_OK)
+}
+
+/// `ferrite events [--json]` — every mount and unmount this tool performed, oldest first (F-105).
+fn events_cmd(json: bool) -> Result<u8, Error> {
+    let dir = mounts::state_dir();
+    let events = mounts::read_events(&dir);
+    if json {
+        let rows: Vec<String> = events
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"kind\":{},\"mount_point\":{},\"mode\":{},\"capacity_bytes\":{},\"free_bytes\":{},\"reason\":{}}}",
+                    json_string(&e.kind),
+                    json_string(&e.mount_point),
+                    json_string(&e.mode),
+                    e.capacity_bytes,
+                    e.free_bytes,
+                    json_string(&e.reason)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"schema\":{},\"command\":\"events\",\"events\":[{}]}}",
+            JSON_SCHEMA,
+            rows.join(",")
+        );
+    } else {
+        for e in &events {
+            println!("{} {} ({}) {}", e.kind, e.mount_point, e.mode, e.reason);
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// `ferrite volume list [--json]`, `ferrite volume mode <image> rw|ro`, `ferrite volume automount on|off`
+fn volume_cmd(args: &[String], positional: &[&String], json: bool) -> Result<u8, Error> {
+    let dir = mounts::state_dir();
+    match positional.get(1).map(|s| s.as_str()) {
+        Some("list") => {
+            let state = mounts::read_state(&dir);
+            if json {
+                let volumes: Vec<String> = state
+                    .volumes
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{{\"image\":{},\"mode\":{},\"mount_point\":{},\"pid\":{}}}",
+                            json_string(&v.image),
+                            json_string(&v.mode),
+                            v.mount_point
+                                .as_deref()
+                                .map(json_string)
+                                .unwrap_or_else(|| "null".into()),
+                            v.pid
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "null".into())
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"schema\":{},\"command\":\"volume list\",\"automount\":{},\"volumes\":[{}]}}",
+                    JSON_SCHEMA,
+                    state.automount,
+                    volumes.join(",")
+                );
+            } else {
+                println!("automount {}", if state.automount { "on" } else { "off" });
+                for v in &state.volumes {
+                    println!(
+                        "{}  {}  {}",
+                        v.image,
+                        v.mode,
+                        v.mount_point.clone().unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Some("mode") => {
+            let (Some(image), Some(mode)) = (
+                positional.get(2).map(|s| s.as_str()),
+                positional.get(3).map(|s| s.as_str()),
+            ) else {
+                return Ok(usage());
+            };
+            if mode != mounts::MODE_RO && mode != mounts::MODE_RW {
+                return Ok(usage());
+            }
+            mounts::set_mode(&dir, image, mode)?;
+            let _ = args;
+            if !json {
+                println!("{image} mounts {mode} next time");
+            }
+            Ok(EXIT_OK)
+        }
+        Some("automount") => {
+            let Some(on) = positional
+                .get(2)
+                .map(|s| matches!(s.as_str(), "on" | "true" | "yes" | "1"))
+            else {
+                return Ok(usage());
+            };
+            mounts::set_automount(&dir, on)?;
+            if !json {
+                println!("automount {}", if on { "on" } else { "off" });
+            }
+            Ok(EXIT_OK)
+        }
+        _ => Ok(usage()),
+    }
+}
 fn usage() -> u8 {
     eprintln!(
         "usage:
@@ -243,6 +427,12 @@ fn usage() -> u8 {
   ferrite diag <image> [--wal DIR] [-o bundle.zip] [--json]
   ferrite serve <image> [--listen ADDR] [--export PATH] [--read-only] [--wal DIR]
                           [--uid N] [--gid N] [--json]
+  ferrite mount <image> [--at DIR] [--mode rw|ro] [--json]
+  ferrite unmount <mount-point | image> [--json]
+  ferrite volume list [--json]
+  ferrite volume mode <image> rw|ro
+  ferrite volume automount on|off
+  ferrite events [--json]
 
 exit codes:
   0  ok
@@ -487,6 +677,10 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             Ok(EXIT_OK)
         }
         "serve" => serve(args, &positional, json),
+        "mount" => mount_cmd(args, &positional, json),
+        "unmount" | "umount" => unmount_cmd(&positional, json),
+        "volume" => volume_cmd(args, &positional, json),
+        "events" => events_cmd(json),
         "rollback" => {
             // `ferrite rollback <image> [--wal DIR]` — restore the session checkpoint (F-407).
             let Some(path) = positional.get(1) else {

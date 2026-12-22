@@ -6,7 +6,18 @@
 
 import SwiftUI
 
+// `--dump-state` has to answer before any window machinery starts, so the entry point is a thin
+// launcher rather than `@main` on the App itself (F-503).
 @main
+enum FerriteMain {
+    static func main() {
+        if StateDump.runIfAsked() {
+            exit(0)
+        }
+        FerriteApp.main()
+    }
+}
+
 struct FerriteApp: App {
     @StateObject private var state = AppState()
 

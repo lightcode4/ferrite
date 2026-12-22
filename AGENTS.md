@@ -67,6 +67,21 @@ become a dense file on APFS. Both report what they skipped, by name, and both so
 same directory always produces the same image. These two
 directions are the usable path when the FSKit extension cannot be built on the machine.
 
+### 6.5 A mount is a loopback NFS server, and the CLI owns it
+
+`ferrite serve <image>` (ADR-0005) binds `127.0.0.1`, exports the volume as `/export`, and prints the
+`mount -t nfs …` line for the stock macOS client. No root, no entitlement, no kext. `ferrite mount
+<image> [--at DIR]` wraps that: it starts the server, reads its address from the first stdout line,
+mounts, and remembers `{image, mode, mount point, pid, stop file}` in
+`~/Library/Application Support/Ferrite/volumes.txt` (`$FERRITE_STATE_DIR` overrides the directory, and
+the e2e tests rely on that). `ferrite unmount` unmounts and then **writes the stop file** rather than
+killing the server: a killed server never flushes or clears `VOLUME_DIRTY`, and macOS never sends
+`UMNT`. `ferrite events` is the add/remove log a UI draws from.
+
+Two consequences for anyone touching this: the engine sees exactly one writer (the server's
+`Mutex<State>`), so do not add a second path that mutates a mounted volume; and anything that ends a
+session must go through `State::end_session`, because the protocol will not ask for it.
+
 ### 6.4 The CLI is tested through its own binary
 
 Every verb a user can type is reachable from `crates/ferrite-cli/scripts/
@@ -120,6 +135,7 @@ not a code-review comment.
 AGENTS.md                 # this file — rules
 features.md               # product feature catalogue (F-xxx), priority, competitor contrast
 SPEC.md                   # spec: acceptance criteria + one test per feature + build plan
+RELEASE.md                # what this build is and what an ad-hoc signature cannot do (checked by T-602)
 research/rea-ntfs-for-mac.md  # REA study of the incumbent NTFS-for-mac products
 docs/adr/                 # architecture decision records (0001-…)
 crates/
@@ -132,6 +148,8 @@ crates/
     src/fs/               # POSIX-facing VFS layer: lookup, readdir, create, unlink, rename, read, write
     src/volume/           # mount, geometry validation, dirty/log checks, verify, format
   ferrite-cli/            # `ferrite` CLI (thin over core)
+    src/mounts.rs         # saved per-volume mode, `ferrite mount`/`unmount`, the add/remove event log
+  ferrite-nfs/            # loopback NFSv3 server (ADR-0005): xdr, rpc, handles, nfs, mount, server
   ferrite-ffi/            # C ABI (`frt_*`) exposing the VFS to Swift; no business logic (F-239)
 apps/
   Ferrite/                # SwiftUI menu-bar + volume window (`make app`)
@@ -139,6 +157,7 @@ apps/
     Sources/FerriteApp.swift    # MenuBarExtra + volume list; renders the model, decides nothing
     Sources/LicensePolicy.swift # trial clock, Ed25519 key, and the rule that expiry blocks no I/O
     Sources/UpdatePolicy.swift  # signed package, mounted-volume veto, resumable install journal
+    Sources/StateDump.swift     # `--dump-state`: the model's rows as JSON, before any window exists (F-503)
     Tests/main.swift            # `make appcheck`: the model against a fake source and a memory store
     Tests/License/main.swift    # `make licensecheck`: the licence decisions, with a minted key pair
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
@@ -208,6 +227,10 @@ cargo run -p xtask -- spec-lint --strict   # same, but pending platform-bound te
 cargo run --release -p xtask -- bench  # create/read/enumerate/unlink timing, `--files N --kb K`
 # Planned, not yet in the tree:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
+cargo test -p ferrite-nfs             # NFSv3 wire format + handle table (F-101…F-108)
+cargo test -p ferrite-nfs --test e2e_mount -- --ignored --test-threads=1
+                                      # a real client on a real mount: RO fixture, RW cycle, saved mode,
+                                      # events, unmount, image mounts, three volumes (F-101…F-108, F-503)
 make appex                            # build + sign the FSKit extension bundle (F-109, needs Xcode)
 make appcheck                         # the menu-bar state model, headless: mount table, mode, eject (F-110)
 make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
@@ -221,13 +244,18 @@ cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extensi
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
 # loadable build needs an Apple Development identity for a paid team (see PROGRESS.md).
 make app                              # build + codesign app, extension, helper (needs Xcode)
-make gate-e2e                         # real-volume E2E: mount, write, unmount, verify (needs admin)
+make gate-e2e SUITE=e2e_mount         # the real mounts above, through the mount table (no admin needed)
 ```
 
 Rules:
 - CI runs `fmt --check`, `clippy -D warnings`, `cargo test -p ferrite-core`, `xtask spec-lint`.
-- `make gate-e2e` runs on real hardware with a **disposable** NTFS volume. Never point it at a
-  volume containing data you care about.
+- `make gate-e2e SUITE=e2e_mount` mounts into the system mount table on this machine; it needs no
+  admin, only a free port and a writable temp directory. Point it at images, never at a device.
+- A mount's mode comes from `volumes.txt`, not from memory: change it with `ferrite volume mode`, and
+  expect the next `ferrite mount` in any process to honour it.
+- `RELEASE.md` is a checked artifact, not prose: `T-602` fails if the tree claims a signature feature it
+  cannot have, or if the file stops naming the entitlement, the certificate and the store. Edit both or
+  neither.
 - Any command that can modify a block device must take an explicit `--device` / `--mount` target.
   No code path may default to "the first NTFS volume found" when writing.
 

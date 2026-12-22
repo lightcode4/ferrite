@@ -256,11 +256,19 @@ public final class MountTableSource: VolumeSource {
             let parts = options.split(separator: ",").map {
                 $0.trimmingCharacters(in: .whitespaces)
             }
-            guard parts.first == "ferrite" else { continue }
+            // Two ways a Ferrite volume presents itself: the FSKit module (`ferrite`, dormant until a
+            // signed build exists) and the loopback NFS export that replaced it (ADR-0005) — which
+            // is `nfs` from 127.0.0.1 with `nobrowse`, our own signature, since the client is the
+            // stock macOS NFS client and cannot invent an fstype.
+            let fsType = parts.first ?? ""
             guard let onRange = head.range(of: " on ") else { continue }
             let device = String(head[..<onRange.lowerBound])
             let mountPoint = String(head[onRange.upperBound...])
-            guard device.hasPrefix("/dev/") else { continue }
+            let isFerrite = fsType == "ferrite" && device.hasPrefix("/dev/")
+            let isLoopback = fsType == "nfs"
+                && device.hasPrefix("127.0.0.1:")
+                && parts.contains("nobrowse")
+            guard isFerrite || isLoopback else { continue }
             let readOnly = parts.contains("read-only")
             let sizes = statfs(mountPoint) ?? (0, 0)
             out.append(

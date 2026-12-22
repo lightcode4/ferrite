@@ -113,3 +113,129 @@ fn t_601_no_kext_no_sip_delta() {
         "the C ABI crate left the workspace"
     );
 }
+
+/// T-604 / F-604: mounting a Ferrite volume asks for no privilege at all.
+///
+/// The design goal is that the loopback NFS path (ADR-0005) needs neither root nor an authorized
+/// helper: `ferrite mount` runs as the user who typed it. That is a property of the code, so it can
+/// be checked from the repository — no escalation API anywhere in what we ship, no setuid binary, and
+/// the only privileged surface left is the helper's policy, which refuses by default (T-111).
+#[test]
+fn t_604_mount_needs_no_privilege() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    shipped_files(&root, &mut files);
+    assert!(files.len() > 10, "the scan is looking at the repository");
+
+    // Every one of these would be a way to ask the system for more power than the user gave us.
+    let escalated: [(&str, &str); 5] = [
+        ("SMJobBless", "installing a privileged helper at build time"),
+        ("AuthorizationCreate", "the Authorization Services prompt"),
+        ("setuid", "changing the user a process runs as"),
+        ("sudo", "shelling out to sudo"),
+        (
+            "launchctl load",
+            "loading a daemon instead of asking the user",
+        ),
+    ];
+    for file in &files {
+        // This file names the patterns it forbids, so it is the one place they are allowed to appear.
+        if file.ends_with("tests/gate.rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for (needle, why) in escalated {
+            assert!(
+                !text.contains(needle),
+                "{} contains {needle}: {why}",
+                file.display()
+            );
+        }
+    }
+
+    // A setuid build of our own binary would be the same privilege grab wearing a different hat.
+    let bin = root.join("target/debug/ferrite");
+    if let Ok(meta) = std::fs::metadata(&bin) {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            meta.mode() & 0o4000,
+            0,
+            "target/debug/ferrite is setuid; mounting must not need it"
+        );
+        assert_ne!(meta.uid(), 0, "the test binary is owned by root");
+    }
+
+    // And the mount path itself: the CLI talks to `/sbin/mount` and `/sbin/umount` directly, as the
+    // calling user.
+    let mounts = std::fs::read_to_string(root.join("crates/ferrite-cli/src/mounts.rs"))
+        .expect("the mount bookkeeping module");
+    assert!(
+        mounts.contains("\"/sbin/mount\"") && mounts.contains("\"/sbin/umount\""),
+        "the mount path goes through the stock tools, not a daemon"
+    );
+}
+
+/// T-602 / F-602: the release says what it is, and never claims what it cannot do here.
+///
+/// Without the Apple Developer Program there is no Developer ID, no notarization and no App Store
+/// profile, so a build cannot be any of those things. What it *can* do is be honest about it, in a
+/// file the test can read: two builds of the same tree cannot disagree with the documentation if the
+/// documentation is checked like code.
+#[test]
+fn t_602_the_release_states_what_it_cannot_do() {
+    let root = repo_root();
+    let release = std::fs::read_to_string(root.join("RELEASE.md")).expect("RELEASE.md");
+
+    // It has to name the three things a signature buys, and say plainly that this build lacks them.
+    for (claim, why) in [
+        (
+            "com.apple.developer.fskit.fsmodule",
+            "the restricted entitlement",
+        ),
+        ("Developer ID", "the certificate notarization needs"),
+        ("notarization", "what a Developer ID buys"),
+        ("App Store", "distribution that needs a profile"),
+        ("ad-hoc", "the signature this build actually has"),
+    ] {
+        assert!(
+            release.contains(claim),
+            "RELEASE.md does not mention {claim} ({why})"
+        );
+    }
+
+    // And nothing we ship may pretend otherwise: no notarization step, no stapler, anywhere in the
+    // tree we build from.
+    let mut files = Vec::new();
+    shipped_files(&root, &mut files);
+    for file in &files {
+        if file.ends_with("tests/gate.rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for tool in ["notarytool", "xcrun stapler"] {
+            assert!(
+                !text.contains(tool),
+                "{} claims to notarize ({tool}) without a Developer ID",
+                file.display()
+            );
+        }
+        // `--timestamp` is fine only as `--timestamp=none`, which is how a build says it has no
+        // Developer ID to timestamp with.
+        assert!(
+            !text.contains("--timestamp") || text.contains("--timestamp=none"),
+            "{} asks for a trusted timestamp it cannot have",
+            file.display()
+        );
+    }
+
+    // The app we do build is signed ad-hoc, which is what the file says.
+    let makefile = std::fs::read_to_string(root.join("Makefile")).expect("Makefile");
+    assert!(
+        makefile.contains("codesign --force --sign -"),
+        "the app is expected to be signed ad-hoc"
+    );
+}

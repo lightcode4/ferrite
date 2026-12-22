@@ -344,8 +344,10 @@ fn t_237_copy_a_whole_tree() {
         assert!(out.contains(name), "{name} missing from {out}");
     }
 
-    // The zeros in the copy are still holes: copying them stored (almost) nothing.
-    let spent = before - free(img);
+    // The zeros in the copy are still holes: copying them stored (almost) nothing. A directory that
+    // folds its index back inline can also hand space back, so this measures spending, not a delta
+    // that has to point one way.
+    let spent = before.saturating_sub(free(img));
     assert!(
         spent < 64 * 1024,
         "copying an 1 MiB-of-zeros tree spent {spent} bytes"

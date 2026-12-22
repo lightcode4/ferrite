@@ -1,0 +1,40 @@
+# What this build is, and what it is not
+
+Ferrite is built and signed here without the Apple Developer Program. That has consequences, and this
+file exists so no one has to guess them. `crates/ferrite-core/tests/gate.rs` checks that the claims
+below are still true (`T-602`).
+
+## What we can prove on this machine
+
+- **`make app` produces a working app.** It compiles the engine into `Ferrite.app`, signs it ad-hoc
+  (`codesign --sign -`), and the bundle launches, reads the mount table, and ejects.
+- **`ferrite mount` mounts a real NTFS image through the kernel's NFS client as the calling user**
+  (ADR-0005). No root, no helper, no entitlement, no reboot. `T-101`…`T-108` do this on real mounts.
+- **`make appcheck`, `make helpercheck`, `make licensecheck`, `make updatecheck`** prove the model,
+  the helper's refusal policy, the licence decisions and the update decisions headlessly.
+- **`cargo test -p ferrite-core`** proves the on-disk engine against images, and `tests/gate.rs`
+  proves the repository keeps its promises (no kext, no FUSE, no SIP change, no escalation).
+
+## What an ad-hoc signature cannot do
+
+1. **A loadable FSKit module.** `com.apple.developer.fskit.fsmodule` is a restricted entitlement. It
+   is granted per team by Apple, and an ad-hoc signature carries no entitlements at all, so
+   `FerriteFSModule.appex` builds, links and verifies, but FSKit will not load it. This is why the
+   mount path is NFS and why the extension is dormant rather than removed.
+2. **Notarization.** Notarization requires a Developer ID certificate, which requires the program.
+   There is no `notarytool` step anywhere in this tree, and there must not be one: a build that
+   claimed to be notarized would be lying.
+3. **App Store distribution.** App Store validation needs a distribution certificate and a provisioning
+   profile. Neither exists here.
+
+## What a user sees, therefore
+
+- They get a menu-bar app and a CLI that mount, read, write and eject real NTFS volumes, signed by
+  nobody — so macOS will warn on first open and Gatekeeper will ask for a right-click → Open.
+- They do **not** get a double-clickable `.dmg` that installs silently, an FSKit volume that appears
+  in Disk Utility as a native filesystem, or an App Store listing.
+
+When the program is joined, three things become possible in order: a Developer ID signature with the
+restricted entitlement (turning the FSKit module back on), notarization and stapling of the existing
+`make app` output, and finally App Store distribution of the same extension. Each is additive: nothing
+in the NFS path has to be removed to make room for them.

@@ -1,0 +1,403 @@
+//! Mount bookkeeping: a persisted per-volume mode, a real NFS mount, and one event per change.
+//!
+//! ADR-0005 made `ferrite serve` (loopback NFSv3) the mount mechanism, so "automount" is a decision
+//! this tool makes rather than a signed module loading itself: the mode a volume mounts with lives in
+//! a file, and `ferrite mount` reads it back after a restart (F-103). Every mount and unmount appends
+//! exactly one record to the event log, so a UI has one add and one remove per volume to show
+//! (F-105).
+//!
+//! State lives in `$FERRITE_STATE_DIR`, or `~/Library/Application Support/Ferrite` — the file is
+//! plain text so it can be read, diffed and repaired with `cat` and `grep`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const MODE_RW: &str = "rw";
+pub const MODE_RO: &str = "ro";
+
+/// One volume's remembered settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeEntry {
+    pub image: String,
+    pub mode: String,
+    pub mount_point: Option<String>,
+    pub pid: Option<u32>,
+    pub listen: Option<String>,
+    /// Where to drop the file that asks the server to stop and close the volume cleanly.
+    pub stop_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub kind: String,
+    pub mount_point: String,
+    pub mode: String,
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub automount: bool,
+    pub volumes: Vec<VolumeEntry>,
+}
+
+pub fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("FERRITE_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    Path::new(&home).join("Library/Application Support/Ferrite")
+}
+
+fn volumes_path(dir: &Path) -> PathBuf {
+    dir.join("volumes.txt")
+}
+
+fn events_path(dir: &Path) -> PathBuf {
+    dir.join("events.txt")
+}
+
+/// Parse the volume file. A malformed line is skipped rather than fatal: a settings file that lost a
+/// byte must not stop an unmount.
+pub fn read_state(dir: &Path) -> State {
+    let mut state = State::default();
+    let Ok(text) = std::fs::read_to_string(volumes_path(dir)) else {
+        return state;
+    };
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            ["automount", v] => state.automount = *v == "on",
+            ["volume", image, mode, mount_point, pid, listen, stop] => {
+                state.volumes.push(VolumeEntry {
+                    image: (*image).to_string(),
+                    mode: (*mode).to_string(),
+                    mount_point: nonempty(mount_point),
+                    pid: pid.parse().ok(),
+                    listen: nonempty(listen),
+                    stop_file: nonempty(stop),
+                })
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+pub fn write_state(dir: &Path, state: &State) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "automount\t{}\n",
+        if state.automount { "on" } else { "off" }
+    ));
+    for v in &state.volumes {
+        out.push_str(&format!(
+            "volume\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            v.image,
+            v.mode,
+            v.mount_point.clone().unwrap_or_else(|| "-".into()),
+            v.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+            v.listen.clone().unwrap_or_else(|| "-".into()),
+            v.stop_file.clone().unwrap_or_else(|| "-".into())
+        ));
+    }
+    std::fs::write(volumes_path(dir), out)
+}
+
+fn nonempty(s: &str) -> Option<String> {
+    if s == "-" || s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// The mode a volume should mount with: whatever was last set, read-write by default.
+pub fn mode_for(dir: &Path, image: &str) -> String {
+    read_state(dir)
+        .volumes
+        .into_iter()
+        .find(|v| v.image == image)
+        .map(|v| v.mode)
+        .unwrap_or_else(|| MODE_RW.to_string())
+}
+
+pub fn set_mode(dir: &Path, image: &str, mode: &str) -> std::io::Result<()> {
+    let mut state = read_state(dir);
+    match state.volumes.iter_mut().find(|v| v.image == image) {
+        Some(v) => v.mode = mode.to_string(),
+        None => state.volumes.push(VolumeEntry {
+            image: image.to_string(),
+            mode: mode.to_string(),
+            mount_point: None,
+            pid: None,
+            listen: None,
+            stop_file: None,
+        }),
+    }
+    write_state(dir, &state)
+}
+
+pub fn set_automount(dir: &Path, on: bool) -> std::io::Result<()> {
+    let mut state = read_state(dir);
+    state.automount = on;
+    write_state(dir, &state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mounted(
+    dir: &Path,
+    image: &str,
+    mode: &str,
+    mount_point: &str,
+    pid: u32,
+    listen: &str,
+    stop_file: &Path,
+) -> std::io::Result<()> {
+    let mut state = read_state(dir);
+    let entry = VolumeEntry {
+        image: image.to_string(),
+        mode: mode.to_string(),
+        mount_point: Some(mount_point.to_string()),
+        pid: Some(pid),
+        listen: Some(listen.to_string()),
+        stop_file: Some(stop_file.display().to_string()),
+    };
+    match state.volumes.iter_mut().find(|v| v.image == image) {
+        Some(v) => *v = entry,
+        None => state.volumes.push(entry),
+    }
+    write_state(dir, &state)
+}
+
+fn record_unmounted(dir: &Path, image: &str) -> std::io::Result<()> {
+    let mut state = read_state(dir);
+    if let Some(v) = state.volumes.iter_mut().find(|v| v.image == image) {
+        v.mount_point = None;
+        v.pid = None;
+        v.listen = None;
+        v.stop_file = None;
+    }
+    write_state(dir, &state)
+}
+
+pub fn append_event(dir: &Path, e: &Event) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        e.kind,
+        e.mount_point,
+        e.mode,
+        e.capacity_bytes,
+        e.free_bytes,
+        e.reason.replace('\t', " ")
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_path(dir))?;
+    f.write_all(line.as_bytes())
+}
+
+pub fn read_events(dir: &Path) -> Vec<Event> {
+    let Ok(text) = std::fs::read_to_string(events_path(dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            match f.as_slice() {
+                [kind, mount_point, mode, capacity, free, reason] => Some(Event {
+                    kind: (*kind).to_string(),
+                    mount_point: (*mount_point).to_string(),
+                    mode: (*mode).to_string(),
+                    capacity_bytes: capacity.parse().unwrap_or(0),
+                    free_bytes: free.parse().unwrap_or(0),
+                    reason: (*reason).to_string(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Start `ferrite serve` for this image and mount its export at `mount_point`.
+///
+/// The server prints one line of JSON with its address; that is the whole handshake. The child keeps
+/// running after this process exits, and its pid is remembered so `unmount` can stop it.
+pub fn mount(
+    dir: &Path,
+    exe: &Path,
+    image: &str,
+    mode: &str,
+    mount_point: &str,
+) -> Result<Event, String> {
+    let wal = dir.join("wal");
+    let stop_file = dir.join(format!(
+        "stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve")
+        .arg(image)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--wal")
+        .arg(&wal)
+        .arg("--stop-file")
+        .arg(&stop_file)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if mode == MODE_RO {
+        cmd.arg("--read-only");
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("start server: {e}"))?;
+    let stdout = child.stdout.take().ok_or("server has no stdout")?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stdout);
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read server address: {e}"))?;
+    let addr = json_field(&line, "listen")
+        .ok_or_else(|| format!("server did not print its address: {line}"))?;
+    let port = addr.rsplit(':').next().unwrap_or_default().to_string();
+    let pid = child.id();
+
+    let status = Command::new("/sbin/mount")
+        .arg("-t")
+        .arg("nfs")
+        .arg("-o")
+        .arg(format!(
+            "vers=3,tcp,port={port},mountport={port},nolocks,nobrowse"
+        ))
+        .arg("127.0.0.1:/export")
+        .arg(mount_point)
+        .status()
+        .map_err(|e| format!("mount: {e}"))?;
+    if !status.success() {
+        let _ = child.kill();
+        return Err(format!("mount exited {status}"));
+    }
+
+    record_mounted(dir, image, mode, mount_point, pid, &addr, &stop_file)
+        .map_err(|e| e.to_string())?;
+    let (capacity, free) = capacity_of(mount_point);
+    let event = Event {
+        kind: "add".into(),
+        mount_point: mount_point.to_string(),
+        mode: mode.to_string(),
+        capacity_bytes: capacity,
+        free_bytes: free,
+        reason: reason_for(mode),
+    };
+    append_event(dir, &event).map_err(|e| e.to_string())?;
+    Ok(event)
+}
+
+pub fn unmount(dir: &Path, target: &str) -> Result<Event, String> {
+    let state = read_state(dir);
+    // `target` is a mount point or an image; find the entry either way.
+    let entry = state
+        .volumes
+        .iter()
+        .find(|v| v.mount_point.as_deref() == Some(target) || v.image == target)
+        .cloned()
+        .ok_or_else(|| format!("no ferrite volume at {target}"))?;
+    let point = entry
+        .mount_point
+        .clone()
+        .ok_or_else(|| format!("{} is not mounted", entry.image))?;
+    let status = Command::new("/sbin/umount")
+        .arg(&point)
+        .status()
+        .map_err(|e| format!("umount: {e}"))?;
+    if !status.success() {
+        return Err(format!("umount exited {status}"));
+    }
+    // Ask the server to stop the way a kill cannot: write its stop file, let it flush and clear the
+    // dirty flag, and only force it if it is still there after a few seconds.
+    if let Some(stop) = &entry.stop_file {
+        let _ = std::fs::write(stop, b"stop");
+    }
+    if let Some(pid) = entry.pid {
+        let alive = || -> bool {
+            Command::new("/bin/kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let mut waited = 0;
+        while alive() && waited < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            waited += 1;
+        }
+        if alive() {
+            let _ = Command::new("/bin/kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+    }
+    if let Some(stop) = &entry.stop_file {
+        let _ = std::fs::remove_file(stop);
+    }
+    record_unmounted(dir, &entry.image).map_err(|e| e.to_string())?;
+    let event = Event {
+        kind: "remove".into(),
+        mount_point: point,
+        mode: entry.mode.clone(),
+        capacity_bytes: 0,
+        free_bytes: 0,
+        reason: "unmounted".into(),
+    };
+    append_event(dir, &event).map_err(|e| e.to_string())?;
+    Ok(event)
+}
+
+fn reason_for(mode: &str) -> String {
+    if mode == MODE_RO {
+        "Mounted read-only".to_string()
+    } else {
+        "Mounted read-write; changes go through the journal".to_string()
+    }
+}
+
+/// Capacity and free space of a mount point, via `statfs(1)`-equivalent `df -k`.
+fn capacity_of(mount_point: &str) -> (u64, u64) {
+    let Ok(out) = Command::new("/bin/df").arg("-k").arg(mount_point).output() else {
+        return (0, 0);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(row) = text.lines().nth(1) else {
+        return (0, 0);
+    };
+    let f: Vec<u64> = row
+        .split_whitespace()
+        .filter_map(|c| c.parse::<u64>().ok())
+        .collect();
+    match f.as_slice() {
+        // `df -k`: filesystem, 1024-blocks, used, available, capacity, mounted-on.
+        [total, _used, avail, ..] => (total * 1024, avail * 1024),
+        _ => (0, 0),
+    }
+}
+
+/// The value of a top-level string field in one flat JSON object, without a JSON dependency.
+fn json_field(line: &str, name: &str) -> Option<String> {
+    let key = format!("\"{name}\":\"");
+    let start = line.find(&key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
