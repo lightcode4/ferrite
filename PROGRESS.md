@@ -89,10 +89,29 @@ Decisions made without asking (recorded here as instructed):
 - `verify` no longer flags `VOLUME_DIRTY` on a handle that is itself writable (that bit is this
   session's own); third-party reads still report it. Tests that inspect a crashed volume now assert
   "no *blocking* findings" instead of "no findings".
-- Fortnightly-typed rule: `open_rw` on a volume left dirty by a crash needs the explicit override
-  unless the log directory still holds evidence of that crash (pending journal or marker).
+- The ownership rule, stated plainly: `open_rw` on a volume left dirty by a crash needs the
+  explicit override unless the log directory still holds evidence of that crash (a pending journal
+  or our `mounted` marker). Evidence of ours is replayed; anything else is refused.
 
 Verified: `cargo test -p ferrite-core --test core_txn` → 10 ok (t_107 included);
-`cargo test -p ferrite-core --test fs_names` 9 ok; whole workspace green (112 tests across 20
-binaries), clippy 0 warnings, `fmt --check` clean, spec-lint 78/78 pinned, 12 pending, 0 problems.
+`cargo test -p ferrite-core --test fs_names` 9 ok; the whole workspace green (every suite `ok`,
+including cli 6, core lib 32, core_data 12, core_verify 18, fs_names 9, gate 1, ffi 4), clippy 0
+warnings, `fmt --check` clean, spec-lint 78/78 pinned, 12 pending, 0 problems.
 Pending: F-101…F-106, F-108, F-503, F-602…F-605 — all blocked on Xcode/signing/VM, not on code.
+
+### 2026-12-22 — queue exhausted
+
+Everything in the plan that this machine can verify is now done: 78 of 78 declared features are
+pinned to a passing test, and the twelve that remain are the ones whose definition of done includes
+a macOS host that can sign and load an FSModule:
+
+- `F-101`…`F-106`, `F-108`, `F-503` need `xcodebuild` + a signing identity to produce a signed
+  `FerriteFSModule.appex`, and a machine allowed to load it (`xcodebuild` is absent here; only the
+  Command Line Tools are installed).
+- `F-602`, `F-604`, `F-605` need Xcode, a Developer ID identity and a clean VM for the
+  notarise/install/uninstall/update cycle.
+- `F-603` needs the app target that `F-602` builds before a licence gate can be exercised.
+
+Unblocking any of them is a change of machine, not of code: `make app` and `make gate-e2e` are the
+two targets that must exist next, and they cannot be written honestly before Xcode is present. No
+further work was invented to look busy; the next commit should come from that machine.
