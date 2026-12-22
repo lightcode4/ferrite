@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Ferrite</string>
+	<key>CFBundleExecutable</key>
+	<string>FerriteFSModule</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.lightcode4.ferrite.fsmodule</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>FerriteFSModule</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.4</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.fskit.fsmodule</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>FerriteFSModule.FerriteExtension</string>
+	</dict>
+	<key>EXAppExtensionAttributes</key>
+	<dict>
+		<!-- The name `mount -t` takes, and what Finder shows. -->
+		<key>FSShortName</key>
+		<string>ferrite</string>
+		<key>FSName</key>
+		<string>Ferrite</string>
+		<!-- NTFS lives on block devices; without this FSKit never offers us a disk. -->
+		<key>FSSupportsBlockResources</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

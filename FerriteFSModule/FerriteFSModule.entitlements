@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The one restricted entitlement this product needs: FSKit refuses to load a module that
+	     does not carry it, and Apple grants it to a paid team (a provisioning profile signs it).
+	     Nothing here weakens SIP or asks for a kernel extension. -->
+	<key>com.apple.developer.fskit.fsmodule</key>
+	<true/>
+</dict>
+</plist>

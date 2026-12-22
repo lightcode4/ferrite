@@ -133,6 +133,10 @@ crates/
 apps/
   Ferrite/                # SwiftUI menu-bar + volume panel app
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
+    Sources/              # FerriteExtension, FerriteFileSystem (probe/load), FerriteFSVolume
+    Bridge/               # FerriteBridge.swift + main.swift (`make bridge-check`)
+    Resources/Info.plist  # the extension point, principal class, FSShortName
+    FerriteFSModule.entitlements  # exactly one key: com.apple.developer.fskit.fsmodule
   FerriteHelper/          # privileged helper (SMAppService daemon) for mount/format
 tests/
   fixtures/               # fixture generator inputs + manifest (images are generated, not committed)
@@ -194,6 +198,11 @@ cargo run -p xtask -- spec-lint --strict   # same, but pending platform-bound te
 cargo run --release -p xtask -- bench  # create/read/enumerate/unlink timing, `--files N --kb K`
 # Planned, not yet in the tree:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
+make appex                            # build + sign the FSKit extension bundle (F-109, needs Xcode)
+cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
+# `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
+# It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
+# loadable build needs an Apple Development identity for a paid team (see PROGRESS.md).
 make app                              # build + codesign app, extension, helper (needs Xcode)
 make gate-e2e                         # real-volume E2E: mount, write, unmount, verify (needs admin)
 ```
@@ -305,6 +314,16 @@ never says "clean" about a volume that still has findings.
   and not the other fails the build. Adding an export means editing both files in the same commit.
   Swift declares nothing itself — `FerriteFSModule/Bridge/FerriteBridge.swift` imports the header,
   and `make bridge-check` runs it against a freshly formatted image.
+- **One bundle:** the FSKit module is built by `make appex` and by nothing else — the rule links a
+  Mach-O *bundle*, lints both plists, signs, verifies the signature, and asserts the binary links
+  `FSKit.framework` and carries `FerriteExtension`. `crates/ferrite-ffi/tests/appex.rs` (T-109) reads
+  the same contract from the repository, so a plist or Makefile edit that breaks it fails `cargo test`.
+  Do not write an Xcode project for this: a project that is not in the tree cannot be reviewed, and
+  the bundle is four files and three directories.
+- **Entitlement honesty:** claims about the module are allowed only where they are true.
+  The signature on this machine is ad-hoc, an ad-hoc `MH_BUNDLE` carries no entitlements, and FSKit
+  will not load a module without `com.apple.developer.fskit.fsmodule`. Say "builds and signs", never
+  "mounts", until `e2e_mount` passes on a signed build.
 - **Error model:** one `Error` enum; `Error::errno` is the single mapping to POSIX, and the ABI
   returns those numbers directly. Core never invents errno codes at call sites.
 - **Block I/O:** all reads/writes go through `trait BlockDevice`. Tests use `MockDevice` and

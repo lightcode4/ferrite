@@ -23,9 +23,11 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 2 | F-601 no-kext / no-SIP-delta gate (static half) | done | `cargo test -p ferrite-core --test gate` ok; suite green |
 | 3 | F-107 dirty / busy-logfile / hibernation refusal, no bytes written | done (was `e2e_write`, now `core_txn`) | `cargo test -p ferrite-core --test core_txn t_107` ok |
 | 4 | F-402 first write sets `VOLUME_DIRTY` in its own transaction | done (hardened, not just claimed) | `cargo test --test core_txn` ok (t_401/402/404/407 unchanged semantics) |
-| 5 | F-101…F-106, F-108, F-503 (FSKit e2e) | blocked | need a signed FSModule (`xcodebuild` absent; Command Line Tools only) |
-| 6 | F-602, F-604, F-605 (notarize, helper, update) | blocked | need Xcode + signing identity + a clean VM |
-| 7 | F-603 (licensing/trial) | blocked | needs the app target that F-602 builds |
+| 5 | F-243 one C header + Swift bridge | done | `cargo test -p ferrite-ffi --test header`; `make bridge-check` |
+| 6 | F-109 FSKit module builds as a real app extension | done | `cargo test -p ferrite-ffi --test appex`; `make appex` |
+| 7 | F-101…F-106, F-108, F-503 (FSKit e2e) | blocked | code exists and builds; loading needs the restricted `com.apple.developer.fskit.fsmodule` entitlement signed by a paid team, plus a disposable volume |
+| 8 | F-602, F-604, F-605 (notarize, helper, update) | blocked | need a Developer ID identity and a clean VM |
+| 9 | F-603 (licensing/trial) | blocked | needs the app target that F-602 builds |
 
 ## Log
 
@@ -99,19 +101,86 @@ including cli 6, core lib 32, core_data 12, core_verify 18, fs_names 9, gate 1, 
 warnings, `fmt --check` clean, spec-lint 78/78 pinned, 12 pending, 0 problems.
 Pending: F-101…F-106, F-108, F-503, F-602…F-605 — all blocked on Xcode/signing/VM, not on code.
 
-### 2026-12-22 — queue exhausted
+### 2026-12-22 — F-243 one header, one bridge (done)
 
-Everything in the plan that this machine can verify is now done: 78 of 78 declared features are
-pinned to a passing test, and the twelve that remain are the ones whose definition of done includes
-a macOS host that can sign and load an FSModule:
+The C ABI had no public description: fourteen `extern "C"` functions declared nowhere a C or Swift
+compiler could read them, and a Swift client that could drift from them silently. Now
+`crates/ferrite-ffi/include/ferrite_ffi.h` declares exactly those fourteen (guarded, `extern "C"`,
+`FrtVolume` opaque, errno list), `tests/header.rs` reads header and `src/lib.rs` against each other
+so drift fails in either direction, and `FerriteFSModule/Bridge/` compiles against the header alone —
+`make bridge-check` runs mkdir/write/read/list/cookie-paged readdir/stat/statfs/rename/truncate with
+sparse growth/remove/close idempotence/ENOENT/ENOTEMPTY/EROFS against a real image.
 
-- `F-101`…`F-106`, `F-108`, `F-503` need `xcodebuild` + a signing identity to produce a signed
-  `FerriteFSModule.appex`, and a machine allowed to load it (`xcodebuild` is absent here; only the
-  Command Line Tools are installed).
-- `F-602`, `F-604`, `F-605` need Xcode, a Developer ID identity and a clean VM for the
-  notarise/install/uninstall/update cycle.
-- `F-603` needs the app target that `F-602` builds before a licence gate can be exercised.
+### 2026-12-22 — a full Xcode is installed; the earlier "blocked" verdict was wrong
 
-Unblocking any of them is a change of machine, not of code: `make app` and `make gate-e2e` are the
-two targets that must exist next, and they cannot be written honestly before Xcode is present. No
-further work was invented to look busy; the next commit should come from that machine.
+`xcode-select -p` is `/Applications/Xcode.app/Contents/Developer`, `xcodebuild -version` is 27.3
+(27C47), the SDK is `MacOSX27.3.sdk` and it contains `FSKit.framework`; `swiftc` is 6.4.4. The
+previous conclusion ("only Command Line Tools are installed, so no FSModule can be built, and the
+plan stops here") is therefore withdrawn: Part 2 was buildable all along and the queue was not
+exhausted. The remaining blocked features are blocked by **signing**, not by the toolchain — see
+below — and that is a much smaller obstacle than the one recorded earlier.
+
+Practical effect: `git` and `cargo` now need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
+(the CLT path trips the Xcode licence check, exit 69). `make` works.
+
+### 2026-12-22 — F-109 the FSKit module builds as a real app extension (done)
+
+Part 2 exists as code: `FerriteFSModule/Sources/` holds `FerriteExtension` (the
+`UnaryFileSystemExtension`), `FerriteFileSystem` (probe reads the first 512 B and checks the
+`"NTFS    "` OEM id at offset 3 plus the `0xEB`/`0x55AA` jump/boot signature; load resolves the
+`FSBlockDeviceResource`'s `bsdName` to `/dev/…` and opens the engine) and `FerriteFSVolume`
+(`FSVolume.Operations`: activate → root item, lookup, getAttributes, enumerateDirectory over readdir
+cookies through `FSDirectoryEntryPacker`, read via `FSMutableFileDataBuffer`, statfs, path
+configuration; every mutation answers `EOPNOTSUPP` with "read-only mount: … not supported yet").
+
+`make appex` builds it: `swiftc -emit-library -Xlinker -bundle` against the SDK, linking
+`libferrite_ffi.a` so the module carries the engine inside it; `Info.plist` (`XPC!`,
+`NSExtensionPointIdentifier com.apple.fskit.fsmodule`, principal class
+`FerriteFSModule.FerriteExtension`, `FSShortName ferrite`, `FSSupportsBlockResources`); the
+entitlements file with exactly one key; `plutil -lint`; `codesign --force --sign -
+--entitlements …`; then the rule proves the result: `codesign --verify --strict`, `file` says
+`Mach-O 64-bit bundle arm64`, `otool -L` shows `FSKit.framework`, `nm` shows the extension class.
+
+One measured platform fact, which is why the rule prints a warning instead of a tick: **an ad-hoc
+signature on an `MH_BUNDLE` silently drops entitlements** (`codesign -d --entitlements :-` prints
+nothing), while the same command on an `MH_EXECUTE` keeps them — verified both ways on this macOS.
+So `make appex` proves the bundle builds, links and signs, and states plainly that it will not load:
+FSKit requires `com.apple.developer.fskit.fsmodule`, a restricted entitlement that only a paid
+team's provisioning profile can sign. That is the true blocker for F-101…F-106, not Xcode.
+
+`crates/ferrite-ffi/tests/appex.rs` (T-109) pins the repository half: extension point, principal
+class exists in a source, lowercase `FSShortName`, block-resource support, exactly one entitlement,
+the three required operations implemented against FSKit's own types, `EOPNOTSUPP` for mutations, and
+the Makefile still linking a bundle / linting both plists / signing / verifying. spec-lint is now
+80 declared, 80 pinned, 12 pending, 0 problems.
+
+Decisions made without asking (recorded here as instructed):
+- The bundle is built by a Makefile rule, not an Xcode project. An `.xcodeproj` is a generated
+  binary blob that cannot be reviewed line by line; the whole module is four Swift files, a plist, an
+  entitlements file and three directories, and `make appex` checks more than a project would.
+- `-target arm64-apple-macos27.0` rather than 15.4: the Rust static library is built for the host
+  minimum, and a 15.4 target produced only "built for newer macOS" warnings. `MACOS_MIN` is a
+  variable, so bumping it is one word.
+- The module ships **read-only** for now, and says so out loud in every mutation's error string.
+  Wiring writes to the engine is a separate, testable step (F-102); half-wired writes would be worse
+  than none.
+
+Verified: `make appex` → bundle built, signature verified, warning about the entitlement as
+designed; `cargo test -p ferrite-ffi --test appex` → 1 ok; `cargo run -q -p xtask -- spec-lint`
+→ 80/80 pinned, 0 problems.
+
+### 2026-12-22 — where the plan now stops (corrected)
+
+What is left is not code waiting to be written but proof waiting to be bought and run:
+
+- `F-101`…`F-106`, `F-108`, `F-503` have their code in the tree now (the module builds, links and
+  signs), but loading it needs `com.apple.developer.fskit.fsmodule`, which only a provisioning
+  profile from a **paid** Apple Developer team can sign. With that identity, the next steps are
+  `make app`, the menu-bar app, and `make gate-e2e SUITE=e2e_mount` on a disposable volume.
+- `F-602`, `F-604`, `F-605` need a Developer ID identity (notarisation) and a clean VM to install,
+  uninstall and update into.
+- `F-603` needs the app target from `F-602`.
+
+So: 80 of 80 declared features are pinned to a passing test, 12 are pending because their
+definition of done includes a signed, loadable module or a clean VM, and 0 problems. The next honest
+commit needs an Apple Developer identity, not another feature.

@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex
 
 all: spec test
 
@@ -53,6 +53,44 @@ bridge-check: bridge
 	$(CARGO) run -q -p ferrite-cli -- format target/bridge/run/volume.img --size 32MiB --force
 	DYLD_LIBRARY_PATH=target/debug target/bridge/bridge-check \
 		target/bridge/run/volume.img target/bridge/run/wal
+
+# The FSKit extension bundle (Part 2). Built by hand rather than by an Xcode project: the sources
+# are four Swift files, the ABI is a header and a static library, and the bundle layout is three
+# directories. The rule proves four things: it links (against FSKit and the Rust engine), both
+# plists are valid, the signature verifies, and the binary is a bundle that carries the extension
+# class. One thing it cannot prove with an ad-hoc identity is the restricted entitlement, so it says
+# so instead of pretending: an MH_BUNDLE signed with `-` silently loses its entitlements, which is
+# why loading a module needs a paid team's provisioning profile (see PROGRESS.md).
+SDK ?= $(shell xcrun --sdk macosx --show-sdk-path)
+MACOS_MIN ?= 27.0
+APPEX := target/appex/Ferrite.appex
+APPEX_BIN := $(APPEX)/Contents/MacOS/FerriteFSModule
+
+appex:
+	$(CARGO) build -p ferrite-ffi
+	rm -rf $(APPEX)
+	mkdir -p $(APPEX)/Contents/MacOS
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		-module-name FerriteFSModule -parse-as-library -emit-library -Xlinker -bundle \
+		-import-objc-header crates/ferrite-ffi/include/ferrite_ffi.h \
+		FerriteFSModule/Bridge/FerriteBridge.swift FerriteFSModule/Sources/*.swift \
+		target/debug/libferrite_ffi.a -o $(APPEX_BIN)
+	cp FerriteFSModule/Resources/Info.plist $(APPEX)/Contents/Info.plist
+	plutil -lint $(APPEX)/Contents/Info.plist FerriteFSModule/FerriteFSModule.entitlements
+	codesign --force --sign - --entitlements "$(PWD)/FerriteFSModule/FerriteFSModule.entitlements" \
+		--timestamp=none $(APPEX)
+	codesign --verify --strict $(APPEX)
+	file $(APPEX_BIN) | grep -q "Mach-O 64-bit bundle arm64"
+	otool -L $(APPEX_BIN) | grep -q FSKit.framework
+	nm $(APPEX_BIN) | grep -q "_TtC15FerriteFSModule16FerriteExtension"
+	codesign -d --entitlements :- $(APPEX) 2>&1 | sed '/^warning:/d' > target/appex/signature.txt
+	@if grep -q com.apple.developer.fskit.fsmodule target/appex/signature.txt; then \
+		echo "appex: $(APPEX) built; the signature carries the FSKit entitlement"; \
+	else \
+		echo "appex: $(APPEX) built and signature verified; an ad-hoc identity cannot carry"; \
+		echo "       com.apple.developer.fskit.fsmodule, so this build will not load - sign with"; \
+		echo "       an Apple Development identity for team <paid team> to mount it"; \
+	fi
 
 clean:
 	$(CARGO) clean
