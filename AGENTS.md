@@ -300,6 +300,11 @@ never says "clean" about a volume that still has findings.
   ABI is total: null handles and null paths return `EINVAL`, out-parameters are written only on
   success, and every string or buffer handed out is freed by exactly one `frt_free_*`. New `unsafe`
   elsewhere requires an ADR.
+- **One header:** `crates/ferrite-ffi/include/ferrite_ffi.h` is the ABI's only public description,
+  and `crates/ferrite-ffi/tests/header.rs` (T-243) reads it next to `src/lib.rs`: a function in one
+  and not the other fails the build. Adding an export means editing both files in the same commit.
+  Swift declares nothing itself — `FerriteFSModule/Bridge/FerriteBridge.swift` imports the header,
+  and `make bridge-check` runs it against a freshly formatted image.
 - **Error model:** one `Error` enum; `Error::errno` is the single mapping to POSIX, and the ABI
   returns those numbers directly. Core never invents errno codes at call sites.
 - **Block I/O:** all reads/writes go through `trait BlockDevice`. Tests use `MockDevice` and
