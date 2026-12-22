@@ -18,7 +18,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck dist distcheck
+.PHONY: all test quick check spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck dist distcheck
 
 all: spec test
 
@@ -29,6 +29,13 @@ test:
 # Same suite minus the long allocation stress test, for the inner loop.
 quick:
 	FERRITE_STRESS_SECS=$(STRESS) $(CARGO) test --lib --tests -- --skip t_302_alloc_extend_overwrite
+
+# The same gates CI runs on a push (.github/workflows/ci.yml), for when the answer is wanted now.
+check:
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) test --workspace
+	$(CARGO) run -q -p xtask -- spec-lint
 
 # INV-7: every feature has exactly one test, and that test exists.
 spec:

@@ -1,0 +1,76 @@
+name: ci
+
+# What can be proved on a machine we do not own.
+#
+# The engine, the protocol and the gates are pure Rust, so they run here on every push. What cannot
+# run here is anything that needs this project's own Xcode (the Swift half is built against the SDK
+# that is installed) or a real mount: `e2e_mount` needs `/sbin/mount` to succeed for an unprivileged
+# user, which hosted runners do not promise, and `dist` needs the built bundles. Those stay local,
+# are listed in SPEC.md's suite table, and `make check` is the local equivalent of this file.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: engine, protocol, gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is the target; Linux is where a cross-platform claim would break first, so it is
+        # checked rather than assumed. The Swift app and the extension do not build on Linux.
+        os: [macos-14, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+
+      - name: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: format
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: tests
+        run: cargo test --workspace
+
+      - name: spec-lint
+        run: cargo run -q -p xtask -- spec-lint
+
+      - name: the binary runs
+        run: |
+          cargo run -q -p ferrite-cli -- image create /tmp/ci.img --size 33554432 --label CI
+          cargo run -q -p ferrite-cli -- info /tmp/ci.img | grep -q CI
+
+  # A push that changes what the release is must not be able to skip the honesty gate.
+  release-claims:
+    name: release claims match the tree
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test -p ferrite-core --test gate -- --nocapture
+      - run: make -n app >/dev/null && echo "the app target is wired"
