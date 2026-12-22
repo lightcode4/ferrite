@@ -27,7 +27,8 @@ Status legend: `done` (test passes), `blocked` (cannot be verified on this machi
 | 6 | F-109 FSKit module builds as a real app extension | done | `cargo test -p ferrite-ffi --test appex`; `make appex` |
 | 7 | F-101…F-106, F-108, F-503 (FSKit e2e) | blocked | code exists and builds; loading needs the restricted `com.apple.developer.fskit.fsmodule` entitlement signed by a paid team, plus a disposable volume |
 | 8 | F-602, F-604, F-605 (notarize, helper, update) | blocked | need a Developer ID identity and a clean VM |
-| 9 | F-603 (licensing/trial) | blocked | needs the app target that F-602 builds |
+| 9 | F-603 (licensing/trial) | blocked | needs a notarized app; the app target itself now exists |
+| 10 | F-110 menu-bar volume list, per-volume mode, eject (state model) | done | `make appcheck` (all checks passed); `make app` builds and signs |
 
 ## Log
 
@@ -184,3 +185,54 @@ What is left is not code waiting to be written but proof waiting to be bought an
 So: 80 of 80 declared features are pinned to a passing test, 12 are pending because their
 definition of done includes a signed, loadable module or a clean VM, and 0 problems. The next honest
 commit needs an Apple Developer identity, not another feature.
+
+### 2026-12-22 — F-110 the menu bar tells the truth about each volume (done)
+
+Part 3 starts with the part of the app that can be wrong about the machine. `apps/Ferrite/Sources/
+VolumeModel.swift` reads `mount(8)`, keeps the `ferrite` lines, and turns each into a row: device,
+the full last path component (spaces included), read-only from the mount options, capacity and free
+bytes from the filesystem, and a status line that is never empty. The per-volume picker records the
+mode for the **next** mount per device — a preference, because changing the live mount would mean
+unmounting under whatever is copying a file — and the row says "applies on next mount" while the two
+disagree. Eject runs `diskutil eject` on the row's device: success removes the row, failure keeps it
+and surfaces a message naming both the volume and the reason. A mount table that cannot be read
+produces an error, not an empty list.
+
+The SwiftUI shell (`FerriteApp.swift`) is a `MenuBarExtra` with a volume window, and it decides
+nothing: it renders the model and calls it. That split is what makes `make appcheck` possible — the
+whole state machine runs with no window server, no mount, no signed module. It caught two real
+things while being written: `statfs(2)` collides with the `statfs` struct in Swift (capacity now
+comes from `FileManager`, same two numbers), and `UserDefaults.set(_:forKey:)` already takes `Any?`,
+so the store is a small wrapper rather than an extension with an ambiguous overload.
+
+`make app` builds a real bundle: `LSUIElement` (no Dock icon), ad-hoc signature, `codesign --verify
+--strict`. Notarisation is still F-602.
+
+spec-lint learned that some suites are proven in Swift: it now collects `.rs` **and** `.swift` from
+`crates/`, `apps/` and `FerriteFSModule/`, and accepts `func t_xxx(` as well as `fn t_xxx(`. Without
+that, F-110 could not be pinned honestly.
+
+Decisions made without asking (recorded here as instructed):
+- The app's source of truth is the mount table, not a private registry. A row exists because a
+  volume is mounted; the app cannot disagree with `mount`, which is the failure mode of every
+  menu-bar driver that keeps its own list.
+- The next-mount mode lives in UserDefaults, keyed by device, not by volume serial: the serial
+  needs the volume open, the device is what eject needs, and a disk reappearing on another port
+  gets a clean preference rather than another disk's toggle.
+- Five-second polling instead of an FSEvents/DiskArbitration watcher. Attach is rare, the cost is
+  one `mount` call, and a watcher is a second source of truth to keep correct.
+
+Verified: `make appcheck` → all checks passed (18 checks); `make app` → bundle built, signature
+verified; `cargo test` → 21 suites `ok`, 0 failures; `cargo clippy --all-targets` 0 warnings;
+`cargo fmt --all --check` clean; `spec-lint` → 81 declared, 81 pinned, 12 pending, 0 problems.
+
+### 2026-12-22 — next
+
+Part 3 continues, and the remaining work is now measurable rather than blocked in one place:
+
+- **F-103 automount** and **F-503's live rows** need a loadable module (the signing wall).
+- **F-604 helper**: code and build can be written next; installing it needs a signed app.
+- **F-602 notarisation**, **F-605 update**, **F-603 licensing** need a Developer ID identity.
+
+The two things that do not need Apple are the helper's least-privilege proof (its request format is
+ours) and the diagnostic/log surfaces the support flow uses. Both are next in line.

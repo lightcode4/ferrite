@@ -169,6 +169,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | F-107 | Three fixtures — `VOLUME_DIRTY` set, non-empty `$LogFile`, `/hiberfil.sys` present — each refuse a read-write mount with its own reason (`VOLUME_DIRTY`, `BUSY_LOGFILE`, `HIBERNATED`), the image is byte-identical afterwards (nothing replayed, no dirty bit, no session marker, no staged transaction), and each still mounts read-only; the explicit override mounts RW, writes the decision to the session log and closes clean. A dirty bit that is ours (staged journal, or our marker in the log directory) is replayed instead of refused. | `T-107` `t_107_dirty_guards_mount_ro_no_write` | `core_txn` |
 | F-108 | Three volumes mounted simultaneously; a 200 MB write on A completes while B and C serve reads with p95 latency within 2× of their solo baseline; unmounting A does not disturb B or C. | `T-108` `t_108_three_volumes_independent` | `e2e_write` |
 | F-109 | The module is a well-formed FSKit app extension: `Info.plist` declares the `com.apple.fskit.fsmodule` extension point, a principal class `FerriteFSModule.FerriteExtension` that exists in the sources, a lowercase `FSShortName` (the `mount -t` token) and `FSSupportsBlockResources`; the entitlements file asks for `com.apple.developer.fskit.fsmodule` and nothing else; the sources implement `probeResource`, `loadResource` and `unloadResource` against `FSProbeResult`, `FSVolume.Operations` and `FSDirectoryEntryPacker`; and `make appex` builds a Mach-O bundle that links `FSKit.framework`, carries the extension class, lints both plists, signs and verifies the signature. Loading a signed module (the `e2e_mount` half) needs the restricted entitlement, which a paid team's provisioning profile signs. | `T-109` `t_109_fskit_module_bundle_declares_and_implements_the_extension` | `appex` |
+| `app` | macOS + Xcode | `make appcheck` and `make app` | the menu-bar state model (mount table, mode preference, eject) and that the app bundle builds and signs |
 
 ### 4.2 Namespace and metadata semantics
 
@@ -272,6 +273,12 @@ and nothing is called shipped until both have run.
 | F-605 | Update check refuses a package with a bad signature, refuses to install while any volume is mounted, installs a valid package and preserves mount toggles; no data loss if the app is killed mid-update. | `T-605` `t_605_signed_update_gated` | `gate` |
 
 ---
+
+### 4.7 Product surface — the menu bar's state
+
+| F | Acceptance criteria | Test | Suite |
+|---|---|---|---|
+| F-110 | `mount` output filtered to `ferrite` yields one row per volume, ordered by mount point, with the device, the full last path component (spaces included), the read-only flag taken from the mount options and capacity/free bytes from the filesystem; a row's next-mount mode defaults to read-write, persists per device and survives a relaunch; `modeIsApplied` is false while the live mount disagrees with the preference; eject removes the row and calls the right device, a failing eject keeps the row and an error message naming both the volume and the reason; a source that cannot read the table produces an error message instead of an empty machine; byte and capacity labels are stable. `make appcheck` runs this headlessly; the SwiftUI shell over it is built by `make app`. | `T-110` `t_110_volume_model_reflects_and_persists` | `app` |
 
 ## 5. Test system
 

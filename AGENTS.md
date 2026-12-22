@@ -131,7 +131,10 @@ crates/
   ferrite-cli/            # `ferrite` CLI (thin over core)
   ferrite-ffi/            # C ABI (`frt_*`) exposing the VFS to Swift; no business logic (F-239)
 apps/
-  Ferrite/                # SwiftUI menu-bar + volume panel app
+  Ferrite/                # SwiftUI menu-bar + volume window (`make app`)
+    Sources/VolumeModel.swift   # mount table + per-volume mode + eject — no SwiftUI, so it is testable
+    Sources/FerriteApp.swift    # MenuBarExtra + volume list; renders the model, decides nothing
+    Tests/main.swift            # `make appcheck`: the model against a fake source and a memory store
   FerriteFSModule/        # FSUnaryFileSystem app extension (Swift) → ferrite-bridge
     Sources/              # FerriteExtension, FerriteFileSystem (probe/load), FerriteFSVolume
     Bridge/               # FerriteBridge.swift + main.swift (`make bridge-check`)
@@ -199,6 +202,8 @@ cargo run --release -p xtask -- bench  # create/read/enumerate/unlink timing, `-
 # Planned, not yet in the tree:
 cargo xtask fixture                   # build NTFS test images (requires `mkntfs`, dev-only)
 make appex                            # build + sign the FSKit extension bundle (F-109, needs Xcode)
+make appcheck                         # the menu-bar state model, headless: mount table, mode, eject (F-110)
+make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
 # `make appex` proves the bundle builds, links FSKit + the Rust engine, and that its signature verifies.
 # It cannot prove the module *loads*: an ad-hoc signature on an MH_BUNDLE drops entitlements, so a
@@ -324,6 +329,10 @@ never says "clean" about a volume that still has findings.
   The signature on this machine is ad-hoc, an ad-hoc `MH_BUNDLE` carries no entitlements, and FSKit
   will not load a module without `com.apple.developer.fskit.fsmodule`. Say "builds and signs", never
   "mounts", until `e2e_mount` passes on a signed build.
+- **The app decides nothing:** `VolumeModel` owns every judgement (which rows exist, what the
+  next-mount mode is, whether an eject failed and why); `FerriteApp.swift` only renders it. That is
+  what lets `make appcheck` run the whole state machine with no window server — and it is why a UI
+  change is not allowed to grow logic of its own.
 - **Error model:** one `Error` enum; `Error::errno` is the single mapping to POSIX, and the ABI
   returns those numbers directly. Core never invents errno codes at call sites.
 - **Block I/O:** all reads/writes go through `trait BlockDevice`. Tests use `MockDevice` and

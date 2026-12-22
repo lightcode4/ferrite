@@ -1,0 +1,280 @@
+// VolumeModel — what the menu bar shows, with no UI attached.
+//
+// Everything here is Foundation: the table of mounted Ferrite volumes, the per-volume
+// next-mount mode, and eject. The SwiftUI layer above it only renders this, which is what makes
+// the behaviour testable without a mount, a window server or a signed module (`make appcheck`).
+//
+// The truth about what is mounted comes from `mount(8)` filtered to `ferrite`: FSKit registers the
+// filesystem type, so a volume served by our module is visible there and nowhere else. Capacity
+// comes from `statfs` on the mount point. What Ferrite has decided — the mode the *next* mount
+// should use — is not on disk in the volume; it is our own preference, so it lives in
+// UserDefaults and is replayed on the next mount.
+
+import Foundation
+
+/// One mounted volume, as the menu bar needs it.
+public struct VolumeRecord: Equatable {
+    /// The device (`/dev/disk4s1`) — stable while attached, and what eject needs.
+    public var device: String
+    /// The last path component of the mount point, which is what a person calls the volume.
+    public var name: String
+    public var mountPoint: String
+    /// What this mount actually is, right now — not what the user asked for.
+    public var readOnly: Bool
+    public var capacityBytes: UInt64
+    public var freeBytes: UInt64
+    /// Never empty: "Read-write", "Read-only (mounted read-only by the module)", or a refusal code.
+    public var statusReason: String
+
+    public init(
+        device: String,
+        name: String,
+        mountPoint: String,
+        readOnly: Bool,
+        capacityBytes: UInt64,
+        freeBytes: UInt64,
+        statusReason: String
+    ) {
+        self.device = device
+        self.name = name
+        self.mountPoint = mountPoint
+        self.readOnly = readOnly
+        self.capacityBytes = capacityBytes
+        self.freeBytes = freeBytes
+        self.statusReason = statusReason
+    }
+}
+
+/// Where records come from and where eject goes. A protocol so the tests can answer without a
+/// disk, and so the real implementation stays a thin shell over `mount` and `statfs`.
+public protocol VolumeSource {
+    func list() throws -> [VolumeRecord]
+    func eject(record: VolumeRecord) throws
+}
+
+/// Small key-value store: UserDefaults in the app, a dictionary in tests.
+public protocol PreferenceStore: AnyObject {
+    func string(forKey key: String) -> String?
+    func set(_ value: String?, forKey key: String)
+}
+
+/// The app's store. A wrapper rather than a `UserDefaults` extension: `UserDefaults.set(_:forKey:)`
+/// already takes `Any?`, and an overload would make every call site a guessing game.
+public final class DefaultsStore: PreferenceStore {
+    private let defaults: UserDefaults
+    public init(suite: String? = nil) {
+        defaults = suite.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+    }
+    public func string(forKey key: String) -> String? { defaults.string(forKey: key) }
+    public func set(_ value: String?, forKey key: String) {
+        if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+    }
+}
+
+/// The one place the menu bar's state lives.
+public final class VolumeModel {
+    public enum NextMountMode: String {
+        case readOnly = "ro"
+        case readWrite = "rw"
+
+        public var label: String {
+            switch self {
+            case .readOnly: "Read-only"
+            case .readWrite: "Read-write"
+            }
+        }
+    }
+
+    /// Prefix for the per-volume keys. The tag is the mount table's own naming, so a volume that
+    /// moves between ports (`disk4s1` → `disk6s1`) starts with a clean preference instead of
+    /// inheriting another disk's toggle.
+    private static let nextModePrefix = "nextMountMode."
+
+    private let source: VolumeSource
+    private let prefs: PreferenceStore
+
+    /// The last failure, surfaced by the UI until the next successful action. Empty means none.
+    public private(set) var lastError: String = ""
+    public private(set) var volumes: [VolumeRecord] = []
+
+    public init(source: VolumeSource, prefs: PreferenceStore) {
+        self.source = source
+        self.prefs = prefs
+    }
+
+    /// Re-read the mount table. Failures are reported, not swallowed: an app that shows an empty
+    /// list when it could not read the table is lying about the machine.
+    public func refresh() {
+        do {
+            volumes = try source.list().sorted { $0.mountPoint < $1.mountPoint }
+            lastError = ""
+        } catch {
+            volumes = []
+            lastError = "Could not read the mount table: \(error)"
+        }
+    }
+
+    /// The mode the *next* mount of this volume will use. Defaults to read-write: that is what a
+    /// user asks for when they install an NTFS driver, and the engine refuses (F-107) when it is
+    /// unsafe, so the default is safe to be optimistic about.
+    public func nextMountMode(for record: VolumeRecord) -> NextMountMode {
+        guard let raw = prefs.string(forKey: Self.nextModePrefix + record.device),
+            let mode = NextMountMode(rawValue: raw)
+        else { return .readWrite }
+        return mode
+    }
+
+    /// Remember the mode for the next mount. The current mount is untouched — changing it would
+    /// mean unmounting under whatever is copying a file.
+    public func setNextMountMode(_ mode: NextMountMode, for record: VolumeRecord) {
+        prefs.set(mode.rawValue, forKey: Self.nextModePrefix + record.device)
+        lastError = ""
+    }
+
+    /// True when the current mount already matches what the user asked for next time.
+    public func modeIsApplied(for record: VolumeRecord) -> Bool {
+        switch nextMountMode(for: record) {
+        case .readOnly: record.readOnly
+        case .readWrite: !record.readOnly
+        }
+    }
+
+    /// Eject one volume. On failure the row stays: a volume that refused to unmount is still
+    /// mounted and must still be visible.
+    public func eject(_ record: VolumeRecord) {
+        do {
+            try source.eject(record: record)
+            volumes.removeAll { $0.device == record.device }
+            lastError = ""
+        } catch {
+            lastError = "Could not eject \(record.name): \(error)"
+        }
+    }
+
+    /// "12.4 GB of 465 GB free" — one line, no locale surprises in tests.
+    public static func capacityLabel(_ record: VolumeRecord) -> String {
+        "\(bytes(record.freeBytes)) of \(bytes(record.capacityBytes)) free"
+    }
+
+    public static func bytes(_ value: UInt64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var value = Double(value)
+        var unit = 0
+        while value >= 1000, unit < units.count - 1 {
+            value /= 1000
+            unit += 1
+        }
+        if unit == 0 { return "\(Int(value)) B" }
+        return String(format: "%.1f %@", value, units[unit])
+    }
+}
+
+/// The real source: `mount` output plus `statfs`.
+public final class MountTableSource: VolumeSource {
+    /// Injected so the tests can parse text without running a process, and so the app can point at
+    /// a different table if it ever needs to.
+    public typealias MountLister = () throws -> String
+    public typealias StatFSEvaluator = (String) -> (capacity: UInt64, free: UInt64)?
+
+    private let listMounts: MountLister
+    private let statfsOf: StatFSEvaluator
+
+    public init(
+        listMounts: @escaping MountLister = MountTableSource.systemMounts,
+        statfsOf: @escaping StatFSEvaluator = MountTableSource.systemStatFS
+    ) {
+        self.listMounts = listMounts
+        self.statfsOf = statfsOf
+    }
+
+    public func list() throws -> [VolumeRecord] {
+        let text = try listMounts()
+        return MountTableSource.parse(text: text, statfs: statfsOf)
+    }
+
+    public func eject(record: VolumeRecord) throws {
+        // `diskutil eject` is the only supported way to ask for an unmount that also releases the
+        // device; a plain `umount` leaves the disk attached and the FSKit session alive.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        process.arguments = ["eject", record.device]
+        let pipe = Pipe()
+        process.standardError = pipe
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let message = String(decoding: data, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw EjectError(message: message.isEmpty ? "diskutil exited \(process.terminationStatus)" : message)
+        }
+    }
+
+    public struct EjectError: Error, CustomStringConvertible {
+        public let message: String
+        public var description: String { message }
+    }
+
+    /// Parse `mount` output. A line is
+    /// `DEVICE on MOUNTPOINT (fstype, opts…)`; mount points may contain spaces, so the options are
+    /// split off from the *last* ` (`, and the device from the first ` on `.
+    public static func parse(
+        text: String,
+        statfs: StatFSEvaluator
+    ) -> [VolumeRecord] {
+        var out: [VolumeRecord] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let optionsStart = line.range(of: " (", options: .backwards),
+                line.hasSuffix(")")
+            else { continue }
+            let head = line[..<optionsStart.lowerBound]
+            let options = line[optionsStart.upperBound...].dropLast()
+            let parts = options.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            guard parts.first == "ferrite" else { continue }
+            guard let onRange = head.range(of: " on ") else { continue }
+            let device = String(head[..<onRange.lowerBound])
+            let mountPoint = String(head[onRange.upperBound...])
+            guard device.hasPrefix("/dev/") else { continue }
+            let readOnly = parts.contains("read-only")
+            let sizes = statfs(mountPoint) ?? (0, 0)
+            out.append(
+                VolumeRecord(
+                    device: device,
+                    name: (mountPoint as NSString).lastPathComponent,
+                    mountPoint: mountPoint,
+                    readOnly: readOnly,
+                    capacityBytes: sizes.capacity,
+                    freeBytes: sizes.free,
+                    statusReason: readOnly
+                        ? "Read-only (mounted read-only)"
+                        : "Read-write"
+                )
+            )
+        }
+        return out
+    }
+
+    public static func systemMounts() throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func systemStatFS(_ path: String) -> (capacity: UInt64, free: UInt64)? {
+        // `FileManager` rather than a raw `statfs(2)` call: the C symbol collides with the `statfs`
+        // struct in Swift, and this API reports the same two numbers (total and available bytes).
+        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
+            let capacity = attrs[.systemSize] as? NSNumber,
+            let free = attrs[.systemFreeSize] as? NSNumber
+        else { return nil }
+        return (capacity.uint64Value, free.uint64Value)
+    }
+}

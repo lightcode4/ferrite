@@ -308,11 +308,15 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
     //    those suites exist).
     let mut corpus = String::new();
     collect_rs(&root.join("crates"), &mut corpus);
+    collect_rs(&root.join("apps"), &mut corpus);
+    collect_rs(&root.join("FerriteFSModule"), &mut corpus);
     let mut pending = 0usize;
     for (feature, (fns, suite)) in &covered {
         let missing: Vec<&String> = fns
             .iter()
-            .filter(|f| !corpus.contains(&format!("fn {f}(")))
+            .filter(|f| {
+                !corpus.contains(&format!("fn {f}(")) && !corpus.contains(&format!("func {f}("))
+            })
             .collect();
         if missing.is_empty() {
             continue;
@@ -322,7 +326,9 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
             println!("pending: {feature} ({suite}) has no test yet");
             pending += 1;
         } else {
-            println!("{feature}: names {missing:?} in suite `{suite}`, which no `fn` defines");
+            println!(
+                "{feature}: names {missing:?} in suite `{suite}`, which no `fn`/`func` defines"
+            );
             problems += 1;
         }
     }
@@ -370,6 +376,8 @@ fn backticked(cell: &str) -> Vec<String> {
     out
 }
 
+/// Collect `.rs` and `.swift` sources: some suites are proven by a Swift harness rather than a Rust
+/// test (`app`), and a pinned test id has to be findable in whichever language owns it.
 fn collect_rs(dir: &Path, out: &mut String) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -378,7 +386,11 @@ fn collect_rs(dir: &Path, out: &mut String) {
         let path = e.path();
         if path.is_dir() {
             collect_rs(&path, out);
-        } else if path.extension().map(|x| x == "rs").unwrap_or(false) {
+        } else if path
+            .extension()
+            .map(|x| x == "rs" || x == "swift")
+            .unwrap_or(false)
+        {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 out.push_str(&text);
                 out.push('\n');

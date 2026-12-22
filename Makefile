@@ -12,7 +12,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex
+.PHONY: all test quick spec bench fmt clippy clean bridge bridge-check appex app appcheck
 
 all: spec test
 
@@ -91,6 +91,31 @@ appex:
 		echo "       com.apple.developer.fskit.fsmodule, so this build will not load - sign with"; \
 		echo "       an Apple Development identity for team <paid team> to mount it"; \
 	fi
+
+# The menu-bar app (Part 3). A SwiftUI shell over `apps/Ferrite/Sources/VolumeModel.swift`, built
+# as a real bundle: no Xcode project, three files, an Info.plist with LSUIElement (no Dock icon).
+# `make appcheck` runs the model headlessly — no window server, no mount, no signed module — because
+# that is the part of the app that can be wrong about the machine.
+APP := target/app/Ferrite.app
+
+appcheck:
+	mkdir -p target/appcheck
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		apps/Ferrite/Sources/VolumeModel.swift apps/Ferrite/Tests/main.swift \
+		-o target/appcheck/appcheck
+	target/appcheck/appcheck
+
+app:
+	rm -rf $(APP)
+	mkdir -p $(APP)/Contents/MacOS
+	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		-module-name Ferrite -parse-as-library -emit-executable \
+		apps/Ferrite/Sources/*.swift -o $(APP)/Contents/MacOS/Ferrite
+	cp apps/Ferrite/Resources/Info.plist $(APP)/Contents/Info.plist
+	plutil -lint $(APP)/Contents/Info.plist
+	codesign --force --sign - --timestamp=none $(APP)
+	codesign --verify --strict $(APP)
+	@echo "app: $(APP) built and signed (ad-hoc; notarisation needs a Developer ID, F-602)"
 
 clean:
 	$(CARGO) clean
