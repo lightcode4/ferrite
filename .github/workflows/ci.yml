@@ -27,7 +27,7 @@ jobs:
       matrix:
         # macOS is the target; Linux is where a cross-platform claim would break first, so it is
         # checked rather than assumed. The Swift app and the extension do not build on Linux.
-        os: [macos-14, ubuntu-22.04]
+        os: [macos-13, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
 
@@ -66,7 +66,7 @@ jobs:
   # A push that changes what the release is must not be able to skip the honesty gate.
   release-claims:
     name: release claims match the tree
-    runs-on: macos-14
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
       - run: |

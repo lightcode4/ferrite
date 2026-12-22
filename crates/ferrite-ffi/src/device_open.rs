@@ -177,7 +177,9 @@ fn unused_close(fd: i32) {
     }
 }
 
-#[cfg(test)]
+/// `authopen` is macOS's, so this is the one suite that cannot run on a Linux CI box. The rest of
+/// the workspace does, deliberately: a claim that compiles only on macOS is a claim nobody checks.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
