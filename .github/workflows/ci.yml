@@ -25,9 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is the target; Linux is where a cross-platform claim would break first, so it is
+        # macOS is the target (intel label: this account cannot request arm64 runners); Linux is where a cross-platform claim would break first, so it is
         # checked rather than assumed. The Swift app and the extension do not build on Linux.
-        os: [macos-13, ubuntu-22.04]
+        os: [macos-15-intel, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
 
