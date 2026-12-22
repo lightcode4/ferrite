@@ -103,6 +103,14 @@ fn t_116_dist_is_an_honest_archive() {
     assert!(ok, "checksums do not verify after unpacking: {said}");
     assert!(!said.contains("FAILED"), "a checksum failed: {said}");
 
+    // No AppleDouble litter: `ditto` writes `._name` beside every file unless told not to, and an
+    // archive full of them looks, to the person unpacking it, like something went wrong.
+    let (_, listing) = run(&stage, "find", &[".", "-name", "._*"]);
+    assert!(
+        listing.trim().is_empty(),
+        "the archive carries AppleDouble files: {listing}"
+    );
+
     // The CLI works without a toolchain beside it.
     let (ok, said) = run(&stage, "./ferrite", &["info", "/nonexistent.img", "--json"]);
     assert!(

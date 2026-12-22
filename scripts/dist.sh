@@ -60,7 +60,10 @@ chmod 644 "$STAGE/README.txt" "$STAGE/RELEASE.md"
 
 # `ditto` rather than `zip`: it preserves the code signature and resource forks that a plain zip
 # would strip, and the result still unpacks with `unzip` on any machine.
-( cd "$OUT" && ditto -c -k --keepParent "$NAME" "$ZIP" )
+# `--norsrc --noextattr`: without them `ditto` writes an AppleDouble `._name` beside every file, and
+# the archive then untars into a tree nobody asked for. Signatures live in `_CodeSignature`, not in
+# extended attributes, so nothing that must survive is lost.
+( cd "$OUT" && ditto -c -k --keepParent --norsrc --noextattr "$NAME" "$ZIP" )
 ( cd "$OUT" && shasum -a 256 "$NAME.zip" > "$NAME.zip.sha256" )
 
 echo "dist: $ZIP"
