@@ -62,7 +62,7 @@ bridge-check: bridge
 # so instead of pretending: an MH_BUNDLE signed with `-` silently loses its entitlements, which is
 # why loading a module needs a paid team's provisioning profile (see PROGRESS.md).
 SDK ?= $(shell xcrun --sdk macosx --show-sdk-path)
-MACOS_MIN ?= 27.0
+MACOS_MIN ?= 15.4
 APPEX := target/appex/Ferrite.appex
 APPEX_BIN := $(APPEX)/Contents/MacOS/FerriteFSModule
 

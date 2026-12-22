@@ -14,6 +14,14 @@ enum StateDump {
         let model = VolumeModel(source: MountTableSource(), prefs: DefaultsStore())
         model.refresh()
 
+        // From the bundle, not a literal: `--dump-state` is what a release is checked with, so a
+        // version bump must move it without anyone remembering to edit this file.
+        let info = Bundle.main.infoDictionary ?? [:]
+        let versionLine = VolumeModel.versionLine(
+            short: info["CFBundleShortVersionString"] as? String ?? "0.0.0",
+            build: info["CFBundleVersion"] as? String ?? "0"
+        )
+
         let rows: [String] = model.volumes.map { record in
             let mode = model.modeIsApplied(for: record)
                 ? VolumeModel.modeLabel(record)
@@ -28,7 +36,7 @@ enum StateDump {
             "free_bytes":\(record.freeBytes),\
             "capacity_label":\(quote(VolumeModel.capacityLabel(record))),\
             "status_reason":\(quote(VolumeModel.statusReason(record))),\
-            "version":\(quote(VolumeModel.versionLine(short: "0.1.0", build: "1")))}
+            "version":\(quote(versionLine))}
             """
         }
         print("{\"schema\":1,\"command\":\"dump-state\",\"volumes\":[\(rows.joined(separator: ","))],\"error\":\(quote(model.lastError))}")

@@ -238,6 +238,33 @@ fn t_602_the_release_states_what_it_cannot_do() {
         );
     }
 
+    // What the plist promises and what the binary asks for must be the same number. They were not:
+    // the app shipped claiming 15.4 while every copy of it carried `minos 27.0`, which is a build
+    // that cannot launch on the systems it advertises.
+    let makefile_text = std::fs::read_to_string(root.join("Makefile")).expect("Makefile");
+    let target = makefile_text
+        .lines()
+        .find_map(|l| l.strip_prefix("MACOS_MIN ?= "))
+        .map(str::trim)
+        .expect("the Makefile states a deployment target");
+    for plist in [
+        "apps/Ferrite/Resources/Info.plist",
+        "FerriteFSModule/Resources/Info.plist",
+    ] {
+        let text = std::fs::read_to_string(root.join(plist)).expect("Info.plist");
+        let promised = text
+            .split("<key>LSMinimumSystemVersion</key>")
+            .nth(1)
+            .and_then(|rest| rest.split("<string>").nth(1))
+            .and_then(|rest| rest.split("</string>").next())
+            .map(str::trim)
+            .expect("LSMinimumSystemVersion");
+        assert_eq!(
+            promised, target,
+            "{plist} promises {promised} but the build targets {target}"
+        );
+    }
+
     // The app we do build is signed ad-hoc, which is what the file says.
     let makefile = std::fs::read_to_string(root.join("Makefile")).expect("Makefile");
     assert!(
