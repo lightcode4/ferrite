@@ -132,7 +132,7 @@ func t_110_volume_model_reflects_and_persists() {
     model.refresh()
     model.eject(model.volumes[0])
     check(model.volumes.count == 1, "a failed eject leaves the volume visible")
-    check(model.lastError.contains("Work Disk") && model.lastError.contains("EBUSY"), "a failed eject names the volume and the reason")
+    check(model.visibleError.contains("Work Disk") && model.visibleError.contains("EBUSY"), "a failed eject names the volume and the reason")
 
     // A source that cannot read the table is not an empty machine.
     struct BrokenSource: VolumeSource {
@@ -312,8 +312,18 @@ failing.mountError = CatalogFailure()
 let failingModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: failing)
 failingModel.refresh()
 failingModel.mount(stick)
-check(failingModel.lastError.contains("USB Stick"), "a failed mount names the volume")
-check(failingModel.lastError.contains("authopen"), "the CLI's own reason survives to the window")
+check(failingModel.visibleError.contains("USB Stick"), "a failed mount names the volume")
+check(failingModel.visibleError.contains("authopen"), "the CLI's own reason survives to the window")
+
+// 6b. And it survives the poll. The five-second refresh clears read errors on a healthy machine; an
+//     action's verdict must not be cleared with them, or the sentence is gone before it is read.
+failingModel.refresh()
+failingModel.refresh()
+check(failingModel.visibleError.contains("authopen"), "a poll does not wipe the failure the user is reading")
+check(failingModel.actionError == failingModel.visibleError, "the action's verdict is the one speaking")
+// The next action clears it — a stale verdict would lie about what just happened.
+failingModel.setNextMountMode(.readOnly, forDevice: stick.device)
+check(failingModel.visibleError.isEmpty, "the next action clears the previous verdict")
 check(!failingModel.available.isEmpty, "a disk that failed to mount is still offered")
 
 // 7. A catalog that cannot be read says so instead of showing an empty machine.
@@ -321,7 +331,7 @@ let blind = FakeCatalog()
 blind.listError = CatalogFailure()
 let blindModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog: blind)
 blindModel.refresh()
-check(blindModel.lastError.contains("attached disks"), "an unreadable disk list is admitted")
+check(blindModel.visibleError.contains("attached disks"), "an unreadable disk list is admitted")
 
 t_110_volume_model_reflects_and_persists()
 t_115_the_window_says_only_what_is_true()

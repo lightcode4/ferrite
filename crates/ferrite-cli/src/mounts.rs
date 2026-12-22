@@ -267,8 +267,57 @@ pub fn mount(
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read server address: {e}"))?;
-    let addr = json_field(&line, "listen")
-        .ok_or_else(|| format!("server did not print its address: {line}"))?;
+    let addr = match json_field(&line, "listen") {
+        Some(addr) => addr,
+        None => {
+            // The server died before its handshake line, which means the reason is in its stderr —
+            // an unusable image, a device that needs authorization, a volume Windows did not close.
+            // Reporting "did not print its address" and dropping that sentence is how a real
+            // diagnosis turns into a riddle (seen in the app: mounting a non-NTFS device said
+            // "server did not print its address: " with nothing after the colon).
+            let mut said = String::from_utf8_lossy(&{
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(
+                    &mut child.stderr.take().expect("stderr is piped"),
+                    &mut buf,
+                );
+                buf
+            })
+            .trim()
+            .to_string();
+            if said.is_empty() {
+                let mut rest = String::new();
+                let _ = std::io::Read::read_to_string(&mut reader, &mut rest);
+                said = rest.trim().to_string();
+            }
+            let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
+            // `serve --json` answers in JSON; a person reading a window should see the sentence
+            // inside it, not the envelope.
+            if said.starts_with('{') {
+                if let Some(message) = json_field(&said, "message") {
+                    said = message;
+                }
+            }
+            // The caller adds its own category ("invalid argument: …"), so a sentence that already
+            // carries one would read "invalid argument: invalid argument: …".
+            for prefix in [
+                "invalid argument: ",
+                "i/o error: ",
+                "not found: ",
+                "refused: ",
+            ] {
+                if let Some(rest) = said.strip_prefix(prefix) {
+                    said = rest.to_string();
+                    break;
+                }
+            }
+            return Err(if said.is_empty() {
+                format!("the server stopped before it was ready ({status})")
+            } else {
+                said
+            });
+        }
+    };
     let port = addr.rsplit(':').next().unwrap_or_default().to_string();
     let pid = child.id();
 

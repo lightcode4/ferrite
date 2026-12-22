@@ -476,3 +476,50 @@ fn t_501_format_matches_windows_expectations() {
     assert_eq!(out, "do not lose me");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A mount that cannot start must say *why*.
+///
+/// Seen in the app: mounting something that is not an NTFS volume reported "server did not print its
+/// address: " — the server had died with a real sentence on stderr and the parent dropped it. That is
+/// the difference between a diagnosis and a riddle, and it is exactly the message a person reads in
+/// the window when they click Mount on the wrong disk.
+#[test]
+fn t_606_a_mount_that_cannot_start_says_why() {
+    let dir = scratch("t605");
+    let not_ntfs = dir.join("zeros.img");
+    std::fs::write(&not_ntfs, vec![0u8; 1 << 20]).expect("write");
+    let point = dir.join("mnt");
+    std::fs::create_dir_all(&point).expect("mkdir");
+
+    let (code, said) = ferrite(&[
+        "mount",
+        &not_ntfs.to_string_lossy(),
+        "--at",
+        &point.to_string_lossy(),
+        "--mode",
+        "ro",
+    ]);
+    assert_ne!(
+        code, 0,
+        "an image with no NTFS boot sector cannot mount: {said}"
+    );
+    assert!(
+        !said.contains("did not print its address"),
+        "the server's own reason must survive to the caller: {said}"
+    );
+    assert!(
+        said.contains("NTFS"),
+        "and it must name what is missing: {said}"
+    );
+    assert!(
+        !said.contains("invalid argument: invalid argument:"),
+        "the parent's category is not repeated: {said}"
+    );
+
+    // Nothing was left behind: no mount, no half-recorded volume.
+    let (_, listed) = ferrite(&["volume", "list", "--json"]);
+    assert!(
+        !listed.contains("zeros.img") || listed.contains("\"mount_point\":null"),
+        "a failed mount is not recorded as mounted: {listed}"
+    );
+}

@@ -54,6 +54,7 @@ final class AppState: ObservableObject {
     @Published var volumes: [VolumeRecord] = []
     @Published var available: [AttachedDisk] = []
     @Published var lastError: String = ""
+    @Published var actionError: String = ""
 
     private let model: VolumeModel
     private var timer: Timer?
@@ -69,11 +70,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// What the red line says, by the model's rule rather than a second copy of it.
+    var message: String { actionError.isEmpty ? lastError : actionError }
+
     func refresh() {
         model.refresh()
         volumes = model.volumes
         available = model.available
         lastError = model.lastError
+        actionError = model.actionError
     }
 
     func mount(_ disk: AttachedDisk) {
@@ -100,6 +105,7 @@ final class AppState: ObservableObject {
         model.eject(record)
         volumes = model.volumes
         lastError = model.lastError
+        actionError = model.actionError
     }
 }
 
@@ -133,8 +139,8 @@ struct VolumeList: View {
                 .frame(maxHeight: compact ? 320 : .infinity)
             }
 
-            if !state.lastError.isEmpty {
-                Text(state.lastError)
+            if !state.message.isEmpty {
+                Text(state.message)
                     .font(.callout)
                     .foregroundStyle(.red)
                     .padding(.horizontal, 12)

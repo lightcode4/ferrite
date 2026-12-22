@@ -94,8 +94,19 @@ public final class VolumeModel {
     private let prefs: PreferenceStore
     private let catalog: DiskCatalog
 
-    /// The last failure, surfaced by the UI until the next successful action. Empty means none.
+    /// The last failure of a *read* — the mount table or the disk list could not be read. Cleared by
+    /// the next successful refresh.
     public private(set) var lastError: String = ""
+    /// The last failure of an *action* the user took (mount, eject). It survives refreshes on
+    /// purpose: a poll every five seconds must not wipe the sentence the person is still reading.
+    /// Cleared when the next action starts.
+    public private(set) var actionError: String = ""
+
+    /// The one line the window shows in red. One rule, in one place, so the window and
+    /// `--dump-state` cannot disagree about which failure is speaking.
+    public var visibleError: String {
+        actionError.isEmpty ? lastError : actionError
+    }
     public private(set) var volumes: [VolumeRecord] = []
     /// NTFS partitions that are attached and not mounted by Ferrite yet — the "Mount" rows.
     public private(set) var available: [AttachedDisk] = []
@@ -164,6 +175,7 @@ public final class VolumeModel {
     public func mount(_ disk: AttachedDisk) {
         let point = mountPoint(for: disk)
         let readOnly = nextMountMode(forDevice: disk.device) == .readOnly
+        actionError = ""
         var failure: String?
         do {
             try FileManager.default.createDirectory(
@@ -172,10 +184,10 @@ public final class VolumeModel {
         } catch {
             failure = "Could not mount \(disk.name): \(error)"
         }
-        // Refresh *before* reporting: `refresh` clears `lastError` on a healthy machine, and a
-        // failure that a poll wipes off the screen a second later is a failure nobody reads.
+        // Refresh first (the row should reflect the machine), then report: the failure lives in
+        // `actionError`, which no poll clears, so it stays until the person acts again.
         refresh()
-        if let failure { lastError = failure }
+        if let failure { actionError = failure }
     }
 
     /// The mode preference is keyed by the stable device path, the same key the mounted rows use, so
@@ -189,7 +201,7 @@ public final class VolumeModel {
 
     public func setNextMountMode(_ mode: NextMountMode, forDevice device: String) {
         prefs.set(mode.rawValue, forKey: Self.nextModePrefix + device)
-        lastError = ""
+        actionError = ""
     }
 
 
@@ -217,12 +229,12 @@ public final class VolumeModel {
     /// Eject one volume. On failure the row stays: a volume that refused to unmount is still
     /// mounted and must still be visible.
     public func eject(_ record: VolumeRecord) {
+        actionError = ""
         do {
             try source.eject(record: record)
             volumes.removeAll { $0.device == record.device }
-            lastError = ""
         } catch {
-            lastError = "Could not eject \(record.name): \(error)"
+            actionError = "Could not eject \(record.name): \(error)"
         }
     }
 

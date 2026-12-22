@@ -50,7 +50,7 @@ enum StateDump {
             """
         }.joined(separator: ",")
 
-        print("{\"schema\":1,\"command\":\"dump-state\",\"volumes\":[\(rows.joined(separator: ","))],\"attached\":[\(attached)],\"error\":\(quote(model.lastError))}")
+        print("{\"schema\":1,\"command\":\"dump-state\",\"volumes\":[\(rows.joined(separator: ","))],\"attached\":[\(attached)],\"error\":\(quote(model.visibleError))}")
         return true
     }
 

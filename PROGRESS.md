@@ -730,3 +730,40 @@ Not verified, and stated plainly: **no screenshot**. The Mac's screen locked whi
 running, so the visual check of the new rows is the one thing this round could not do — the headless
 dump is what stands in for it. Mounting a real `/dev/diskN` end to end still needs a dialog the user
 must approve; the CLI half of that is unchanged from the previous round.
+
+## Round: a refused mount says why
+
+Two bugs found by using the window and then confirming on the command line. Both were invisible to
+the tests I had, which is the interesting part.
+
+**The message died with the poll.** Clicking Mount on a disk that is not NTFS showed a failure, and
+five seconds later the row was blank again. The model had one `lastError`, written by a failed action
+and cleared by the very next `refresh()` — and `refresh()` runs on a timer. Split it: `lastError` is
+what reading the world said (cleared by each poll, because a read error that stopped happening should
+stop showing), `actionError` is what the user's last action decided (survives polling, cleared by the
+next action, because a verdict about a click must still be readable when you look back). The window
+and `--dump-state` read one accessor, `visibleError`, which prefers the action's verdict. Tested with
+two refreshes in a row between the failure and the assertion, and with the next action clearing it.
+
+**The reason was thrown away.** `ferrite mount /dev/disk4s1 --mode ro` answered
+`invalid argument: server did not print its address: ` — trailing colon, nothing after it. The mount
+path spawns `serve`, and `serve` had exited with a real sentence on stderr ("not an NTFS volume: no
+NTFS signature in the boot sector"); the parent read stdout, found no address, and reported that fact
+as if it were the diagnosis. Now the parent drains the child's stderr, unwraps the `--json` envelope
+to get at `message`, strips a category prefix the caller is about to add again (which is where
+`invalid argument: invalid argument:` came from), waits for the exit status, and only falls back to
+"the server stopped before it was ready" when the child truly said nothing.
+
+Verified in the real window, not only in tests: with the rebuilt binary the row reads
+`Could not mount Windows: ferrite: invalid argument: not an NTFS volume: no NTFS signature in the boot
+sector`, and it is still there after the poll interval has passed twice.
+
+Registered **F-606** (`T-606`, suite `cli`). `spec-lint: 90 features declared, 90 pinned, 0 problems`.
+
+Autonomous decisions this round:
+- **A wrong disk is the honest test.** I have no NTFS-partitioned device on this machine, so the
+  failure path is what I can prove against real hardware. The success path against a real Windows
+  partition stays open and is still listed below as needing a disk and an authopen approval.
+- **Do not print the exit status when there is a sentence.** "…no NTFS signature in the boot sector
+  (exit status: 2)" adds nothing a person can act on; the status only appears when the child was
+  silent, where it is the only information there is.
