@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ferrite-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ferrite-core",
  "ferrite-ffi",
@@ -13,25 +13,25 @@ dependencies = [
 
 [[package]]
 name = "ferrite-core"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "ferrite-ffi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ferrite-core",
 ]
 
 [[package]]
 name = "ferrite-nfs"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ferrite-core",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ferrite-core",
 ]

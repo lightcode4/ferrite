@@ -767,3 +767,42 @@ Autonomous decisions this round:
 - **Do not print the exit status when there is a sentence.** "…no NTFS signature in the boot sector
   (exit status: 2)" adds nothing a person can act on; the status only appears when the child was
   silent, where it is the only information there is.
+
+## Round: 0.1.5 — the refusal has a shape
+
+Shipped **0.1.5** (`Ferrite-0.1.5-macos-arm64.zip`, sha256
+`d95cd01079c9a795985b46ef22bf152d6c35505147fc10464562bb8ffb1fcf6e`, `CFBundleVersion` 3) with the
+three things this round earned:
+
+- The menu bar lists attached NTFS volumes and mounts them.
+- A verdict about a click stays on screen; polls clear read errors, not decisions.
+- A refused mount reports the server's own sentence (`not an NTFS volume: no NTFS signature in the
+  boot sector`) instead of `server did not print its address: `.
+
+`make distcheck` green, `make appcheck` green, `make check` green, `spec-lint: 90 features, 90 pinned,
+0 problems`. Tap bumped and pushed (`ferrite 0.1.5`), `brew upgrade ferrite` → Cellar 0.1.5,
+`brew test` green, and the installed bundle's `--dump-state` answers
+`{"volumes":[],"attached":[],"error":""}` on a machine with no Windows disk plugged in — empty and
+true rather than empty and lying.
+
+Autonomous decisions this round:
+- **A universal binary stayed unmade.** It needs `rustup` (this machine has Homebrew Rust, which
+  ships only the host standard library), and installing a second toolchain into `~/.rustup` changes
+  how `cargo` resolves for every other project on this machine. That is the user's environment, not
+  mine, and an arm64-only archive with `depends_on arch: :arm64` in the formula is honest about what
+  it is. Still the largest real gap; it needs a decision, not more code.
+- **The screenshots were not retaken.** The screen locked mid-round and `screencapture`/CU cannot see
+  a locked display. The two PNGs in `docs/screenshots/` therefore still show 0.1.0 and no attached-disk
+  row. Left in place rather than regenerated from an unstyled reconstruction.
+- **No release-notes inflation.** 0.1.5 claims mounting and diagnosis; it does not claim a real
+  Windows volume has been mounted here, because none has.
+
+### Still open, and why each one is open
+
+| Item | Why it is not done | What would close it |
+|---|---|---|
+| Universal (x86_64 + arm64) archive | needs `rustup` installed on this machine | a decision to adopt rustup, then `rustup target add x86_64-apple-darwin`, two builds, `lipo` |
+| A real Windows volume, mounted and written | no NTFS-partitioned disk on this machine; the one device here has a non-NTFS boot sector | plug in a Windows disk, approve the `authopen` dialog once, `ferrite mount /dev/diskN` |
+| Windows-side external witness | no Windows machine and no VM | a Windows VM writing to an image Ferrite made, then `verify --deep` |
+| Fresh `docs/screenshots/*.png` | screen locked | run the fixture on an unlocked Mac and `screencapture -l` |
+| Notarized `.app` and a loaded FSKit extension | needs the Apple Developer Program, which this project deliberately does without | nothing, by choice — `RELEASE.md` says so |
