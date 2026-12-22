@@ -559,3 +559,66 @@ Choices made without asking, as instructed:
   teaches nobody anything; a checked statement of what an ad-hoc build can and cannot do is true
   today, fails loudly if someone adds a fake notarization step, and turns green for real the day the
   program is joined and the three missing pieces can be added.
+
+### A release you can hand to someone, and a front door on GitHub
+
+"Has this been built?" had an uncomfortable answer: everything was a debug binary in `target/`. It is
+not any more.
+
+**Release.** `cargo build --release -p ferrite-cli` produces a 1.4 MB `ferrite` (against 3.9 MB in
+debug) in six seconds, and it runs outside the build tree — no `dyld` failure, nothing to install
+first. `make appex` still builds and signs the FSKit extension; it remains dormant, and the build says
+so out loud instead of failing silently.
+
+**`make dist`** (`scripts/dist.sh`) builds the release CLI, the app and the extension, stages them as
+`Ferrite-<ver>-macos-arm64/`, and zips with `ditto -c -k --keepParent` rather than `zip`, because a
+plain zip strips the code signature. Beside the archive sits `<name>.zip.sha256`; inside it,
+`SHA256SUMS` covers every file we ask anyone to trust. `make distcheck` (`t_116_dist_is_an_honest_archive`)
+unpacks the archive and proves it: the seven expected entries, every checksum, both bundles verifying
+`codesign --verify --strict` with an ad-hoc signature, the release binary running with no library from
+the build tree, `install.sh --dry-run` creating nothing in a fresh `$HOME`, and no `sudo` /
+`SMJobBless` / `launchctl` in the installer or the binary. It also reads the README back and fails if
+the words "ad-hoc", "not notarized", "will not load" or "without a kernel extension" have gone missing.
+
+**`scripts/install.sh`** verifies `SHA256SUMS` before copying, refuses a tampered tree, supports
+`--dry-run`, and writes only into `$HOME` — app to `~/Applications`, CLI to `~/.local/bin`. No
+password, no launch agent, no reboot. `--apps`/`--bin` exist so the test can install into a scratch
+home and then *use* the result.
+
+**Published.** `https://github.com/lightcode4/ferrite`, public, MIT (`LICENSE`). Release `v0.1.0`
+carries the archive and its checksum. I verified the distribution path by downloading it back with
+`gh release download`, checking the outer checksum, unpacking, verifying the inner `SHA256SUMS`,
+installing into a throwaway `HOME`, and using that installed CLI to create an image, mount it, write
+`proof.txt`, unmount, read it back through the engine and verify the volume clean. A stranger with the
+same three commands gets the same thing.
+
+**One gate needed a better rule, not a pass.** `t_604` forbids `sudo`/`SMJobBless`/`launchctl` in
+shipped sources, and `dist.rs` has to name those strings to assert their absence. Instead of adding
+another file-specific exemption, the scan now honours a single marker — `gate-exempt: names …` — so any
+test proving an absence can say so on the line above, and everything else is still scanned.
+
+**The question behind the question.** "What code was NTFS for Mac built on" is answered in the README
+and in `research/rea-ntfs-for-mac.md`: the incumbents are Paragon's own UFSD kernel driver, Tuxera's
+own kernel driver (the company also maintains the unrelated open-source NTFS-3G), Mounty as a wrapper
+over `NTFS-3G` + `macFUSE`, and two FSKit products shipping a prebuilt engine. Ferrite shares code
+with none of them: engine, NFS server, CLI and app are in this repository, MIT, no `ntfs-3g`, no
+`libntfs`, no FUSE.
+
+Verified this round: `make dist` then `make distcheck` green; `cargo test -p ferrite-core --test gate`
+3/3 after the marker change; `spec-lint` 87 declared / 87 pinned / 0 pending (F-116 added); `cargo fmt
+--check` clean; `clippy --all-targets` 0 warnings; full workspace `cargo test` re-run green earlier in
+the same tree; and the downloaded GitHub asset installed and mounted a volume as described above.
+
+Choices made without asking, as instructed:
+
+- **Public and MIT, not source-available-with-strings.** The build is being handed out over GitHub with
+  no Developer Program; a restrictive licence on the same page would contradict the distribution model.
+  The licence/trial code stays as a tested decision function that this build never calls, and the
+  README says exactly that, so nobody discovers a phantom expiry.
+- **`zip` via `ditto`, not `tar` and not a `.dmg`.** `ditto` keeps signatures; a dmg needs a signed
+  build to be worth anything; tar loses the bundle metadata that makes `Ferrite.app` an app.
+- **Checksums in two places** (beside the archive and inside it) so a user can verify before opening
+  *and* verify the tree they extracted.
+- **The extension ships in the archive.** It cannot load, but a user who wants to inspect the FSKit
+  surface should not have to build it, and copying an inert bundle is cheaper than explaining its
+  absence.
