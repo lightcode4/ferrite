@@ -136,7 +136,7 @@ apps/
   FerriteHelper/          # privileged helper (SMAppService daemon) for mount/format
 tests/
   fixtures/               # fixture generator inputs + manifest (images are generated, not committed)
-  gate/                   # invariant gates (no-kext, spec-lint, docs-drift)
+  gate/                   # release-machine half of the no-kext gate (kmutil/csrutil before vs after)
 xtask/                    # `cargo xtask` tasks: fixture, spec-lint, bench, dist
 ```
 
@@ -186,7 +186,10 @@ cargo run -p ferrite-cli -- image create <out.img> --size 32MiB
 cargo run -p ferrite-cli -- diag    <image> [-o bundle.zip]   # redacted support bundle, F-505
 cargo test -p ferrite-core            # unit + image-based integration tests, no Apple APIs
 cargo test -p ferrite-core --test fs_names
+cargo test -p ferrite-core --test gate    # INV-1: no kext, no FUSE, no SIP change in anything we ship
 cargo run -p xtask -- spec-lint       # INV-7: every F-xxx ↔ one T-xxx, and the test exists
+# The repository half of INV-1 lives in crates/ferrite-core/tests/gate.rs; the clean-VM half
+# (kmutil showloaded / csrutil status unchanged, no reboot) runs on the release machine.
 cargo run -p xtask -- spec-lint --strict   # same, but pending platform-bound tests fail too
 cargo run --release -p xtask -- bench  # create/read/enumerate/unlink timing, `--files N --kb K`
 # Planned, not yet in the tree:
