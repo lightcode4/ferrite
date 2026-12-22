@@ -71,6 +71,7 @@ directions are the usable path when the FSKit extension cannot be built on the m
 
 Every verb a user can type is reachable from `crates/ferrite-cli/scripts/
   uninstall.sh            # removes everything of ours and nothing else (F-114), --dry-run/--json
+docs/screenshots/         # evidence the window was looked at (F-115): empty state and populated list
 tests/cli.rs`, which runs the real
 `ferrite` binary (`env!("CARGO_BIN_EXE_ferrite")`) against a scratch image and reads the `--json`
 output rather than internal state. A verb added to `usage()` without a case in that file is a verb we
@@ -212,6 +213,7 @@ make appcheck                         # the menu-bar state model, headless: moun
 make app                              # build + sign Ferrite.app, the menu-bar app (F-110, needs Xcode)
 make helpercheck                      # the privileged helper's request policy: shape, target, tokens (F-111)
 make licensecheck                     # trial clock + offline licence + "never blocks I/O" (F-112)
+make appcheck                         # the window's copy: no invented numbers, no duplicated badges (F-115)
 make updatecheck                      # signed package, mounted-volume veto, resumable journal (F-113)
 cargo test -p ferrite-cli --test uninstall  # uninstall scoping against a synthetic home (F-114)
 cargo test -p ferrite-ffi --test appex # the bundle's declared contract: extension point, class, entitlement
@@ -343,6 +345,17 @@ never says "clean" about a volume that still has findings.
   answer yes, and `mountedVolumes > 0` is a veto there, not a reminder in the updater. Installation is
   a journal (`UpdateJournal`) whose states are each safe to be killed in and whose `resume` is
   deterministic, so a relaunch finishes and a double launch cannot install twice.
+- **A screen is not done until it has been looked at.** F-115 exists because two builds passed
+  `cargo test`, `make appcheck` and `make app` while the window showed a literal `` `ferrite mount` ``
+  and rows that printed `0 B of 0 B free`. Copy that a person reads belongs to a function in
+  `VolumeModel` (`capacityLabel`, `modeLabel`, `statusReason`, `versionLine`), never inline in a
+  SwiftUI body, so `t_115` can pin it; and a claim that the UI works requires a screenshot of the
+  running app in `docs/screenshots/` (`screencapture -x -o -l$(CGWindowID)`, window only — never the
+  whole screen, which catches the user's other windows).
+- **A dev switch may not reach a test.** `FERRITE_MOUNT_TABLE=<file>` makes `MountTableSource` read a
+  mount table from disk instead of running `mount(8)`. It exists only so the window can be exercised
+  before a module can be loaded (F-101), it is inert unless the variable is set, and `appcheck` uses
+  `FakeSource` instead. Any new fake-data path has to be justified the same way or not written.
 - **A licence never blocks a file:** `LicensePolicy` may refuse to *start* a new write after expiry
   and may ask, at most once a day and never while a copy is in flight. It may not touch reads, writes
   already in progress, or unmounting — those calls do not consult it at all. Any new licensing idea

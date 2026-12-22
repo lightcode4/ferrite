@@ -173,6 +173,7 @@ nothing more. Test IDs are permanent. Suites are defined in §5.
 | `helper` | macOS + Xcode | `make helpercheck` | the privileged helper's request policy: shape, target, single-use authorization (F-111) |
 | `license` | macOS + Xcode | `make licensecheck` | trial clock, offline licence verification, and that expiry never blocks I/O (F-112) |
 | `update` | macOS + Xcode | `make updatecheck` | signature, the mounted-volume veto, and the resumable install journal (F-113) |
+| `app` | macOS + Xcode | `make appcheck` | the window's copy: no invented numbers, no duplicated badges, no Markdown (F-115) |
 | `dist` | any OS | `cargo test -p ferrite-cli --test uninstall` | uninstall scoping: everything of ours, nothing else (F-114) |
 
 ### 4.2 Namespace and metadata semantics
@@ -279,6 +280,7 @@ and nothing is called shipped until both have run.
 | F-605 | Update check refuses a package with a bad signature, refuses to install while any volume is mounted, installs a valid package and preserves mount toggles; no data loss if the app is killed mid-update. | `T-605` `t_605_signed_update_gated` | `gate` |
 | F-113 | The update decision refuses more than it accepts: a digest that is not 64 lowercase hex characters, a signature over a different version or digest, or a signature from another key is refused before anything else; a verified package is still refused when any volume is mounted (the reason names the count), when it needs a newer macOS, when it is not newer than the installed build, and when it crosses a major version; `UpdateJournal` has four ordered states, each `advance` is idempotent, a failed step stays put instead of skipping, resuming from any state reaches `done`, and two resumes of the same state produce the same result. `make updatecheck` runs it with a freshly minted key pair. | `T-113` `t_113_update_is_signed_and_never_interrupts_a_mount` | `update` |
 | F-114 | Run against a synthetic root holding our five paths (app bundle, `Application Support/Ferrite` with a pending `0001.wal`, caches, preferences, helper launch agent) plus a user document and an unrelated preference: `--dry-run --json` reports `would_remove` and deletes nothing; a real run exits 0, removes all five (including the path containing a space), leaves the two foreign files, and leaves no journal behind; a second run exits 0 with `removed:0`; an unknown flag exits 2. The script contains no `find`, no glob and no device access. | `T-114` `t_114_uninstall_leaves_nothing_of_ours` `t_114b_uninstall_refuses_to_guess` | `dist` |
+| F-115 | `make appcheck` renders no window; it checks the strings the window renders. `VolumeModel.capacityLabel` returns "capacity unavailable" when `capacityBytes` is 0 and never a byte count; `statusReason` for a healthy read-write mount differs from `modeLabel` (the badge), and a read-only mount's reason states *why*; no label contains `` ` ``, `**` or `_`; `versionLine(short:build:)` is "Ferrite 0.1.0 (1)" from the bundle and "Ferrite 0.0.0 (0)" when the bundle carries nothing. All three defects were observed in the running app first. | `T-115` `t_115_the_window_says_only_what_is_true` | `app` |
 
 ---
 

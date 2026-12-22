@@ -151,9 +151,32 @@ public final class VolumeModel {
         }
     }
 
-    /// "12.4 GB of 465 GB free" — one line, no locale surprises in tests.
+    /// The mode badge is a label, not a sentence: two words, the same two the picker uses, so the
+    /// badge and the control cannot disagree about what "read-only" is called.
+    public static func modeLabel(_ record: VolumeRecord) -> String {
+        record.readOnly ? "Read-only" : "Read-write"
+    }
+
+    /// The reason line under a row. It is deliberately the record's own text rather than a
+    /// reformatting of the mode, so a refusal from the module survives to the screen unchanged.
+    public static func statusReason(_ record: VolumeRecord) -> String {
+        record.statusReason
+    }
+
+    /// "Ferrite 0.1.0 (1)" — built from the bundle so a version bump cannot leave the footer stale.
+    /// Values are passed in rather than read from `Bundle.main` so the test binary, which has no
+    /// bundle, exercises exactly the string the app renders.
+    public static func versionLine(short: String, build: String) -> String {
+        let name = short.isEmpty ? "0.0.0" : short
+        let number = build.isEmpty ? "0" : build
+        return "Ferrite \(name) (\(number))"
+    }
+
+    /// "12.4 GB of 465 GB free", or an admission when the filesystem did not answer. "0 B of 0 B
+    /// free" is the failure mode to avoid: it is a number, and it is wrong.
     public static func capacityLabel(_ record: VolumeRecord) -> String {
-        "\(bytes(record.freeBytes)) of \(bytes(record.capacityBytes)) free"
+        guard record.capacityBytes > 0 else { return "capacity unavailable" }
+        return "\(bytes(record.freeBytes)) of \(bytes(record.capacityBytes)) free"
     }
 
     public static func bytes(_ value: UInt64) -> String {
@@ -248,9 +271,12 @@ public final class MountTableSource: VolumeSource {
                     readOnly: readOnly,
                     capacityBytes: sizes.capacity,
                     freeBytes: sizes.free,
+                    // Not the badge again: the badge already says which mode this is. The line
+                    // exists to explain a *decision*, so for a healthy read-write mount it says
+                    // what is true rather than repeating the label on the right.
                     statusReason: readOnly
                         ? "Read-only (mounted read-only)"
-                        : "Read-write"
+                        : "Mounted read-write; changes go through the journal"
                 )
             )
         }
@@ -258,6 +284,14 @@ public final class MountTableSource: VolumeSource {
     }
 
     public static func systemMounts() throws -> String {
+        // Dev-only: `FERRITE_MOUNT_TABLE=/path/to/table` reads that file instead of running
+        // `mount(8)`. It exists so the window can be looked at (screenshots, layout work) on a
+        // machine where no Ferrite volume can be mounted yet — the signing wall, F-101. It cannot
+        // fake anything in a test: `make appcheck` drives `VolumeModel` through `FakeSource`, and
+        // nothing here is consulted unless the variable is set.
+        if let path = ProcessInfo.processInfo.environment["FERRITE_MOUNT_TABLE"] {
+            return try String(contentsOfFile: path, encoding: .utf8)
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/sbin/mount")
         let pipe = Pipe()

@@ -363,3 +363,42 @@ and the test fails if that ever regresses.
 
 Verified: `cargo test -p ferrite-cli --test uninstall` → 2 passed; `spec-lint` → 85 declared, 85
 pinned, 12 pending, 0 problems.
+
+### 2026-12-22 — F-115 the window may not say anything untrue (done)
+
+Asked "have we worked on the UI?", and the honest answer was: a shell existed, nobody had looked at
+it. Opening `target/app/Ferrite.app` showed three defects that every gate had passed over.
+
+1. **Nothing appeared.** `LSUIElement` plus a `Window` scene means the app launched with no window at
+   all — `gcu.listWindows` returned none. Fixed with `.defaultLaunchBehavior(.presented)`; the menu
+   bar item also gained a "Window" button (`@Environment(\.openWindow)`) and `⌘R` / `⌘Q`.
+2. **Literal Markdown.** The empty state read `` Attach an NTFS disk, or mount an image with `ferrite mount`. ``
+   — backticks are Markdown, and SwiftUI draws them. Now a `Text(...) + Text("ferrite mount").monospaced() + Text(".")`
+   concatenation.
+3. **A number that was false.** Rows printed `0 B of 0 B free` whenever `statfs` could not answer.
+   `capacityLabel` now returns "capacity unavailable" instead of inventing zero bytes, and the reason
+   line for a healthy read-write mount says "Mounted read-write; changes go through the journal"
+   rather than repeating the badge beside it.
+
+To see the rows at all I added `FERRITE_MOUNT_TABLE=<file>`: `MountTableSource` reads a mount table
+from disk instead of running `mount(8)`, inert unless set, and never used by a test (`appcheck` drives
+`FakeSource`). This is the one fake-data path in the app and AGENTS §7 says why it is allowed.
+
+Copy that a person reads moved into `VolumeModel` (`modeLabel`, `statusReason`, `versionLine`,
+`capacityLabel`) so `t_115_the_window_says_only_what_is_true` can pin it: no `0 B` fabrication, badge
+and reason differ (for both the fixture and the parsed record), no `` ` ``, `**` or `_` in any label,
+and `versionLine` degrades to "Ferrite 0.0.0 (0)" on a bundle with no numbers. It caught one thing
+during writing: the test fixture's default `statusReason` was the old duplicated string.
+
+Evidence: `docs/screenshots/empty.png` and `docs/screenshots/volumes.png`, taken from the running
+window with `screencapture -x -o -l<CGWindowID>` (window only — a region grab caught the user's
+browser, which is why it is window-only). One live interaction was exercised: clicking "Read-only"
+under Work Disk moved the segmented control and made "applies on next mount" appear.
+
+Verified: `make appcheck` → all checks passed (now 40); `make app` → signed; `cargo fmt --all --check`
+clean; `cargo clippy --all-targets` → 0 warnings; `spec-lint` → 86 declared, 86 pinned, 12 pending,
+0 problems.
+
+Open, deliberately not decided by me: whether the window should appear on **every** launch
+(`.presented` now) or only the first; and whether the app should carry a preview/demo dataset behind
+a flag for marketing shots. Both are product calls, recorded here rather than guessed twice.

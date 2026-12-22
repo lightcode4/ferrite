@@ -62,7 +62,11 @@ func record(
         readOnly: readOnly,
         capacityBytes: capacity,
         freeBytes: free,
-        statusReason: readOnly ? "Read-only (mounted read-only)" : "Read-write"
+        // Matches what the parser produces, so a fixture cannot quietly reintroduce the "status
+        // line is just the badge again" shape that F-115 forbids.
+        statusReason: readOnly
+            ? "Read-only (mounted read-only)"
+            : "Mounted read-write; changes go through the journal"
     )
 }
 
@@ -148,7 +152,46 @@ func t_110_volume_model_reflects_and_persists() {
 
 }
 
+// MARK: - what the window is allowed to say
+
+/// F-115. The window is wrong in a way a test cannot see if it merely compiles, so this pins the
+/// three things a person reads: no Markdown punctuation leaking into copy, no invented numbers, and
+/// no line that only repeats the badge beside it. Every case below was found by looking at the
+/// running window, not by reading the source.
+func t_115_the_window_says_only_what_is_true() {
+    let mounted = record("/dev/disk6", "Work", readOnly: false)
+
+    // 1. Capacity. `statfs` can fail on a mount we do not own; printing "0 B of 0 B free" states a
+    //    number, and that number is a lie. Absence gets admitted instead.
+    let unknown = record("/dev/disk8", "Ghost", readOnly: false, capacity: 0, free: 0)
+    check(VolumeModel.capacityLabel(unknown) == "capacity unavailable", "an unreadable capacity is not reported as zero bytes")
+    check(!VolumeModel.capacityLabel(unknown).contains("0 B"), "no fabricated byte count survives the label")
+
+    // 2. The badge already says the mode. The status line exists to explain a decision, so it must
+    //    not be the badge again — that was the state of the window before it was looked at.
+    let reason = parsed.last?.statusReason ?? ""
+    check(!reason.isEmpty, "a row always carries a reason")
+    check(reason != "Read-write" && reason != "Read-only", "the status line is not a copy of the mode badge")
+    check(VolumeModel.statusReason(mounted) != VolumeModel.modeLabel(mounted), "status and badge differ for a healthy mount")
+
+    // 3. Copy. Backticks are Markdown; SwiftUI renders them literally. The empty state shipped with
+    //    a visible "`ferrite mount`" for exactly one build because nobody read the window.
+    let copy = [
+        VolumeModel.capacityLabel(mounted),
+        VolumeModel.capacityLabel(unknown),
+        reason,
+    ]
+    for line in copy {
+        check(!line.contains("`") && !line.contains("**") && !line.contains("_"), "no Markdown punctuation in \"\(line)\"")
+    }
+
+    // 4. The version line is data, not a hand-written string, so a bump cannot leave it stale.
+    check(VolumeModel.versionLine(short: "0.1.0", build: "1") == "Ferrite 0.1.0 (1)", "the version line is built from the bundle's numbers")
+    check(VolumeModel.versionLine(short: "", build: "") == "Ferrite 0.0.0 (0)", "a bundle with no version says so instead of rendering blanks")
+}
+
 t_110_volume_model_reflects_and_persists()
+t_115_the_window_says_only_what_is_true()
 
 if failures == 0 {
     print("appcheck: all checks passed")

@@ -11,8 +11,12 @@ struct FerriteApp: App {
     @StateObject private var state = AppState()
 
     var body: some Scene {
-        MenuBarExtra("Ferrite", systemImage: "externaldrive") {
+        MenuBarExtra {
             VolumeList(state: state, compact: true)
+        } label: {
+            // The icon carries the state: a filled drive means at least one volume is writable,
+            // so the menu bar answers "am I read-only?" without opening anything.
+            Label("Ferrite", systemImage: state.volumes.contains { !$0.readOnly } ? "externaldrive.fill" : "externaldrive")
         }
         .menuBarExtraStyle(.window)
 
@@ -21,6 +25,16 @@ struct FerriteApp: App {
                 .frame(minWidth: 520, minHeight: 280)
         }
         .defaultSize(width: 620, height: 360)
+        // A menu-bar app with `LSUIElement` has no Dock icon and no window on launch, so a first
+        // run looks like nothing happened. Present the window once; after that macOS restores
+        // whatever the user left open.
+        .defaultLaunchBehavior(.presented)
+        .commands {
+            CommandGroup(after: .toolbar) {
+                Button("Refresh Volumes") { state.refresh() }
+                    .keyboardShortcut("r", modifiers: .command)
+            }
+        }
     }
 }
 
@@ -68,10 +82,14 @@ struct VolumeList: View {
     @ObservedObject var state: AppState
     let compact: Bool
 
+    /// The menu-bar extra is a panel, not a window: without this the volume window cannot be
+    /// reached at all on a Mac with no Dock icon (`LSUIElement`), which is how this ships.
+    @Environment(\.openWindow) private var openWindow
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if state.volumes.isEmpty {
-                EmptyState()
+                EmptyState().frame(maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -93,11 +111,33 @@ struct VolumeList: View {
                     .textSelection(.enabled)
             }
 
-            HStack {
-                Button("Refresh") { state.refresh() }
-                Spacer()
+            HStack(spacing: 8) {
+                Button {
+                    state.refresh()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .help("Re-read the mount table (⌘R)")
+
                 if compact {
+                    Button {
+                        openWindow(id: "volumes")
+                    } label: {
+                        Label("Window", systemImage: "macwindow")
+                    }
+                    .help("Open the volume window")
+
+                    Spacer()
+
                     Button("Quit") { NSApplication.shared.terminate(nil) }
+                        .keyboardShortcut("q", modifiers: .command)
+                } else {
+                    Spacer()
+                    Text(AppVersion.label)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
                 }
             }
             .padding(10)
@@ -118,8 +158,9 @@ struct VolumeRow: View {
                     .foregroundStyle(record.readOnly ? .secondary : .primary)
                 Text(record.name).font(.headline)
                 Spacer()
-                Text(record.readOnly ? "Read-only" : "Read-write")
+                Text(VolumeModel.modeLabel(record))
                     .font(.caption)
+                    .accessibilityLabel("\(record.name) is \(record.readOnly ? "read-only" : "read-write")")
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(record.readOnly ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.18))
@@ -153,6 +194,7 @@ struct VolumeRow: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityLabel("Mode for the next mount of \(record.name)")
                 .frame(maxWidth: compact ? 200 : 260)
 
                 if !state.applied(for: record) {
@@ -165,6 +207,7 @@ struct VolumeRow: View {
 
                 Button("Eject") { state.eject(record) }
                     .disabled(record.mountPoint == "/")
+                    .accessibilityLabel("Eject \(record.name)")
             }
         }
         .padding(.horizontal, 12)
@@ -180,12 +223,27 @@ struct EmptyState: View {
                 .foregroundStyle(.secondary)
             Text("No Ferrite volumes mounted")
                 .font(.headline)
-            Text("Attach an NTFS disk, or mount an image with `ferrite mount`.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            // Backticks are Markdown, not SwiftUI: a literal "`ferrite mount`" is what shipped
+            // before the window was looked at. Concatenate a monospaced run instead.
+            (
+                Text("Attach an NTFS disk, or mount an image with ")
+                    + Text("ferrite mount").font(.system(.caption, design: .monospaced))
+                    + Text(".")
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(24)
+    }
+}
+
+/// One place that reads the version, so the window footer and any About panel agree.
+enum AppVersion {
+    static var label: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return VolumeModel.versionLine(short: short, build: build)
     }
 }
