@@ -137,6 +137,31 @@ rather than kept for its optics.
 `$I30` tree instead of walking the leaf chain, and resolve each path once per RPC instead of once per
 question. That is where the 17 → 36 ms slope lives.
 
+## F-618: three lookups became one
+
+`fattr` asked for `st_nlink` by path, and `nlink(path)` resolved that path again — on top of the lookup
+the caller had already done and the one `post_attr` does. Every attribute reply therefore resolved the
+same path up to three times, and each resolution is the part that grows with the size of the directory.
+
+`Volume::nlink_of(record)` counts links for a record the caller already has; the NFS encoder now uses it.
+
+| Through the mount | before F-618 | after F-618 |
+|---|---|---|
+| `GETATTR` on a 666-entry directory | 1800 µs | **93 µs** |
+| one `: > file`, empty directory | 17.5 ms | **14.0 ms** |
+| one `: > file`, directory filling up | 23.5–36.3 ms | **19.6 ms** |
+
+The 19× on `GETATTR` is the slope disappearing rather than a constant being shaved: the reply no longer
+depends on how many names are in the folder.
+
+**And why every file costs two creates.** The trace says `name="two" how=0`, then `name="._two" how=0`:
+macOS writes the AppleDouble sidecar for every file because NFSv3 has no extended attributes. So a folder
+copy creates twice as many files as it copies, and each sidecar pays a full durable commit. That is the
+largest remaining single multiplier in this document, and it is also why `._name` junk shows up on the
+Windows side. Removing it is a design change (intercept `._name` and fold it into an NTFS named stream),
+not a tuning change.
+
+
 Also in F-617: the server's idle accept poll drops from 20 ms to 1 ms, so a mount that is not busy answers
 a connection immediately instead of up to 20 ms later.
 

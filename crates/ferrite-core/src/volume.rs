@@ -683,6 +683,17 @@ impl Volume {
         }
     }
 
+    /// `st_nlink` for a record the caller already resolved.
+    ///
+    /// `nlink(path)` resolves the path and then comes here; a caller that is already holding an
+    /// entry (the NFS attribute reply is the one that matters) must not pay for the walk again —
+    /// that walk is the part that grows with the size of the directory, and it was being paid three
+    /// times per `GETATTR` through a mount (F-618).
+    pub fn nlink_of(&self, record: u64) -> Result<u32> {
+        let n = self.link_values(record)?.len();
+        Ok(n.max(1) as u32)
+    }
+
     /// Every `$FILE_NAME` value a record carries, following `$ATTRIBUTE_LIST` (F-229).
     ///
     /// NTFS lets a record overflow: the extra names live in extension records, and the base

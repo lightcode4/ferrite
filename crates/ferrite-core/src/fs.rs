@@ -432,9 +432,7 @@ impl Volume {
 
     /// How many names point at this record — `st_nlink` (F-205), across extension records (F-229).
     pub fn nlink(&self, path: &str) -> Result<u32> {
-        let entry = self.lookup(path)?;
-        let n = self.link_values(entry.record)?.len();
-        Ok(n.max(1) as u32)
+        self.nlink_of(self.lookup(path)?.record)
     }
 
     /// True when the entry carries a reparse point macOS should show as a symlink (F-205).

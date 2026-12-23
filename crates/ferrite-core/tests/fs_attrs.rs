@@ -459,9 +459,26 @@ fn t_205_links_and_junctions() {
         // A third link, then remove the first two: the data must outlive them.
         vol.link("hello.txt", "/dir/third.txt").expect("ln 2");
         assert_eq!(vol.nlink("hello.txt").expect("nlink"), 3);
+        // T-618: the count asked for by record equals the count asked for by path. A caller that
+        // already holds an entry (every NFS attribute reply) must not have to walk the path again,
+        // and the shortcut must not answer differently.
+        let base = vol.lookup("hello.txt").expect("lookup").record;
+        assert_eq!(vol.nlink_of(base).expect("nlink_of"), 3);
+        assert_eq!(
+            vol.nlink_of(vol.lookup("dir/third.txt").expect("lookup").record)
+                .expect("nlink_of"),
+            3,
+            "every name of one inode reports the same count, by record"
+        );
         vol.unlink("hello.txt").expect("rm 1");
         vol.unlink("hard.txt").expect("rm 2");
         assert_eq!(vol.nlink("dir/third.txt").expect("nlink"), 1);
+        assert_eq!(
+            vol.nlink_of(vol.lookup("dir/third.txt").expect("lookup").record)
+                .expect("nlink_of"),
+            1,
+            "and the shortcut follows the count down as links are removed"
+        );
         assert_eq!(
             vol.read_file("dir/third.txt").expect("read"),
             b"HELLO from ferrite\n"

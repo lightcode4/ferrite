@@ -97,6 +97,10 @@ pub fn serve_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Resu
     let trace = std::env::var_os("FERRITE_NFS_TRACE").is_some();
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
+    // When this connection's first call arrived. `t=` in a trace line is the gap from then, so the
+    // space *between* two calls can be read off the log: if the server was idle in between, the
+    // client paid for it.
+    let t0 = std::time::Instant::now();
     loop {
         let record = match rpc::read_record(&mut reader)? {
             Some(r) => r,
@@ -124,16 +128,17 @@ pub fn serve_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Resu
                         if trace {
                             let status = crate::xdr::Reader::new(&body).u32().unwrap_or(u32::MAX);
                             // Microseconds, because "which call is slow" is the only question this
-                            // trace gets asked and a count of calls cannot answer it.
+                            // trace gets asked and a count of calls cannot answer it. `t=` is the
+                            // time since the connection's first call, so the difference between two
+                            // consecutive `t + us` values is time neither the server nor the wire
+                            // accounted for — the client's own think time.
                             eprint!(
                                 "{}",
                                 trace_line(
-                                    call.program,
-                                    call.version,
-                                    call.procedure,
-                                    call.args.len(),
+                                    &call,
                                     status,
                                     body.len(),
+                                    t0.elapsed().as_micros(),
                                     started.elapsed().as_micros()
                                 )
                             );
@@ -195,16 +200,16 @@ pub fn shutdown(writer: &mut TcpStream) -> io::Result<()> {
 /// pinned by a test: anything reading these lines (a profile, a bug report) needs `us=` to stay where
 /// it is, and needs the numbers to stay in this order.
 pub fn trace_line(
-    prog: u32,
-    vers: u32,
-    proc_: u32,
-    args: usize,
+    call: &crate::rpc::Call<'_>,
     status: u32,
     reply: usize,
+    t_us: u128,
     us: u128,
 ) -> String {
+    let (prog, vers, proc_) = (call.program, call.version, call.procedure);
+    let args = call.args.len();
     format!(
-        "nfs trace: prog={prog} vers={vers} proc={proc_} args={args} status={status} reply={reply} us={us}\n"
+        "nfs trace: prog={prog} vers={vers} proc={proc_} args={args} status={status} reply={reply} t={t_us} us={us}\n"
     )
 }
 
@@ -214,10 +219,18 @@ mod tests {
 
     #[test]
     fn t_617_a_trace_line_says_which_call_and_how_long() {
-        let line = trace_line(100003, 3, 8, 60, 0, 24, 1823);
+        let call = crate::rpc::Call {
+            xid: 7,
+            program: 100003,
+            version: 3,
+            procedure: 8,
+            credentials: None,
+            args: &[0u8; 60],
+        };
+        let line = trace_line(&call, 0, 24, 2000, 1823);
         assert_eq!(
             line,
-            "nfs trace: prog=100003 vers=3 proc=8 args=60 status=0 reply=24 us=1823\n"
+            "nfs trace: prog=100003 vers=3 proc=8 args=60 status=0 reply=24 t=2000 us=1823\n"
         );
         // Parsing is what a reader does: every field must be recoverable by name.
         for (key, value) in [
@@ -227,6 +240,7 @@ mod tests {
             ("args=", "60"),
             ("status=", "0"),
             ("reply=", "24"),
+            ("t=", "2000"),
             ("us=", "1823"),
         ] {
             assert!(

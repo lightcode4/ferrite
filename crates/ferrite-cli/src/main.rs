@@ -226,8 +226,11 @@ fn serve(args: &[String], positional: &[&String], json: bool) -> Result<u8, Erro
     let server = ferrite_nfs::Server::bind(&listen).map_err(Error::Io)?;
     let addr = server.local_addr().map_err(Error::Io)?;
     if json {
+        // `json_string` already supplies the quotes and the escaping: writing `"{}"` around it
+        // produced `""/export""`, which no JSON parser accepts — and a caller that reads this line
+        // to find the port is exactly the caller that would choke on it.
         println!(
-            "{{\"schema\":{},\"command\":\"serve\",\"listen\":\"{}\",\"export\":\"{}\",\"read_only\":{}}}",
+            "{{\"schema\":{},\"command\":\"serve\",\"listen\":\"{}\",\"export\":{},\"read_only\":{}}}",
             JSON_SCHEMA,
             addr,
             json_string(&export),

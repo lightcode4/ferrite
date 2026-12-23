@@ -154,10 +154,13 @@ impl State {
 
     fn fattr(&self, w: &mut Writer, e: &Entry) {
         let posix = e.posix(&self.options);
+        // The entry is already in hand, so its link count must come from its record, not from
+        // resolving its path a second time: that resolution is what made every attribute reply
+        // slower the fuller the directory got (F-618).
         let nlink = if e.is_dir {
             2
         } else {
-            self.volume.nlink(&self.child_path(e)).unwrap_or(1)
+            self.volume.nlink_of(e.record).unwrap_or(1)
         };
         let kind = if e.is_dir {
             NF3DIR
@@ -179,26 +182,6 @@ impl State {
         self.nfstime(w, e.accessed);
         self.nfstime(w, e.modified);
         self.nfstime(w, e.created);
-    }
-
-    /// A record reached by path only has its parent in the `$FILE_NAME`; the path is reconstructed
-    /// for the callers that need one (nlink). Cheap enough: it is one extra lookup and only for
-    /// files, and the alternative is threading a path through every encoder.
-    fn child_path(&self, e: &Entry) -> String {
-        if e.parent == e.record {
-            "/".to_string()
-        } else {
-            match self.volume.entry_by_record(e.parent) {
-                Ok(p) => {
-                    if p.name.is_empty() || p.record == self.volume.root_record() {
-                        format!("/{}", e.name)
-                    } else {
-                        format!("/{}/{}", p.name, e.name)
-                    }
-                }
-                Err(_) => format!("/{}", e.name),
-            }
-        }
     }
 
     fn nfstime(&self, w: &mut Writer, filetime: u64) {
@@ -414,6 +397,12 @@ impl State {
             let _verf = r.fixed(8);
         } else if skip_sattr(r).is_err() {
             return fail(NFS3ERR_INVAL);
+        }
+        if std::env::var_os("FERRITE_NFS_TRACE3").is_some() {
+            // Which name, and which of UNCHECKED(0)/GUARDED(1)/EXCLUSIVE(2) the client chose. macOS
+            // has been seen sending two CREATEs for a single `: > file`, and this says whether the
+            // second is a retry of the first or a different request.
+            eprintln!("create: dir={dir} name={name:?} how={how} kind={kind:?}");
         }
 
         let path = self.child(&dir, &name);

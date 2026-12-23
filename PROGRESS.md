@@ -1188,3 +1188,41 @@ Measured by accident and worth writing down: kill the serve process while a moun
 the mount **blocks forever** (`: > file` never returns), because macOS mounts NFS hard. `umount -f`
 recovers. Making the mount soft would turn a real disk's transient stall into an `EIO` in the middle of a
 write, so the hard mount stays and the recovery path is documented instead.
+
+## F-618 / F-619 — three lookups per attribute reply, and a JSON line nobody could parse
+
+The trace made one thing obvious the moment a create was read line by line: **two creates per file**.
+`FERRITE_NFS_TRACE3=1` now names them —
+
+```
+create: dir=/ name="two"   how=0 kind=File
+create: dir=/ name="._two" how=0 kind=File
+```
+
+— which is macOS writing the AppleDouble sidecar, because NFSv3 has no extended attributes. Every copy
+creates twice as many files as it copies, and each sidecar pays a full durable commit. That is the
+largest single multiplier left, and it is a design change (fold `._name` into an NTFS named stream), not
+a tuning change, so it is recorded rather than attempted here.
+
+What was tunable was the attribute reply. `fattr` asked for `st_nlink` **by path**, so `nlink(path)`
+walked the path again — three resolutions of the same path per `GETATTR`, and that walk is what grows
+with the directory. `Volume::nlink_of(record)` takes the record the caller already holds; `nlink(path)`
+is `nlink_of(lookup(path))`. Measured through a mount:
+
+| | before | after |
+|---|---|---|
+| `GETATTR`, 666-entry directory | 1800 µs | **93 µs** |
+| `: > file`, empty directory | 17.5 ms | **14.0 ms** |
+| `: > file`, directory filling up | 23.5–36.3 ms | **19.6 ms** |
+
+Found while scripting the measurement: `ferrite serve --json` printed `"export":""/export""` — the
+format string quoted a value that was already quoted, so the line was not JSON at all. Fixed, and the
+test parses the whole line with a small dependency-free reader instead of trimming quotes (which is how
+the existing helper had been hiding it).
+
+Verification: `t_233_the_cli_can_link_a_file` now also asserts `nlink_of` agrees with `nlink` at three
+links and after removing two; `t_619_serve_json_is_json` spawns a real server, reads its first line,
+stops it through the stop file and parses the line. `make check` green, spec-lint 103/103.
+
+Next, in order of size: the AppleDouble double-create, `post_attr`/`dir_ok` still resolving paths they
+were handed, and then batching commits.

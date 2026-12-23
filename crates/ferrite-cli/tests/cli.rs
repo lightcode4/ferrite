@@ -657,3 +657,169 @@ fn t_606_a_mount_that_cannot_start_says_why() {
         "a failed mount is not recorded as mounted: {listed}"
     );
 }
+
+/// The smallest JSON reader that can say "this is a JSON object": values are strings, numbers or
+/// booleans, which is all `--json` emits. Written here rather than pulled in as a dependency — the
+/// point is to refuse `""/export""`, which is what the field used to say.
+fn json_object_ok(text: &str) -> bool {
+    let s: Vec<char> = text.trim_end().chars().collect();
+    let mut i = 0usize;
+    let ws = |i: &mut usize| {
+        while *i < s.len() && s[*i].is_whitespace() {
+            *i += 1;
+        }
+    };
+    fn string(s: &[char], i: &mut usize) -> bool {
+        if *i >= s.len() || s[*i] != '"' {
+            return false;
+        }
+        *i += 1;
+        while *i < s.len() {
+            match s[*i] {
+                '\\' => *i += 2,
+                '"' => {
+                    *i += 1;
+                    return true;
+                }
+                c if (c as u32) < 0x20 => return false,
+                _ => *i += 1,
+            }
+        }
+        false
+    }
+    fn value(s: &[char], i: &mut usize) -> bool {
+        if *i >= s.len() {
+            return false;
+        }
+        match s[*i] {
+            '"' => string(s, i),
+            't' | 'f' | 'n' => {
+                let word: String = s[*i..].iter().take(5).collect();
+                let take = if word.starts_with("true") {
+                    4
+                } else if word.starts_with("false") {
+                    5
+                } else if word.starts_with("null") {
+                    4
+                } else {
+                    return false;
+                };
+                *i += take;
+                true
+            }
+            c if c == '-' || c.is_ascii_digit() => {
+                while *i < s.len()
+                    && (s[*i] == '-'
+                        || s[*i] == '+'
+                        || s[*i] == '.'
+                        || s[*i] == 'e'
+                        || s[*i] == 'E'
+                        || s[*i].is_ascii_digit())
+                {
+                    *i += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    ws(&mut i);
+    if i >= s.len() || s[i] != '{' {
+        return false;
+    }
+    i += 1;
+    ws(&mut i);
+    if i < s.len() && s[i] == '}' {
+        i += 1;
+    } else {
+        loop {
+            ws(&mut i);
+            if !string(&s, &mut i) {
+                return false;
+            }
+            ws(&mut i);
+            if i >= s.len() || s[i] != ':' {
+                return false;
+            }
+            i += 1;
+            ws(&mut i);
+            if !value(&s, &mut i) {
+                return false;
+            }
+            ws(&mut i);
+            match s.get(i) {
+                Some(',') => i += 1,
+                Some('}') => {
+                    i += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+    }
+    ws(&mut i);
+    i == s.len()
+}
+
+/// T-619 / F-619: `ferrite serve --json` prints JSON, so a caller can read the port without a
+/// regular expression. It used to print `"export":""/export""` — the quotes were written twice, and
+/// no parser accepts that.
+#[test]
+fn t_619_serve_json_is_json() {
+    let dir = scratch("servejson");
+    let img = dir.join("v.img");
+    let (code, said) = ferrite(&[
+        "image",
+        "create",
+        img.to_str().unwrap(),
+        "--size",
+        "8388608",
+        "--label",
+        "J1",
+    ]);
+    assert_eq!(code, 0, "create: {said}");
+
+    let stop = dir.join("stop");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+        .args([
+            "serve",
+            img.to_str().unwrap(),
+            "--read-only",
+            "--listen",
+            "127.0.0.1:0",
+            "--export",
+            "/export",
+            "--stop-file",
+            stop.to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn serve");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("read the serve line");
+    std::fs::write(&stop, b"").expect("ask the server to stop");
+    let _ = child.wait();
+
+    assert!(
+        json_object_ok(&line),
+        "serve --json emitted non-JSON: {line}"
+    );
+    assert!(
+        line.contains("\"export\":\"/export\""),
+        "the export path is one quoted string, not two: {line}"
+    );
+    assert!(
+        !line.contains("\"\"/"),
+        "the doubled quotes that broke parsers are gone: {line}"
+    );
+    assert!(
+        json_field(&line, "listen").starts_with("127.0.0.1:"),
+        "the port is where a caller looks for it: {line}"
+    );
+}
