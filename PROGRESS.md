@@ -1050,3 +1050,44 @@ Deliberately not done, and why:
   the artifacts say `arm64` in their names, which is the honest version of the same fact.
 - **No notarization, no stapling, no `spctl` success.** There is no Developer ID. `RELEASE.md` says
   so in the section a user reaches before the download, and the release notes repeat it.
+
+## The install line, and a formula that has no number in it we did not compute
+
+`Formula/ferrite.rb` is head-only on purpose. A stable formula carries a `sha256`, and the only honest
+source for that number is the tarball a tag actually publishes — the tag does not exist yet, so the
+choice was a head formula (true today) or a stable formula with 64 zeros (false today, and the first
+thing a user hits). It is `head` at `main`, `depends_on "rust" => :build`, and
+`cargo install --path crates/ferrite-cli`.
+
+The generator is what turns a tag into a stable formula: `scripts/brew-formula.sh <tag> [--out DIR]
+[--stdout]` downloads `archive/refs/tags/<tag>.tar.gz` with `curl -f`, hashes it with `shasum -a 256`,
+refuses a digest that is not 64 hex digits, and writes the formula with that number. `-f` matters: a
+missing tag would otherwise hash an HTML 404 page and the tap would fail for everyone after the build.
+The checked-in formula's comment says exactly this, so nobody "fixes" it by pasting a hash.
+
+The formula's own `test do` block is our volume path, and it ran before it was written down:
+`cargo install --path crates/ferrite-cli --root /tmp/brewroot --locked` (1.3 s, warm cache), then
+`image create --label HELLO` → `info --json` contains `"label":"HELLO"`, `verify --deep` →
+`v.img: clean (deep)`, `info nope.img` → `i/o error` **with status 5**. That last one corrected a guess:
+the test block first asserted status 1, which is not what this CLI returns for an I/O error. The
+formula now asserts 5.
+
+`brew audit` cannot be run on a path any more ("Calling `brew audit [path ...]` is disabled! Use
+`brew audit [name ...]`"), and there is no tap checkout on this machine, so the pinned test does what
+can be done offline: `ruby -c` on the formula, refuse any `sha256` beginning `000`, require `head` or a
+real checksum, require the verbs the test block calls, require the crate path to exist, require the
+generator to be executable.
+
+Pushing the generated formula into `lightcode4/homebrew-tap` was **not** done: that is a write to a
+different repository, and the release that produces the tarball has not happened yet. The formula
+generator plus one release tag is the whole remaining step, and it belongs to whoever pushes the tag.
+
+### Negative result, recorded so it is not retried
+
+`mount_nfs -o ...noappledouble` does not exist on this macOS: the mount still succeeded but printed
+`mount_nfs: warning: option "noappledouble" not known`, and `man mount_nfs` lists no xattr option at
+all. There is no way to ask the NFS client to drop `com.apple.*` attributes instead of writing them to
+`._name` sidecars. The change was reverted in full (the option string is back to
+`vers=3,tcp,port={port},mountport={port},nolocks,nobrowse`). What reaches a Windows disk is unchanged:
+`._*` files appear when a macOS program sets an xattr, which `cp`, Finder and `xattr -w` all do. F-615
+is not "xattrs work"; it is "the install is one command".

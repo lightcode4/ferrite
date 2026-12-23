@@ -277,3 +277,58 @@ fn t_614_the_disk_image_is_the_same_build() {
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(&mount);
 }
+
+/// T-615 / F-615: the Homebrew formula is real Ruby, names this repository, and its `test do` block
+/// calls verbs that exist. A formula whose smoke test names a command we do not have fails for
+/// everyone who installs it, after the build.
+#[test]
+fn t_615_the_formula_names_verbs_that_exist() {
+    let root = repo_root();
+    let formula = root.join("Formula/ferrite.rb");
+    let text = std::fs::read_to_string(&formula).expect("the formula is in the tree");
+
+    let (ok, said) = run(&root, "ruby", &["-c", formula.to_str().expect("utf-8")]);
+    assert!(ok, "the formula is not valid Ruby: {said}");
+
+    assert!(
+        text.contains("class Ferrite < Formula"),
+        "the formula defines Ferrite"
+    );
+    assert!(
+        text.contains("github.com/lightcode4/ferrite"),
+        "the formula points at this repository"
+    );
+    // Either a stable URL with a checksum the generator computed, or `head` and no invented hash.
+    let has_head = text.contains("head \"https://github.com/lightcode4/ferrite.git\"");
+    let has_stable = text.contains("sha256 \"") && !text.contains("sha256 \"0000");
+    assert!(
+        has_head || has_stable,
+        "the formula must be installable: a head URL, or a stable URL with a real checksum"
+    );
+    assert!(
+        !text.contains("sha256 \"000"),
+        "a placeholder checksum would break for every user who tries it"
+    );
+
+    // Every command in the test block, and the crate path, exist in this tree.
+    for verb in ["image", "create", "info", "verify"] {
+        assert!(
+            text.contains(&format!("\"{verb}\"")) || text.contains(&format!("ferrite {verb}")),
+            "the formula does not exercise `{verb}`"
+        );
+    }
+    assert!(
+        root.join("crates/ferrite-cli/Cargo.toml").exists(),
+        "the formula installs from a crate path that is not here"
+    );
+
+    // And the generator exists and is executable, because that is what a release runs.
+    let generator = root.join("scripts/brew-formula.sh");
+    assert!(generator.exists(), "scripts/brew-formula.sh is missing");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&generator)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert!(mode & 0o111 != 0, "the generator is not executable");
+}
