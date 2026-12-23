@@ -1788,9 +1788,13 @@ impl<'a> Writer<'a> {
             .map(|used| used <= room)
             .unwrap_or(false);
         let prefix = index_root_prefix(self.vol.info()?.index_block_size);
+        // The separator is a copy of a real entry, file reference included. Both writers that
+        // know the format do it that way — ntfs-3g's `ntfs_ih_insert` duplicates the median entry
+        // and grows it by a VCN — and a separator carrying reference 0 is a key with no file
+        // behind it, which a reader listing entries shows as a ghost name (F-634).
         let last_key = keys
             .last()
-            .map(|e| e.name.clone())
+            .cloned()
             .ok_or(Error::Corrupt("index block emptied by an insert"))?;
 
         // The root is resident: before touching anything, prove the separators it would need
@@ -1802,6 +1806,7 @@ impl<'a> Writer<'a> {
             keys.last().map(|last| {
                 let mut seps = seps.clone();
                 seps[pick].name = last.name.clone();
+                seps[pick].file_ref = last.file_ref;
                 seps
             })
         } else {
@@ -1812,7 +1817,7 @@ impl<'a> Writer<'a> {
                 let mut seps = seps.clone();
                 seps[pick].name = low.name.clone();
                 let mut high_sep = IndexEntry {
-                    file_ref: 0,
+                    file_ref: high.file_ref,
                     name: high.name.clone(),
                     child_vcn: Some(0),
                     is_last: false,
@@ -1843,12 +1848,12 @@ impl<'a> Writer<'a> {
             if self
                 .vol
                 .upcase()
-                .cmp_name(&last_key.name, &seps[pick].name.name)
+                .cmp_name(&last_key.name.name, &seps[pick].name.name)
                 .is_ne()
             {
                 seps[pick] = IndexEntry {
-                    file_ref: 0,
-                    name: last_key,
+                    file_ref: last_key.file_ref,
+                    name: last_key.name.clone(),
                     child_vcn: Some(vcn),
                     is_last: false,
                 };
@@ -1877,21 +1882,21 @@ impl<'a> Writer<'a> {
         // a run — and each one alone can fit while the pair does not. Checking them separately is
         // how the 138th name in a folder created through a mount came back EINVAL (F-625).
         let (low_last, high_last) = match (keys.get(keys.len() / 2 - 1), keys.last()) {
-            (Some(low), Some(high)) => (low.name.clone(), high.name.clone()),
+            (Some(low), Some(high)) => (low.clone(), high.clone()),
             _ => return Ok(None),
         };
         let mut prospective = seps.clone();
         prospective[pick] = IndexEntry {
-            file_ref: 0,
-            name: low_last.clone(),
+            file_ref: low_last.file_ref,
+            name: low_last.name.clone(),
             child_vcn: Some(vcn),
             is_last: false,
         };
         prospective.insert(
             pick + 1,
             IndexEntry {
-                file_ref: 0,
-                name: high_last.clone(),
+                file_ref: high_last.file_ref,
+                name: high_last.name.clone(),
                 child_vcn: Some(new_vcn),
                 is_last: false,
             },
@@ -2216,7 +2221,7 @@ impl<'a> Writer<'a> {
             .enumerate()
             .filter_map(|(i, chunk)| {
                 chunk.last().map(|last| IndexEntry {
-                    file_ref: 0,
+                    file_ref: last.file_ref,
                     name: last.name.clone(),
                     child_vcn: Some(i as u64),
                     is_last: false,

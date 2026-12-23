@@ -253,3 +253,85 @@ fn t_633_a_created_directory_says_it_is_one_in_the_record_header() {
     assert!(entry.is_dir, "the engine reads it as a directory too");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// T-634 (F-634): a separator is a copy of a real entry, so it carries that entry's record number.
+///
+/// Both writers that know the format do it this way: ntfs-3g's `ntfs_ih_insert` duplicates the
+/// median entry and grows it by a VCN, and Windows promotes the same way. Ours wrote reference 0,
+/// an invented marker our own reader then depended on — so the reader was changed with it: a key
+/// that points at a child block is a copy, whichever reference it carries.
+#[test]
+fn t_634_a_separator_carries_the_record_it_copies() {
+    let bytes = image_with(vec![Node::file("seed.txt", "seed")], 64 * 1024 * 1024);
+    let (_dev, vol, dir) = open_rw(bytes);
+    let writer = Writer::new(&vol);
+    writer.create_dir("/", "many").expect("mkdir");
+    for i in 1..=120 {
+        writer
+            .create_file("/many", &format!("n{i}.txt"), b"copy\n")
+            .expect("create");
+    }
+    let root_record = vol.lookup("/many").expect("lookup").record;
+    let rec = vol.record(root_record).expect("record");
+    let value = match &rec
+        .index_attr(ferrite_core::attr::ATTR_INDEX_ROOT)
+        .expect("index root")
+        .expect("present")
+        .value
+    {
+        ferrite_core::attr::Value::Resident(v) => *v,
+        ferrite_core::attr::Value::NonResident(_) => panic!("$INDEX_ROOT must be resident"),
+    };
+    let entries = ferrite_core::index::parse_block(value, ferrite_core::index::ROOT_HEADER_OFF)
+        .expect("parse root");
+    let separators: Vec<_> = entries
+        .iter()
+        .filter(|e| !e.is_last && e.child_vcn.is_some())
+        .collect();
+    assert!(
+        separators.len() >= 2,
+        "120 names should have spilled into several blocks, got {} separators",
+        separators.len()
+    );
+    for sep in &separators {
+        assert_ne!(
+            sep.file_ref, 0,
+            "a separator with no record is a ghost name"
+        );
+        let owner = vol.record(sep.file_ref).expect("separator's record");
+        let name = owner.file_name().expect("name parse").unwrap_or_else(|| {
+            panic!(
+                "separator {:?} names record {}, which has no file name",
+                String::from_utf16_lossy(&sep.name.name),
+                sep.file_ref
+            )
+        });
+        assert_eq!(
+            name.name, sep.name.name,
+            "the record a separator points at carries the separator's name"
+        );
+        // And the block it points at really does end with that key.
+        let block = vol
+            .read_indx(root_record, sep.child_vcn.expect("child"))
+            .expect("block");
+        let keys = ferrite_core::index::parse_block(&block, ferrite_core::index::INDX_HEADER_OFF)
+            .expect("parse block");
+        let last = keys
+            .iter()
+            .rev()
+            .find(|k| !k.is_last)
+            .expect("block has keys");
+        assert_eq!(
+            last.file_ref, sep.file_ref,
+            "separator copies the block's last key"
+        );
+        assert_eq!(
+            last.name.name, sep.name.name,
+            "separator copies the block's last key"
+        );
+    }
+    // Reading still sees each name once, through the separator level.
+    let listed = vol.list("/many").expect("list");
+    assert_eq!(listed.len(), 120);
+    let _ = std::fs::remove_dir_all(dir);
+}

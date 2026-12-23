@@ -108,19 +108,15 @@ $MFT $MFTMirr $LogFile $Volume $AttrDef $Bitmap $Boot $BadClus $Secure $UpCase $
 
 ### What TSK still disagrees about
 
-A directory holding 120 files (`ferrite verify --deep` clean, `ferrite ls` 120 names) lists **125**
-entries to TSK: the 120 names plus five names that also appear once each at a block boundary, all
-reported with record number 0. Those are the `$INDEX_ROOT`'s separator entries — the copies of each
-child block's last key that make the B-tree a tree. Our separators carry `file_ref = 0`, which is why
-TSK prints them with record 0, and TSK lists index entries without descending past the ones that point
-at a child block, where ntfs-3g's listing logic skips them. Windows' own writer copies the leaf entry
-into the parent, reference included. Two things follow, and neither is settled:
+A directory holding 120 files used to list **125** entries to TSK: the 120 names plus five names at
+block boundaries, all reported with record number 0. Those were the `$INDEX_ROOT`'s separator entries —
+the copies of each child block's last key that make the B-tree a tree — and they carried
+`file_ref = 0`, an invented marker our own reader depended on.
 
-- writing the real reference into a separator (what Windows does) would make the duplicate listing show
-  a *plausible* record number instead of 0, which is arguably worse for a naive reader;
-- every B+tree keeps such a separator in the root, so a reader that lists internal entries will show
-  duplicates on a real Windows volume too. That needs a Windows volume to settle, which is why the
-  next step is `chkdsk`, not more guessing.
+Both writers that know the format copy the real entry instead: ntfs-3g's `ntfs_ih_insert` duplicates
+the median entry and grows it by a VCN, and Windows promotes the same way. Ours now does too (F-634),
+and the reader stopped keying on "reference 0" — a key that points at a child block is a copy, whatever
+reference it carries. Re-measured with TSK on the same 120-file volume: **120 names, no ghosts.**
 
 ### Windows `chkdsk`: still blocked
 

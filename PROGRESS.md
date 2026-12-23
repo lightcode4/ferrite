@@ -1549,3 +1549,28 @@ Choices written down rather than hidden:
   Windows volume too — settling it needs a Windows volume, so it is recorded and not guessed at.
 - **`chkdsk` is still blocked**: `Mount-DiskImage` needs an elevated session, and this one is not. The
   VHD builds and downloads; only the last step waits for an administrator window.
+
+## F-634 — a separator is a copy of a real entry
+
+The one thing the witness left unsettled was the five ghost names TSK showed for a 120-file directory:
+the `$INDEX_ROOT`'s separators were written with `file_ref = 0`, and our own reader used that zero as
+the marker that said "this key points at a block". Reading ntfs-3g's `ntfs_ih_insert` settled what the
+format wants: it duplicates the median entry — reference and all — and grows it by a VCN. Windows
+promotes the same way. So the separator is a copy, not a placeholder.
+
+Changed both sides, because a convention only one side knows is how all three earlier defects happened:
+
+- the writer copies `file_ref` with the key, in all five places that build separators (the first spill,
+  the insert repatch, both split paths);
+- `search_block` decides "copy or the file itself" from the child VCN rather than from `file_ref == 0`.
+  `t_308_concurrent_io_stress` caught this immediately: without it, an equal name resolved to the
+  separator's record instead of descending, and one reader saw another's bytes.
+
+Re-measured with TSK on the same 120-file volume: **120 names, no duplicates** (was 125 with five at
+record 0). `t_219_separator_root_picks_the_block` asserted the old zero and now asserts the separator
+carries the reference of the block's last key; the new `t_634_a_separator_carries_the_record_it_copies`
+pins the rest: every separator's record exists, carries the separator's name, and equals its block's
+last key.
+
+Verification: `cargo test --workspace` **33 suites, all ok** (witness now 4 tests); clippy `-D warnings` clean; spec-lint
+**118 features, 118 pinned, 0 problems**.

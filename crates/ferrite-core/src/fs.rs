@@ -513,13 +513,15 @@ impl Volume {
                         break;
                     }
                     std::cmp::Ordering::Equal => {
-                        // `file_ref` 0 marks a separator: the root's copy of a leaf block's last
-                        // key. It has no record behind it, so an equal name still lives one level
-                        // down, in the block it names.
-                        if e.file_ref == 0 {
-                            next = e.child_vcn;
-                        } else {
-                            found = Some(Entry::from_index(e));
+                        // A key that points at a child block is a copy: the root's separator for
+                        // a leaf, never the file itself. An equal name therefore still lives one
+                        // level down, in the block it names. This used to be decided by
+                        // `file_ref == 0`, an invented marker — a separator is a real copy of a
+                        // real entry and carries its reference (F-634), so the pointer is the
+                        // only honest signal.
+                        match e.child_vcn {
+                            Some(vcn) => next = Some(vcn),
+                            None => found = Some(Entry::from_index(e)),
                         }
                         break;
                     }

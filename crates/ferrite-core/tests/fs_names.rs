@@ -858,7 +858,10 @@ fn t_219_separator_root_picks_the_block() {
     );
     for (i, e) in entries[..entries.len() - 1].iter().enumerate() {
         assert!(!e.is_last, "separator {i} is marked last");
-        assert_eq!(e.file_ref, 0, "separator {i} is a key, not a record");
+        assert_ne!(
+            e.file_ref, 0,
+            "separator {i} is a copy of a real entry, so it carries that entry's reference (F-634)"
+        );
         assert_eq!(
             e.child_vcn,
             Some(i as u64),
@@ -879,6 +882,10 @@ fn t_219_separator_root_picks_the_block() {
         assert_eq!(
             last_key.name.name, sep.name.name,
             "separator {i} is not its block's last key"
+        );
+        assert_eq!(
+            last_key.file_ref, sep.file_ref,
+            "separator {i} does not point at the record its key names"
         );
     }
 
