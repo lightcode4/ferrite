@@ -78,21 +78,34 @@ SDK ?= $(shell xcrun --sdk macosx --show-sdk-path)
 APPEX := target/appex/Ferrite.appex
 APPEX_BIN := $(APPEX)/Contents/MacOS/FerriteFSModule
 
+# Both slices here too (F-626 for the archive, F-627 for this bundle): the archive claims to be
+# universal, and a link step that silently follows the host produced an arm64 bundle that an Intel
+# runner could not even link, let alone ship. The static library has to be built per triple as well,
+# because `libferrite_ffi.a` is one architecture per `cargo build`.
+APPEX_TRIPLES := aarch64-apple-darwin x86_64-apple-darwin
+
 appex:
-	$(CARGO) build -p ferrite-ffi
-	rm -rf $(APPEX)
-	mkdir -p $(APPEX)/Contents/MacOS
+	for triple in $(APPEX_TRIPLES); do $(CARGO) build -p ferrite-ffi --target $$triple; done
+	rm -rf $(APPEX) target/appex/slices
+	mkdir -p $(APPEX)/Contents/MacOS target/appex/slices
 	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
 		-module-name FerriteFSModule -parse-as-library -emit-library -Xlinker -bundle \
 		-import-objc-header crates/ferrite-ffi/include/ferrite_ffi.h \
 		FerriteFSModule/Bridge/FerriteBridge.swift FerriteFSModule/Sources/*.swift \
-		target/debug/libferrite_ffi.a -o $(APPEX_BIN)
+		target/aarch64-apple-darwin/debug/libferrite_ffi.a -o target/appex/slices/FerriteFSModule-arm64
+	$(SWIFTC) -target x86_64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		-module-name FerriteFSModule -parse-as-library -emit-library -Xlinker -bundle \
+		-import-objc-header crates/ferrite-ffi/include/ferrite_ffi.h \
+		FerriteFSModule/Bridge/FerriteBridge.swift FerriteFSModule/Sources/*.swift \
+		target/x86_64-apple-darwin/debug/libferrite_ffi.a -o target/appex/slices/FerriteFSModule-x86_64
+	lipo -create target/appex/slices/FerriteFSModule-arm64 \
+		target/appex/slices/FerriteFSModule-x86_64 -output $(APPEX_BIN)
 	cp FerriteFSModule/Resources/Info.plist $(APPEX)/Contents/Info.plist
 	plutil -lint $(APPEX)/Contents/Info.plist FerriteFSModule/FerriteFSModule.entitlements
 	codesign --force --sign - --entitlements "$(PWD)/FerriteFSModule/FerriteFSModule.entitlements" \
 		--timestamp=none $(APPEX)
 	codesign --verify --strict $(APPEX)
-	file $(APPEX_BIN) | grep -q "Mach-O 64-bit bundle arm64"
+	lipo -info $(APPEX_BIN) | grep -q "x86_64 arm64"
 	otool -L $(APPEX_BIN) | grep -q FSKit.framework
 	nm $(APPEX_BIN) | grep -q "_TtC15FerriteFSModule16FerriteExtension"
 	codesign -d --entitlements :- $(APPEX) 2>&1 | sed '/^warning:/d' > target/appex/signature.txt

@@ -14,12 +14,22 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `F_BARRIERFSYNC` from `<sys/fcntl.h>` on Darwin: a barrier APFS honours, cheaper than a full flush.
 const F_BARRIERFSYNC: CFd = 85;
 
 /// Darwin's C `int`, spelled out so the signature reads like the header.
 type CFd = i32;
+
+/// How many times the barrier was refused and the strong flush used instead. Public so the test can
+/// say "the cheap path was taken" without inferring it from a stopwatch on a noisy machine.
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Barrier calls so far that had to fall back to `sync_all`.
+pub fn fallbacks() -> u64 {
+    FALLBACKS.load(Ordering::Relaxed)
+}
 
 unsafe extern "C" {
     fn fcntl(fd: CFd, cmd: CFd, ...) -> CFd;
@@ -37,6 +47,7 @@ pub fn barrier_sync(file: &File) -> io::Result<()> {
     if ferrite_core::blockdev::sync_is_unavailable(&error) {
         // The filesystem has no such barrier (HFS+ answers EINVAL on some drivers). Do the strong
         // thing rather than pretend.
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return match file.sync_all() {
             Ok(()) => Ok(()),
             // A raw device refuses `F_FULLFSYNC` too; its own cache is the only durability on offer.
@@ -70,25 +81,59 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// And it is the cheap one: twenty barriers must not cost twenty full flushes. The bound is loose
-    /// (2 ms/op) because CI machines are noisy, but `F_FULLFSYNC` here measures 3.4 ms, so a fallback
-    /// that quietly forgot to try the barrier fails this.
+    /// And it is the cheap one. What this can prove without a stopwatch race is *which* call was
+    /// made: the barrier was accepted, so no fallback to `sync_all` happened. Cost is then compared
+    /// against `sync_all` on the same file in the same process, best of three batches, because an
+    /// absolute millisecond bound is a property of the CI machine's disk, not of this code — a shared
+    /// runner measured 12 ms per barrier on a virtual disk and failed a 2 ms bound while doing exactly
+    /// the right thing.
     #[test]
     fn t_608_the_barrier_is_the_cheap_one() {
         let path =
             std::env::temp_dir().join(format!("ferrite-barrier-time-{}", std::process::id()));
         let mut f = File::create(&path).expect("create");
-        let start = std::time::Instant::now();
-        for _ in 0..20 {
-            f.write_all(b"x").expect("write");
-            barrier_sync(&f).expect("barrier");
-        }
-        let each = start.elapsed().as_secs_f64() / 20.0;
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            each < 0.002,
-            "each barrier took {:.2} ms, which is F_FULLFSYNC money",
-            each * 1000.0
+
+        let before = fallbacks();
+        let cheap = best_of_three(|| {
+            for _ in 0..20 {
+                f.write_all(b"x").expect("write");
+                barrier_sync(&f).expect("barrier");
+            }
+        });
+        assert_eq!(
+            fallbacks() - before,
+            0,
+            "the barrier was refused and fell back to a full flush: {cheap:.3} ms/call"
         );
+
+        let full = best_of_three(|| {
+            for _ in 0..20 {
+                f.write_all(b"x").expect("write");
+                f.sync_all().expect("sync_all");
+            }
+        });
+        let _ = std::fs::remove_file(&path);
+
+        // A barrier is never *more* expensive than the full flush it replaces. If the filesystem makes
+        // them the same price, that is the filesystem's business; it is not a fallback we hid.
+        assert!(
+            cheap <= full * 1.25,
+            "a barrier cost {:.2} ms and a full flush {:.2} ms; the cheap path is not cheap here",
+            cheap * 1000.0,
+            full * 1000.0
+        );
+    }
+
+    /// Milliseconds per barrier for the fastest of three batches of twenty. The minimum, not the mean:
+    /// a noisy neighbour inflates one batch, and the question here is what the call costs when the
+    /// machine lets it.
+    fn best_of_three(mut batch: impl FnMut()) -> f64 {
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                batch();
+                start.elapsed().as_secs_f64() / 20.0
+            })
+            .fold(f64::INFINITY, f64::min)
     }
 }
