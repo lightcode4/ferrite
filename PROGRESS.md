@@ -886,3 +886,36 @@ Autonomous decisions:
   deserves its own round with `chkntfs` as the loop, not the tail end of this one.
 - **Kept the temporary `witness-0.1.5` prerelease** on GitHub so the exact bytes under discussion stay
   reproducible.
+
+## the disk that Windows formatted
+
+A real 2 TB volume arrived (label `AI-MODELS-𓂀`, 4 KiB clusters, 4 352 records, a 64 MiB
+`$LogFile`) and answered a question no synthetic image could: **every directory on it failed to
+list.** `ferrite ls` said `directory has no $INDEX_ROOT` while `info` read the volume fine.
+
+The cause was one line of assumption. Windows names all three index attributes `$I30`
+(`$INDEX_ROOT`, `$INDEX_ALLOCATION`, and the index `$BITMAP`); this crate asked for the *unnamed*
+attribute everywhere, and its own formatter writes them unnamed, so the tests never saw the named
+form. `Record::index_attr` now takes the named one first and the name-less one second — a name-less
+index attribute is legal, so both have to work (F-609, `core_data`, `t_609_...`). One helper, five
+call sites in the reader, twelve in the writer, and the whole volume opened.
+
+Measured after the fix: the root lists 4 352 records' worth of names; a read-only NFS mount of the
+disk serves a 9.7 GB model file whose first eight bytes are `GGUF` version 3; `df` reports 1.8 Ti
+with 374 Gi in use, which is the disk. Nothing was written to it — it holds someone's models.
+
+Two decisions, made without asking:
+
+- **The debug examples ship.** `cargo run -p ferrite-ffi --example dump_rec -- <device> <n>` and
+  `--example dump_log -- <device>` stay in the tree. They are how this bug was found and how the
+  journal layout below was read; a project that reads strangers' disks needs a way to ask one a
+  question.
+- **The named form is accepted, not required.** Our formatter still emits name-less index
+  attributes, and the reader takes either. Making the writer emit `$I30` is cosmetic for Windows
+  (it tolerates both) and is not worth a format change today; it is on the open list.
+
+The same disk also handed over the real journal layout, byte by byte — two `RSTR` pages, a
+`RESTART_AREA` with `record_length 48`, `log_page_data_offset 0x40`, one `CLIENT_RECORD` named
+`NTFS` at `+0x70`, and update-sequence arrays closing every 512-byte sector. That is written down
+in `docs/witness.md` under "What that disk's journal looks like" and is the spec for the next
+feature: a `$LogFile` we generate that Paragon's `chkntfs` stops refusing.

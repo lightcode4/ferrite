@@ -265,7 +265,7 @@ impl<'a> Writer<'a> {
         let parent_rec = self.vol.record(parent.record)?;
         let parent_raw = self.vol.mft_record_raw(parent.record)?;
         let root_value = match &parent_rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
             .value
         {
@@ -381,7 +381,7 @@ impl<'a> Writer<'a> {
         let parent_rec = self.vol.record(parent.record)?;
         let parent_raw = self.vol.mft_record_raw(parent.record)?;
         let root_value = match &parent_rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
             .value
         {
@@ -764,7 +764,7 @@ impl<'a> Writer<'a> {
     /// The directory's resident `$INDEX_ROOT` value.
     fn index_root_value<'r>(&self, rec: &'r Record) -> Result<&'r [u8]> {
         match &rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
             .value
         {
@@ -1430,7 +1430,7 @@ impl<'a> Writer<'a> {
     fn all_entries(&self, dir: u64) -> Result<Vec<IndexEntry>> {
         let rec = self.vol.record(dir)?;
         let root = rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
         let value = match &root.value {
             crate::attr::Value::Resident(v) => *v,
@@ -1504,7 +1504,7 @@ impl<'a> Writer<'a> {
         let rec = self.vol.record(parent)?;
         let raw = self.vol.mft_record_raw(parent)?;
         let root_value = match &rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
             .value
         {
@@ -1519,7 +1519,7 @@ impl<'a> Writer<'a> {
         // the rest of the tree alone — including its keys, which this path never reads. Rebuilding
         // instead costs O(directory) per insert, which is what made a large directory quadratic
         // (F-210).
-        if insert && rec.attr(ATTR_INDEX_ALLOCATION)?.is_some() {
+        if insert && rec.index_attr(ATTR_INDEX_ALLOCATION)?.is_some() {
             if let Some(patched) = self.insert_into_separators(
                 parent,
                 &rec,
@@ -1591,7 +1591,7 @@ impl<'a> Writer<'a> {
         }
         let mut seps: Vec<IndexEntry> = root[..root.len() - 1].to_vec();
 
-        let Some(alloc_attr) = rec.attr(ATTR_INDEX_ALLOCATION)? else {
+        let Some(alloc_attr) = rec.index_attr(ATTR_INDEX_ALLOCATION)? else {
             return Ok(None);
         };
         let (mut runs, alloc_size) = match &alloc_attr.value {
@@ -1864,7 +1864,7 @@ impl<'a> Writer<'a> {
         let Some(first) = root_entries[0].child_vcn else {
             return Ok(None);
         };
-        let Some(alloc_attr) = rec.attr(ATTR_INDEX_ALLOCATION)? else {
+        let Some(alloc_attr) = rec.index_attr(ATTR_INDEX_ALLOCATION)? else {
             return Ok(None);
         };
         let (mut runs, alloc_size) = match &alloc_attr.value {
@@ -2015,7 +2015,7 @@ impl<'a> Writer<'a> {
         entries.sort_by(|a, b| self.vol.upcase().cmp_name(&a.name.name, &b.name.name));
 
         // Retire the old INDX allocation; the rebuild may or may not need a new one.
-        if let Some(a) = rec.attr(ATTR_INDEX_ALLOCATION)? {
+        if let Some(a) = rec.index_attr(ATTR_INDEX_ALLOCATION)? {
             if let crate::attr::Value::NonResident(nr) = &a.value {
                 alloc.free(&nr.runs);
                 plan.freed.extend(nr.runs.clone());
@@ -3676,7 +3676,7 @@ impl Writer<'_> {
     ) -> Result<Vec<u8>> {
         let rec = self.vol.record(dir)?;
         let root_value = match &rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?
             .value
         {
@@ -4358,7 +4358,7 @@ mod tests2 {
         let rec = assemble(1024, 512, 5, 1, 3, &attrs).expect("assemble");
         let parsed = Record::parse(rec, 5, 512).expect("parse record");
         let root = parsed
-            .attr(ATTR_INDEX_ROOT)
+            .index_attr(ATTR_INDEX_ROOT)
             .expect("attr")
             .expect("index root");
         let v = match &root.value {

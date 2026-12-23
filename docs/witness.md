@@ -75,3 +75,82 @@ hdiutil detach /dev/diskN
    and let `chkdsk /f` speak for itself.
 3. **TSK still refuses** even with the backup boot sector. Unknown whether that is a second defect or
    TSK being stricter than Windows; the journal is the more likely explanation, so retest after (1).
+
+## A real Windows disk, and what it said about our reader
+
+The fourth witness is not a library: it is a 2 TB disk a person actually formatted with Windows
+and filled with model files (`/dev/disk6s1`, label `AI-MODELS-𓂀`, serial `0x2264b4eb64b4c339`,
+512 B sectors, 4 KiB clusters, 4 352 records). It is mounted read-only by Paragon's UFSD, and by us.
+
+The first thing it did was fail:
+
+```
+$ ferrite ls /dev/disk6s1
+ferrite: corrupt volume: directory has no $INDEX_ROOT
+```
+
+`info` had read the same volume happily — 2 000 363 191 808 bytes, `$LogFile` 67 108 864 bytes,
+`dirty: false` — so this was the reader, not the disk. Dumping record 5 showed the truth: the
+index attributes are there, but **named**:
+
+```
+attr 0x90 nr=0 len=88 vlen=56 name="$I30"   ← $INDEX_ROOT
+attr 0xa0 nr=1 len=80 vlen=0  name="$I30"   ← $INDEX_ALLOCATION
+attr 0xb0 nr=0 len=40 vlen=8  name="$I30"   ← index $BITMAP
+```
+
+Windows names every index attribute `$I30`. This crate looked only for the unnamed form (which is
+legal, and is what our own writer emits), so every directory on every Windows-formatted volume
+answered "no index". `Record::index_attr` now resolves the named form first and the name-less form
+second (F-609), and the same disk then read:
+
+```
+$ ferrite ls /dev/disk6s1 | head
+-         16384  $MFT
+d             0  $RECYCLE.BIN
+-    5841049120  bartowski-MiMo-V2.6-Distill-Qwen-9B-GGUF
+-    9786062688  DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q8_0.gguf
+...
+$ FERRITE_STATE_DIR=/tmp/rst ferrite mount /dev/disk6s1 --at /tmp/rmnt --mode ro
+/dev/disk6s1 on /tmp/rmnt (ro)
+$ head -c 8 /tmp/rmnt/DeepSeek-V4-Pro-...gguf | xxd
+00000000: 4747 5546 0300 0000                      GGUF....
+$ df -h /tmp/rmnt | tail -1
+127.0.0.1:/export   1.8Ti   374Gi   1.5Ti    21%    4%   /private/tmp/rmnt
+```
+
+A 9.7 GB file, through our own NFS server, with the right magic at the front and a capacity that
+matches the real disk.
+
+## What that disk's journal looks like
+
+Same disk, record 2 (`$LogFile`): **non-resident**, 64 MiB, one run of 16 384 clusters. Page 0 and
+page 1 both begin `RSTR`, and the fields are (offsets from the page):
+
+```
++0x00 magic "RSTR"
++0x04 usa_ofs 0x1e     +0x06 usa_count 9        (4096/512 + 1)
++0x08 chkdsk_lsn 0
++0x10 system_page_size 4096   +0x14 log_page_size 4096
++0x18 restart_area_offset 0x30
++0x1a minor 1   +0x1c major 1
+RESTART_AREA at +0x30:
++0x00 current_lsn 0x19001ab4   +0x08 log_clients 1
++0x0a client_free_list 0       +0x0c client_in_use_list 0xffff
++0x0e flags 2                  +0x10 seq_number_bits 40
++0x14 restart_area_length 0xe0 +0x18 client_array_offset 0x40
++0x1c file_size 0x4000000      +0x24 last_lsn_data_length 112
++0x28 record_length 48         +0x2a log_page_data_offset 0x40
++0x2c restart_log_open_count 0xb4c7d759
+CLIENT_RECORD at +0x70:
++0x00 oldest_lsn 0x19001a65    +0x08 client_restart_lsn 0x19001ab4
++0x10 prev 0xffff  +0x12 next 0xffff  +0x14 sequence 0
++0x18 reserved 0   +0x1c client_name_length 8
++0x20 client_name "NTFS" (UTF-16)
+```
+
+That is the target our formatter has to hit: two restart pages, a restart area, one client called
+`NTFS`, and the update-sequence arrays applied so every 512-byte sector ends in the same sequence
+number. `cargo run -p ferrite-ffi --example dump_log -- <device>` prints exactly this table for any
+volume, and `--example dump_rec -- <device> <n>` prints one MFT record's attributes — both exist
+because reading a stranger's disk needs a way to ask it questions.

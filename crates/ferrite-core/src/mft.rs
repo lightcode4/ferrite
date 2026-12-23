@@ -255,6 +255,28 @@ impl Record {
             .collect())
     }
 
+    /// The name Windows gives every directory index attribute (F-609).
+    pub const INDEX_NAME: &'static str = "$I30";
+
+    /// One directory index attribute: `$INDEX_ROOT`, `$INDEX_ALLOCATION`, or the index `$BITMAP`.
+    ///
+    /// Windows always names these `$I30`, and a real volume it formatted carries the name. Nothing
+    /// in the format requires it — a name-less index attribute is legal and is what this crate's
+    /// own writer used to emit — so both spellings resolve, named first. Looking only for the
+    /// unnamed form made every real Windows volume look like a directory with no index (F-609).
+    pub fn index_attr(&self, type_code: u32) -> Result<Option<Attribute<'_>>> {
+        let all = self.attributes()?;
+        let mut fallback = None;
+        for a in all.into_iter().filter(|a| a.type_code == type_code) {
+            match a.name.as_deref() {
+                Some(Self::INDEX_NAME) => return Ok(Some(a)),
+                None => fallback = Some(a),
+                Some(_) => {}
+            }
+        }
+        Ok(fallback)
+    }
+
     /// The Win32 (or best available) file name for this record.
     pub fn file_name(&self) -> Result<Option<FileName>> {
         let mut fallback = None;
@@ -357,5 +379,108 @@ impl Mft {
         let mut buf = vec![0u8; self.record_size as usize];
         read_runs(&*self.dev, &self.runs, self.cluster_size, off, &mut buf)?;
         Record::parse(buf, number, self.sector_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attr::{ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT};
+
+    /// A resident attribute carrying a UTF-16 name, the shape Windows writes for `$I30`.
+    fn named_resident(type_code: u32, name: &str, value: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut a = vec![0u8; 0x18];
+        a[0..4].copy_from_slice(&type_code.to_le_bytes());
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(0x18u16 + (units.len() as u16) * 2).to_le_bytes());
+        for u in &units {
+            a.extend_from_slice(&u.to_le_bytes());
+        }
+        a.extend_from_slice(value);
+        a.resize((a.len() + 7) & !7, 0);
+        let len = a.len() as u32;
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a
+    }
+
+    fn unnamed_resident(type_code: u32, value: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x18];
+        a[0..4].copy_from_slice(&type_code.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&0x18u16.to_le_bytes());
+        a.extend_from_slice(value);
+        a.resize((a.len() + 7) & !7, 0);
+        let len = a.len() as u32;
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a
+    }
+
+    /// One directory record whose index attributes carry the name Windows gives them (F-609).
+    fn dir_record(named: bool) -> Record {
+        let size = 1024usize;
+        let sector = 512usize;
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(b"FILE");
+        buf[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&3u16.to_le_bytes());
+        buf[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+        buf[0x16..0x18].copy_from_slice(&3u16.to_le_bytes()); // in use | directory
+        buf[0x18..0x1C].copy_from_slice(&(size as u32).to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&(size as u32).to_le_bytes());
+        buf[0x28..0x2A].copy_from_slice(&3u16.to_le_bytes());
+
+        // An index root naming the tree `$I30`, exactly as a Windows volume stores it.
+        let root = if named {
+            named_resident(ATTR_INDEX_ROOT, "$I30", &[0u8; 16])
+        } else {
+            unnamed_resident(ATTR_INDEX_ROOT, &[0u8; 16])
+        };
+        let mut o = 0x38;
+        for attr in [root, unnamed_resident(ATTR_INDEX_ALLOCATION, &[0u8; 8])] {
+            buf[o..o + attr.len()].copy_from_slice(&attr);
+            o += attr.len();
+        }
+        buf[o..o + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        // Update-sequence fixups: the last two bytes of each sector hold the sequence number.
+        let sectors = size / sector;
+        for i in 0..sectors {
+            let end = (i + 1) * sector;
+            buf[end - 2..end].copy_from_slice(&1u16.to_le_bytes());
+            buf[0x30 + i * 2..0x30 + i * 2 + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        let used = (o + 8) as u32;
+        buf[0x18..0x1C].copy_from_slice(&used.to_le_bytes());
+        let _ = sector;
+        Record::parse(buf, 5, 512).expect("the record parses")
+    }
+
+    /// Real volumes name every index attribute `$I30`; ours used to leave them unnamed. Both
+    /// spellings have to resolve, or a disk Windows formatted reads as "no $INDEX_ROOT".
+    #[test]
+    fn t_609_an_index_attribute_is_found_by_its_windows_name_or_its_absence() {
+        let named = dir_record(true);
+        assert!(
+            named.index_attr(ATTR_INDEX_ROOT).unwrap().is_some(),
+            "a named $INDEX_ROOT is the usual case and must resolve"
+        );
+        assert!(
+            named.attr(ATTR_INDEX_ROOT).unwrap().is_none(),
+            "the unnamed lookup is exactly what failed on a real volume"
+        );
+        let named_attr = named.index_attr(ATTR_INDEX_ROOT).unwrap().unwrap();
+        assert_eq!(named_attr.name.as_deref(), Some("$I30"));
+
+        let bare = dir_record(false);
+        assert!(
+            bare.index_attr(ATTR_INDEX_ROOT).unwrap().is_some(),
+            "a name-less index attribute is legal and still resolves"
+        );
+        assert!(bare.index_attr(ATTR_INDEX_ALLOCATION).unwrap().is_some());
     }
 }

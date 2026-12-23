@@ -466,7 +466,7 @@ impl Volume {
     pub fn dir_lookup(&self, dir: u64, wanted: &[u16]) -> Result<Option<Entry>> {
         let rec = self.record(dir)?;
         let root = rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
         let value = match &root.value {
             Value::Resident(v) => *v,
@@ -537,7 +537,7 @@ impl Volume {
     /// How many index blocks a directory could hold: one step per block, plus slack.
     fn index_step_budget(&self, dir: u64) -> Result<u64> {
         let rec = self.record(dir)?;
-        let blocks = match rec.attr(ATTR_INDEX_ALLOCATION)? {
+        let blocks = match rec.index_attr(ATTR_INDEX_ALLOCATION)? {
             Some(a) => match &a.value {
                 Value::NonResident(nr) => nr.alloc_size / self.cluster_size() as u64,
                 Value::Resident(_) => 0,
@@ -555,7 +555,7 @@ impl Volume {
     pub fn read_dir(&self, dir: u64) -> Result<DirIter<'_>> {
         let rec = self.record(dir)?;
         let root = rec
-            .attr(ATTR_INDEX_ROOT)?
+            .index_attr(ATTR_INDEX_ROOT)?
             .ok_or(Error::Corrupt("directory has no $INDEX_ROOT"))?;
         let value = match &root.value {
             Value::Resident(v) => *v,
@@ -600,9 +600,11 @@ impl Volume {
     /// Raw bytes of one INDX block, for the write path as well as the iterator.
     pub fn read_indx(&self, dir: u64, vcn: u64) -> Result<Vec<u8>> {
         let rec = self.record(dir)?;
-        let alloc = rec.attr(ATTR_INDEX_ALLOCATION)?.ok_or(Error::Corrupt(
-            "index root points at missing $INDEX_ALLOCATION",
-        ))?;
+        let alloc = rec
+            .index_attr(ATTR_INDEX_ALLOCATION)?
+            .ok_or(Error::Corrupt(
+                "index root points at missing $INDEX_ALLOCATION",
+            ))?;
         let nr = match &alloc.value {
             Value::NonResident(nr) => nr.clone(),
             Value::Resident(_) => {
