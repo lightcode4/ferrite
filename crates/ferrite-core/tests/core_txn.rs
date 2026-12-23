@@ -1011,3 +1011,104 @@ fn t_623_a_commit_leaves_the_log_directory_untouched() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T-624 (F-624): metadata a mount commits is promised only at `Volume::sync`, and a crash before
+/// that promise rolls it back instead of leaving a repair to do.
+///
+/// NFSv3 says exactly what a create has to guarantee: nothing, until `COMMIT`. Paying a device
+/// barrier per create made a folder copy cost 0.48 ms of promise it never asked for. The journal
+/// record is still written and `fsync`ed first, so dropping the volume in this state is the same
+/// crash the log already knows how to undo.
+#[test]
+fn t_624_metadata_is_promised_only_when_the_caller_says_so() {
+    let dir = wal_dir("t624");
+    let dev = Arc::new(MemDevice::new(image()));
+
+    // (a) deferred creates that are never promised are rolled back, not repaired.
+    let baseline = {
+        let vol =
+            Volume::open_rw(dev.clone(), Arc::new(Wal::open(&dir).expect("wal"))).expect("open rw");
+        let n = vol.list("/").expect("list").len();
+        drop(vol);
+        n
+    };
+    let created = {
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+        vol.defer_metadata(true);
+        for n in 0..3 {
+            vol.create_file("/", &format!("never{n}.bin"), b"x")
+                .expect("create");
+        }
+        assert_eq!(
+            vol.list("/").expect("list").len(),
+            baseline + 3,
+            "all three are here"
+        );
+        assert!(
+            wal.pending().expect("pending") > 0,
+            "three commits wait for the promise"
+        );
+        // Dropped without `sync`: what a crash between the create and the client's COMMIT leaves.
+        vol.list("/").expect("list").len()
+    };
+    assert_eq!(created, baseline + 3);
+
+    let wal = Arc::new(Wal::open(&dir).expect("wal after the crash"));
+    assert!(
+        wal.pending().expect("pending") > 0,
+        "the journal still explains the dirty volume"
+    );
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw over the crash");
+    assert_eq!(
+        vol.list("/").expect("list").len(),
+        baseline,
+        "the unpromised creates were rolled back"
+    );
+
+    // (b) the same creates, promised, survive the same crash.
+    for n in 0..3 {
+        vol.create_file("/", &format!("kept{n}.bin"), b"y")
+            .expect("create");
+    }
+    vol.sync().expect("promise");
+    assert_eq!(
+        wal.pending().expect("pending"),
+        0,
+        "the promise settled every commit"
+    );
+    drop(vol);
+
+    let wal = Arc::new(Wal::open(&dir).expect("wal after the second crash"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let names: Vec<String> = vol
+        .list("/")
+        .expect("list")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names.len(),
+        baseline + 3,
+        "what was promised is still there: {names:?}"
+    );
+    assert!(
+        (0..3).all(|n| names.iter().any(|k| *k == format!("kept{n}.bin"))),
+        "the promised names are there: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("never")),
+        "and the unpromised ones are not: {names:?}"
+    );
+
+    // (c) a caller that never asks for deferral still gets a promise per mutation.
+    vol.defer_metadata(false);
+    vol.create_file("/", "durable.bin", b"z").expect("create");
+    assert_eq!(
+        wal.pending().expect("pending"),
+        0,
+        "an ordinary mutation is durable before it returns"
+    );
+    vol.close_clean().ok();
+    let _ = std::fs::remove_dir_all(&dir);
+}

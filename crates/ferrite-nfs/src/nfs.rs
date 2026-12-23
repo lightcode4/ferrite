@@ -82,6 +82,8 @@ impl State {
         if self.read_only {
             return Ok(());
         }
+        // Everything deferred becomes a promise before the session says goodbye (F-624).
+        self.volume.sync()?;
         self.volume.set_dirty(false)?;
         if let Some(wal) = self.volume.wal() {
             wal.mark_closed()?;
@@ -92,6 +94,9 @@ impl State {
     pub fn new(volume: Volume, options: MountOptions, read_only: bool, export: String) -> Self {
         let serial = volume.info().map(|i| i.serial).unwrap_or(0);
         let root = volume.root_record();
+        // NFSv3 asks for durability at COMMIT, not at every create (F-624). The journal record is
+        // still written first, so a crash rolls back instead of needing a repair.
+        volume.defer_metadata(!read_only);
         Self {
             volume,
             options,
@@ -1019,6 +1024,7 @@ impl State {
         // `AFP_AfpInfo` named stream, replacing what was there (F-622). Identical bytes are left
         // alone, so a client that commits repeatedly does not pay for it repeatedly.
         if Self::sidecar_of(&path).is_some() {
+            let _ = self.volume.sync();
             if let Some(bytes) = self.pending.remove(&path) {
                 if let Some((parent, target)) = Self::sidecar_of(&path) {
                     let full = Self::joined(parent, target);

@@ -283,17 +283,18 @@ impl Volume {
                 "extended attribute larger than {XATTR_MAX_VALUE} bytes"
             )));
         }
-        crate::write::Writer::new(self).set_stream(path, name, value)
+        self.metadata_writer().set_stream(path, name, value)
     }
 
     /// Delete one extended attribute; clusters it held go back to `$Bitmap` (F-209).
     pub fn remove_xattr(&self, path: &str, name: &str) -> Result<()> {
-        crate::write::Writer::new(self).remove_stream(path, name)
+        self.metadata_writer().remove_stream(path, name)
     }
 
     /// Create a file with contents (F-204).
     pub fn create_file(&self, dir_path: &str, file_name: &str, data: &[u8]) -> Result<u64> {
-        crate::write::Writer::new(self).create_file(dir_path, file_name, data)
+        self.metadata_writer()
+            .create_file(dir_path, file_name, data)
     }
 
     /// Create many files in one directory in a single transaction (F-211).
@@ -301,7 +302,7 @@ impl Volume {
     /// Nothing appears unless the whole batch lands: a folder copy either shows up complete or
     /// not at all.
     pub fn create_files(&self, dir_path: &str, files: &[(&str, &[u8])]) -> Result<Vec<u64>> {
-        crate::write::Writer::new(self).create_files_in(dir_path, files)
+        self.metadata_writer().create_files_in(dir_path, files)
     }
 
     /// Delete an empty directory (F-240). A non-empty one is `NotEmpty`, the way `rmdir` is.
@@ -318,52 +319,53 @@ impl Volume {
 
     /// Delete a directory and everything under it in one transaction (F-212).
     pub fn remove_tree(&self, path: &str) -> Result<u64> {
-        crate::write::Writer::new(self).remove_tree(path)
+        self.metadata_writer().remove_tree(path)
     }
 
     /// Set a file's length, growing with zeros or releasing what the truncation frees (F-303).
     pub fn truncate(&self, path: &str, size: u64) -> Result<()> {
-        crate::write::Writer::new(self).truncate(path, size)
+        self.metadata_writer().truncate(path, size)
     }
 
     /// Append bytes to a file, extending it in one transaction (F-303).
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
-        crate::write::Writer::new(self).append(path, data)
+        self.metadata_writer().append(path, data)
     }
 
     /// Create one directory (F-216). Returns its record number.
     pub fn create_dir(&self, dir_path: &str, dir_name: &str) -> Result<u64> {
-        crate::write::Writer::new(self).create_dir(dir_path, dir_name)
+        self.metadata_writer().create_dir(dir_path, dir_name)
     }
 
     /// Rebuild one directory's index from its records (F-215). Returns the number of keys.
     pub fn rebuild_index(&self, dir: u64) -> Result<u64> {
-        crate::write::Writer::new(self).rebuild_index(dir)
+        self.metadata_writer().rebuild_index(dir)
     }
 
     /// Move every entry of one directory into another, in one transaction (F-213).
     pub fn move_children(&self, from: &str, to: &str) -> Result<u64> {
-        crate::write::Writer::new(self).move_children(from, to)
+        self.metadata_writer().move_children(from, to)
     }
 
     /// Rename, possibly across directories on the same volume (F-204).
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
-        crate::write::Writer::new(self).rename(from, to)
+        self.metadata_writer().rename(from, to)
     }
 
     /// Create a hard link (F-205).
     pub fn link(&self, existing: &str, new_path: &str) -> Result<()> {
-        crate::write::Writer::new(self).link(existing, new_path)
+        self.metadata_writer().link(existing, new_path)
     }
 
     /// Create a symbolic link: a record with a `$REPARSE_POINT` and no data (F-612).
     pub fn create_symlink(&self, dir_path: &str, dir_name: &str, target: &str) -> Result<u64> {
-        crate::write::Writer::new(self).create_symlink(dir_path, dir_name, target)
+        self.metadata_writer()
+            .create_symlink(dir_path, dir_name, target)
     }
 
     /// Remove one name for a file (F-205); the data goes only when the last name does.
     pub fn unlink(&self, path: &str) -> Result<()> {
-        crate::write::Writer::new(self).unlink(path)
+        self.metadata_writer().unlink(path)
     }
 
     /// One entry, given only its record number: `..` is `$FILE_NAME.parent`, nothing more (F-204).

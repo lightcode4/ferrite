@@ -277,3 +277,27 @@ product ships release. `xtask bench --files 300`: 399 → **876** creates/s on a
 
 Cumulatively, a folder copy through the mount has gone from **17.5 ms per file to 1.78 ms**, and the
 remaining cost is now mostly the client's own round trips (seven RPCs per create) rather than our disk.
+
+## F-624 — a folder copy pays for its promises once, not once per file
+
+NFSv3 has a `COMMIT` for a reason: a client picks the moment a write becomes a promise. We were
+ignoring that and paying a device barrier plus a journal-marker `fsync` on **every** metadata mutation
+— 0.48 ms of the 0.84 ms a post-F-623 commit cost.
+
+`Wal` now tracks two watermarks: `marked` (the newest sequence it may still roll back to) and `applied`
+(the newest whose after-images are on the device). `Txn::commit_deferred` prepares — journal record
+written and `fsync`ed, so a crash is still rolled back rather than repaired — applies the after-images,
+notes the sequence as applied and returns. `Volume::sync` is the promise: one `dev.sync`, then a marker
+append. A `sync` with nothing applied costs nothing at all.
+
+A mount turns this on; the CLI, the bridge and every test keep a promise per mutation. Through a mount:
+
+| 200 empty files, release build | before F-624 | after |
+|---|---|---|
+| wall clock | 0.356 s | **0.294 s** |
+| per create | 1.78 ms | **1.47 ms** |
+| per unlink | 5.2 ms (shell loop, process-bound) / 1.61 ms (one process) | **0.89 ms** |
+
+`cp -R` of 600 files × 20 KiB (12 MiB): **4.2 s**, ~7 ms per file, `diff -r` identical, tags intact,
+`verify --deep` → `clean (deep)`. The remaining per-file cost is two promises the client itself asks for
+(the file's `COMMIT` and its sidecar's), plus a journal `fsync` per create.

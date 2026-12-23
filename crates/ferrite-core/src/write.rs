@@ -142,6 +142,8 @@ pub struct Writer<'a> {
     /// have to be on the platter yet (F-616). Everything else is unchanged: the bytes are written,
     /// every read sees them, and the next ordinary commit or `Volume::sync` makes them durable.
     loose: bool,
+    /// Promise durability only at `Volume::sync` (F-624), for a client that has a `COMMIT`.
+    deferred: bool,
 }
 
 /// What a staged write will do to the disk.
@@ -176,13 +178,32 @@ impl Plan {
 
 impl<'a> Writer<'a> {
     pub fn new(vol: &'a Volume) -> Self {
-        Self { vol, loose: false }
+        Self {
+            vol,
+            loose: false,
+            deferred: false,
+        }
     }
 
     /// The same writer, but a mutation it makes lands on the device instead of a journalled,
     /// flushed transaction. Only an `UNSTABLE` write wants this (F-616); see `Txn::commit_loose`.
     pub fn new_loose(vol: &'a Volume) -> Self {
-        Self { vol, loose: true }
+        Self {
+            vol,
+            loose: true,
+            deferred: false,
+        }
+    }
+
+    /// Metadata mutations whose after-images land on the device but are only promised at the next
+    /// `Volume::sync` (F-624). The journal record is still written and `fsync`ed first, so a crash
+    /// rolls the transaction back rather than needing a repair.
+    pub fn new_deferred(vol: &'a Volume) -> Self {
+        Self {
+            vol,
+            loose: false,
+            deferred: true,
+        }
     }
 
     /// Turn any structural corruption a write path discovers into a sticky fail-stop (F-408).
@@ -1448,6 +1469,8 @@ impl<'a> Writer<'a> {
         let grown = plan.mft_runs.clone();
         if self.loose {
             txn.commit_loose()?;
+        } else if self.deferred {
+            txn.commit_deferred()?;
         } else {
             txn.commit()?;
         }
@@ -1845,6 +1868,33 @@ impl<'a> Writer<'a> {
         if sim_value.len() > self.attr_room(&raw, ATTR_INDEX_ALLOCATION)? {
             return Ok(None);
         }
+        // Both attributes grow in this repatch — the root gains a separator and the allocation gains
+        // a run — and each one alone can fit while the pair does not. Checking them separately is
+        // how the 138th name in a folder created through a mount came back EINVAL (F-625).
+        let (low_last, high_last) = match (keys.get(keys.len() / 2 - 1), keys.last()) {
+            (Some(low), Some(high)) => (low.name.clone(), high.name.clone()),
+            _ => return Ok(None),
+        };
+        let mut prospective = seps.clone();
+        prospective[pick] = IndexEntry {
+            file_ref: 0,
+            name: low_last.clone(),
+            child_vcn: Some(vcn),
+            is_last: false,
+        };
+        prospective.insert(
+            pick + 1,
+            IndexEntry {
+                file_ref: 0,
+                name: high_last.clone(),
+                child_vcn: Some(new_vcn),
+                is_last: false,
+            },
+        );
+        let value = rebuild_index_root(&prefix, &prospective, false)?;
+        if !self.index_growth_fits(&raw, &value, &sim_value)? {
+            return Ok(None);
+        }
         let mut added = alloc.alloc(1)?;
         for r in &mut added {
             r.vcn = new_vcn;
@@ -1852,14 +1902,6 @@ impl<'a> Writer<'a> {
         runs.extend(added.iter().copied());
         let upper = keys.split_off(keys.len() / 2);
         let lower = keys;
-        let low_last = lower
-            .last()
-            .map(|e| e.name.clone())
-            .ok_or(Error::Corrupt("index split left a block empty"))?;
-        let high_last = upper
-            .last()
-            .map(|e| e.name.clone())
-            .ok_or(Error::Corrupt("index split left a block empty"))?;
 
         let low = build_indx_block(
             vcn,
@@ -1878,22 +1920,6 @@ impl<'a> Writer<'a> {
         plan.writes.push((block_offset(&runs, vcn, cs)?, low));
         plan.writes.push((block_offset(&runs, new_vcn, cs)?, high));
 
-        seps[pick] = IndexEntry {
-            file_ref: 0,
-            name: low_last,
-            child_vcn: Some(vcn),
-            is_last: false,
-        };
-        seps.insert(
-            pick + 1,
-            IndexEntry {
-                file_ref: 0,
-                name: high_last,
-                child_vcn: Some(new_vcn),
-                is_last: false,
-            },
-        );
-        let value = rebuild_index_root(&prefix, &seps, false)?;
         let alloc_value = nonresident_typed(ATTR_INDEX_ALLOCATION, &runs, new_size, new_size);
         Ok(Some(self.repatch_index(
             &raw,
@@ -1911,11 +1937,32 @@ impl<'a> Writer<'a> {
             .filter(|a| attr_type(a) != type_code)
             .map(|a| a.len() as u32)
             .sum();
+        // The record header is not free space: attributes begin at the record's attribute offset.
+        let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as usize;
         Ok(self
             .vol
             .record_size()
+            .saturating_sub(start as u32)
             .saturating_sub(others)
             .saturating_sub(4) as usize)
+    }
+
+    /// Whether a record can hold a new `$INDEX_ROOT` and a new `$INDEX_ALLOCATION` at once.
+    ///
+    /// `attr_room` answers for one attribute against the record as it stands; a split changes both,
+    /// so this adds the two sizes to everything else the record carries.
+    fn index_growth_fits(&self, raw: &[u8], root_value: &[u8], alloc_attr: &[u8]) -> Result<bool> {
+        let others: u32 = collect_attrs(raw)?
+            .iter()
+            .filter(|a| {
+                let t = attr_type(a);
+                t != ATTR_INDEX_ROOT && t != ATTR_INDEX_ALLOCATION
+            })
+            .map(|a| a.len() as u32)
+            .sum();
+        let root_len = resident_attr(ATTR_INDEX_ROOT, root_value).len() as u32;
+        let start = u16::from_le_bytes([raw[0x14], raw[0x15]]) as u32;
+        Ok(start + others + root_len + alloc_attr.len() as u32 + 4 <= self.vol.record_size())
     }
 
     /// Rewrite a directory record with a new `$INDEX_ROOT` and, when it grew, a new allocation.

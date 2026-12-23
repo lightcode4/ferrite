@@ -94,6 +94,12 @@ struct StagedWrite {
 pub struct Wal {
     dir: PathBuf,
     seq: AtomicU64,
+    /// The newest sequence number the marker records as committed, mirrored in memory so a commit
+    /// does not have to read the file (F-624).
+    marked: AtomicU64,
+    /// The newest sequence number whose after-images were applied but not yet promised durable.
+    /// `Volume::sync` and `end_session` are what turn these into a promise.
+    applied: AtomicU64,
 }
 
 /// How many `slotNN.wal` files the log keeps.
@@ -114,6 +120,8 @@ impl Wal {
         let wal = Self {
             dir,
             seq: AtomicU64::new(0),
+            marked: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
         };
         wal.layout()?;
 
@@ -136,6 +144,9 @@ impl Wal {
             }
         }
         wal.seq.store(seq + 1, Ordering::Relaxed);
+        wal.marked.store(wal.last_committed()?, Ordering::Relaxed);
+        wal.applied
+            .store(wal.marked.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(wal)
     }
 
@@ -240,7 +251,8 @@ impl Wal {
     ///
     /// After this returns the transaction can be rolled back no matter where the machine dies, and
     /// no device write has happened yet.
-    fn prepare(&self, seq: u64, ops: &[StagedWrite]) -> Result<()> {
+    fn prepare(&self, seq: u64, ops: &[StagedWrite], dev: &dyn BlockDevice) -> Result<()> {
+        self.make_room(seq, dev)?;
         let path = self.slot_path(seq % POOL);
         let mut buf = Vec::with_capacity(32 + ops.len() * 16);
         buf.extend_from_slice(WAL_MAGIC);
@@ -272,7 +284,46 @@ impl Wal {
         f.write_all(&seq.to_le_bytes())?;
         crate::blockdev::durable_sync(&f)?;
         self.compact_marker()?;
+        self.marked.fetch_max(seq, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The newest sequence number the marker promises, as far as this handle knows.
+    pub fn marked(&self) -> u64 {
+        self.marked.load(Ordering::Relaxed)
+    }
+
+    /// The newest sequence whose after-images are on the device (F-624). Equal to `marked` between a
+    /// promise and the next deferred commit, which is what makes an idle `sync` free.
+    pub fn applied(&self) -> u64 {
+        self.applied.load(Ordering::Relaxed)
+    }
+
+    /// Note that a transaction's after-images are on the device but not promised (F-624).
+    fn note_applied(&self, seq: u64) {
+        self.applied.fetch_max(seq, Ordering::Relaxed);
+    }
+
+    /// Promise everything applied so far: what `COMMIT`, `fsync` and the end of a session mean.
+    pub fn mark_applied(&self) -> Result<()> {
+        let applied = self.applied.load(Ordering::Relaxed);
+        if applied > self.marked() {
+            self.mark_committed(applied)?;
+        }
+        Ok(())
+    }
+
+    /// Make room in the pool for `seq` before writing its record.
+    ///
+    /// A slot may only be reused once the marker has caught up with the record it holds, or a crash
+    /// would find a record whose slot had been overwritten and lose the ability to roll it back. One
+    /// barrier per sixteen deferred commits is the price of deferring at all.
+    fn make_room(&self, seq: u64, dev: &dyn BlockDevice) -> Result<()> {
+        if seq < self.marked().saturating_add(POOL - 1) {
+            return Ok(());
+        }
+        dev.sync()?;
+        self.mark_applied()
     }
 
     /// Keep the marker from growing without bound: rewrite it with its newest record alone.
@@ -568,7 +619,7 @@ impl Txn<'_> {
     /// Write the before-images and make them durable, without committing — what a test needs to
     /// leave the volume in the state a crash between prepare and mark leaves it in.
     pub fn prepare_for_test(&self) -> Result<()> {
-        self.wal.prepare(self.seq, &self.ops)
+        self.wal.prepare(self.seq, &self.ops, self.dev)
     }
 
     /// Read-modify-write helper: stage `f` applied to the current bytes.
@@ -590,7 +641,7 @@ impl Txn<'_> {
         }
         let watch = stats::enabled();
         let mut t = std::time::Instant::now();
-        self.wal.prepare(self.seq, &self.ops)?;
+        self.wal.prepare(self.seq, &self.ops, self.dev)?;
         if watch {
             stats::add(&stats::PREPARE_NS, t.elapsed().as_nanos());
             t = std::time::Instant::now();
@@ -615,6 +666,32 @@ impl Txn<'_> {
         self.wal.clear(self.seq)?;
         if watch {
             stats::add(&stats::CLEAR_NS, t.elapsed().as_nanos());
+            stats::COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Commit with the before-images durable, but without promising the after-images yet (F-624).
+    ///
+    /// This is the shape a metadata mutation wants from an NFS client: the protocol only asks for
+    /// durability at `COMMIT`, and a create that pays a device barrier and a marker `fsync` costs
+    /// 0.84 ms of which 0.48 ms is that promise. The journal record is still written and `fsync`ed
+    /// first, so a crash before `Volume::sync` rolls the transaction back exactly as before — the
+    /// dirty bit is explained by `pending() > 0`, not by `repair` being needed.
+    pub fn commit_deferred(mut self) -> Result<()> {
+        self.finished = true;
+        if self.ops.is_empty() {
+            return Ok(());
+        }
+        let watch = stats::enabled();
+        let t = std::time::Instant::now();
+        self.wal.prepare(self.seq, &self.ops, self.dev)?;
+        for op in &self.ops {
+            self.dev.write_at(op.offset, &op.after)?;
+        }
+        self.wal.note_applied(self.seq);
+        if watch {
+            stats::add(&stats::PREPARE_NS, t.elapsed().as_nanos());
             stats::COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())

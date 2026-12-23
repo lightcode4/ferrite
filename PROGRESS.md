@@ -1330,3 +1330,32 @@ And killing a server without the stop file leaves the volume dirty with no journ
 the marker that made the bit ours.
 
 Verification: `t_623_a_commit_leaves_the_log_directory_untouched`; `make check` green; spec-lint 107/107.
+
+Verification for F-624/F-625: `t_624_metadata_is_promised_only_when_the_caller_says_so`,
+`t_625_a_directory_created_at_runtime_takes_four_hundred_names`; `make check` green
+(31 suites); spec-lint 109/109.
+
+## F-625 — the 138th file in a copied folder: EINVAL, and why
+
+The first honest `cp -R` of a 600-file tree through the mount lost **51 files** to `Invalid argument`.
+Each failure was a CREATE the engine refused: `record is too full for this attribute`. Two space
+calculations were wrong, and both only mattered for a directory that was *created through the engine*
+— a folder a copy makes — never for one the image builder laid out, because those get growth room up
+front.
+
+1. `attr_room` summed the record's other attributes and subtracted them from the record size, forgetting
+   that attributes start at the record's attribute offset. It over-reported free space by a record
+   header, so a `$INDEX_ROOT` that did not fit passed the check and failed in `replace_attr`.
+2. A block split grows `$INDEX_ROOT` by a separator **and** `$INDEX_ALLOCATION` by a run in the same
+   repatch, but each was checked against the record alone. A pair that did not fit passed both checks.
+
+Now `attr_room` deducts the attribute offset, and `index_growth_fits` adds the header, the record's
+other attributes and both new attributes together; a split that does not fit returns `None`, so the
+caller repacks the index or drops to the chained shape instead of failing the create.
+
+Verification: `t_625_a_directory_created_at_runtime_takes_four_hundred_names` (400 names, with and
+without build-time growth room, `verify_deep` empty, all 400 there after a remount) and a real
+`cp -R` of 600 files: every file present, `diff -r` identical.
+
+Lesson worth keeping: the engine tests that passed were the ones with generous fixtures. A directory
+sized by `mkfs` is not a directory made by the code path a user's copy actually takes.

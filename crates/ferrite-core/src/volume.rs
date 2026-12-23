@@ -103,6 +103,9 @@ pub struct Volume {
     /// Serialises mutations against every other reader and writer (F-308). A commit touches
     /// several regions; without this a reader could see the new record with the old clusters.
     gate: Gate,
+    /// Whether metadata mutations promise durability immediately or only when the caller says so
+    /// (F-624). A mount sets this: NFSv3 asks for durability at `COMMIT`, not at each create.
+    defer_metadata: std::sync::atomic::AtomicBool,
 }
 
 /// A re-entrant mutual-exclusion gate: one thread at a time, but that thread may re-enter freely.
@@ -336,6 +339,7 @@ impl Volume {
             fault: std::sync::Mutex::new(None),
             dirty_marked: std::sync::atomic::AtomicBool::new(false),
             gate: Gate::new(),
+            defer_metadata: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -372,9 +376,44 @@ impl Volume {
 
     /// Flush the device (F-306): what a caller expects `fsync` to mean. Commits sync on their
     /// own; this is for the barrier a filesystem client asks for explicitly.
+    /// Ask the metadata paths to promise durability only when `sync` is called (F-624).
+    ///
+    /// Left off for every caller that wants a mutation on the platter before it returns — the CLI,
+    /// the filesystem bridge, the tests. A mount turns it on because the protocol it speaks has an
+    /// explicit `COMMIT` for exactly this.
+    pub fn defer_metadata(&self, on: bool) {
+        self.defer_metadata
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The writer a metadata mutation should use: durable unless this handle defers (F-624).
+    pub(crate) fn metadata_writer(&self) -> crate::write::Writer<'_> {
+        if self
+            .defer_metadata
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::write::Writer::new_deferred(self)
+        } else {
+            crate::write::Writer::new(self)
+        }
+    }
+
     pub fn sync(&self) -> Result<()> {
         let _gate = self.write_gate();
-        self.dev.sync()
+        // Nothing has been applied since the last promise: there is nothing to promise. A client
+        // that commits a file it only wrote through an `UNSTABLE` write (F-616) or not at all pays
+        // no barrier here, which is the common case for a folder of small files.
+        if let Some(wal) = &self.wal {
+            if wal.applied() <= wal.marked() {
+                return Ok(());
+            }
+        }
+        self.dev.sync()?;
+        // Transactions whose after-images are on the device become promises here (F-624).
+        if let Some(wal) = &self.wal {
+            wal.mark_applied()?;
+        }
+        Ok(())
     }
 
     /// Hold this for the length of one mutation or one read (F-308). Re-entrant on the thread
