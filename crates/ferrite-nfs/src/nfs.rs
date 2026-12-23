@@ -359,7 +359,18 @@ impl State {
         if before.as_ref().is_some_and(|e| e.is_dir) {
             return fail(NFS3ERR_ISDIR);
         }
-        let writer = ferrite_core::write::Writer::new(&self.volume);
+        // `stable` is the client telling us what it needs before we answer (F-616):
+        //   0 UNSTABLE — "the bytes are yours; I will send COMMIT before I care"
+        //   1 DATA_SYNC / 2 FILE_SYNC — "on the platter before you reply"
+        // Answering every 4 KiB UNSTABLE write with a journalled, flushed transaction measured
+        // 2.2 MB/s through a mount, because that is a flush per RPC. So the two answers differ, and
+        // the reply says which one the client got rather than claiming FILE_SYNC for both.
+        let durable = stable != 0;
+        let writer = if durable {
+            ferrite_core::write::Writer::new(&self.volume)
+        } else {
+            ferrite_core::write::Writer::new_loose(&self.volume)
+        };
         match writer.overwrite_at(&path, offset, &data) {
             Ok(()) => {
                 let written = data.len() as u32;
@@ -368,10 +379,10 @@ impl State {
                 let wcc = self.wcc(&path, before.as_ref());
                 w.bytes.extend_from_slice(&wcc.bytes);
                 w.u32(written);
-                // The engine commits through its WAL, so every reply is FILE_SYNC.
-                w.u32(2);
-                w.raw_padded(&[0u8; 8]);
-                let _ = stable;
+                w.u32(if durable { 2 } else { 0 });
+                // The verifier: what a later COMMIT has to cover. The engine's own serial is enough
+                // to notice a stale COMMIT from a previous mount of the same image.
+                w.bytes.extend_from_slice(&self.serial.to_be_bytes());
                 w.bytes
             }
             Err(e) => status_reply(&e, |w| {

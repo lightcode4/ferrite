@@ -35,6 +35,8 @@ fn main() -> std::process::ExitCode {
         Some("bench") => {
             let mut files = 1000usize;
             let mut kib = 64usize;
+            let mut commit = String::from("barrier");
+            let mut json = false;
             let rest: Vec<String> = args.collect();
             let mut i = 0;
             while i < rest.len() {
@@ -50,13 +52,26 @@ fn main() -> std::process::ExitCode {
                         kib = rest.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(kib);
                         i += 2;
                     }
+                    // How hard each commit asks the disk to be sure:
+                    //   barrier — `F_BARRIERFSYNC`, what the product uses (default)
+                    //   full    — `sync_all`/`F_FULLFSYNC`, the strong and expensive one
+                    //   none    — no barrier at all: the engine's own speed, with no promise
+                    "--commit" => {
+                        commit = rest.get(i + 1).cloned().unwrap_or_else(|| "barrier".into());
+                        i += 2;
+                    }
+                    // One line, for a script or a document that quotes these numbers.
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
                     other => {
                         eprintln!("xtask bench: unknown flag {other:?}");
                         return std::process::ExitCode::from(2);
                     }
                 }
             }
-            match bench(files, kib * 1024) {
+            match bench(files, kib * 1024, &commit, json) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("bench: {e}");
@@ -66,7 +81,7 @@ fn main() -> std::process::ExitCode {
         }
         Some(other) => {
             eprintln!(
-                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K]   create/read/list/unlink timing on an in-memory volume"
+                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K] [--commit barrier|full|none] [--json]\n                              create/read/list/unlink timing on an in-memory volume"
             );
             std::process::ExitCode::from(2)
         }
@@ -85,15 +100,80 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Time the four paths that matter, on one in-memory volume big enough not to run out of space.
-fn bench(files: usize, size: usize) -> Result<(), String> {
+/// Every number the bench measures, in one place, so the text output and `--json` cannot disagree.
+struct BenchNumbers {
+    files: usize,
+    file_bytes: usize,
+    image_bytes: u64,
+    commit: String,
+    mkfs_s: f64,
+    create_s: f64,
+    read_s: f64,
+    read_bytes: usize,
+    walk_n: usize,
+    walk_s: f64,
+    unlink_s: f64,
+    bulk_s: f64,
+}
+
+impl BenchNumbers {
+    fn mib(bytes: f64) -> f64 {
+        bytes / (1 << 20) as f64
+    }
+
+    fn per_second(count: usize, secs: f64) -> f64 {
+        count as f64 / secs.max(1e-9)
+    }
+
+    fn as_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"files\":{},\"file_bytes\":{},\"image_bytes\":{},",
+                "\"commit\":\"{}\",\"mkfs_s\":{:.3},",
+                "\"create_files_per_s\":{:.0},\"create_mib_per_s\":{:.1},",
+                "\"read_files_per_s\":{:.0},\"read_mib_per_s\":{:.1},",
+                "\"enumerate_entries_per_s\":{:.0},",
+                "\"unlink_files_per_s\":{:.0},",
+                "\"bulk_files_per_s\":{:.0},\"bulk_mib_per_s\":{:.1}}}"
+            ),
+            self.files,
+            self.file_bytes,
+            self.image_bytes,
+            self.commit,
+            self.mkfs_s,
+            Self::per_second(self.files, self.create_s),
+            Self::mib((self.files * self.file_bytes) as f64) / self.create_s.max(1e-9),
+            Self::per_second(self.files, self.read_s),
+            Self::mib(self.read_bytes as f64) / self.read_s.max(1e-9),
+            Self::per_second(self.walk_n, self.walk_s),
+            Self::per_second(self.files, self.unlink_s),
+            Self::per_second(self.files, self.bulk_s),
+            Self::mib((self.files * self.file_bytes) as f64) / self.bulk_s.max(1e-9),
+        )
+    }
+}
+
+/// Time the paths that matter, on one in-memory volume big enough not to run out of space.
+///
+/// `commit` decides how hard each commit asks the disk to be sure (F-608): the barrier the product
+/// installs, the strong `sync_all`, or nothing at all. The difference between the first two is the
+/// price of the promise, and that is the number worth publishing.
+fn bench(files: usize, size: usize, commit: &str, json: bool) -> Result<(), String> {
     if files == 0 || size == 0 {
         return Err("--files and --kb must be positive".into());
     }
-    // The same durable-sync strategy the CLI installs (F-608). Without it this harness measures
-    // `sync_all` — which is why the first run of these numbers reported 66 files/s and the fix that
-    // followed it appeared to do nothing until the harness was told to ask for the barrier too.
-    ferrite_ffi::barrier::install_durable_sync();
+    // The same durable-sync strategy the CLI installs (F-608). Not installing it measures `sync_all`,
+    // the strong call — 3.4 ms here against the barrier's 0.36 ms, which is the whole reason F-608
+    // exists.
+    match commit {
+        "barrier" => ferrite_ffi::barrier::install_durable_sync(),
+        // Not installing anything leaves the engine's own default in place: `sync_all`.
+        "full" => {}
+        // A no-op barrier, so the engine can be priced without the disk in the way. It is not
+        // durable and the output says so.
+        "none" => ferrite_core::blockdev::install_durable_sync(|_| Ok(())),
+        other => return Err(format!("unknown --commit {other:?} (barrier|full|none)")),
+    }
     // Four times the payload, plus the metadata floor, so allocation never becomes the story.
     let total = (files * size * 4).max(64 << 20) as u64;
     let opts = ImageOptions {
@@ -105,11 +185,7 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
 
     let t = Instant::now();
     let image = ferrite_core::mkfs::build(&opts).map_err(|e| format!("build image: {e}"))?;
-    println!(
-        "mkfs      {:>7} MiB image      {:>8.3}s",
-        total >> 20,
-        t.elapsed().as_secs_f64()
-    );
+    let mkfs_s = t.elapsed().as_secs_f64();
 
     // The bench writes, so it mounts the same way the product does: through a sidecar log.
     let wal_dir = std::env::temp_dir().join(format!("ferrite-bench-{}", std::process::id()));
@@ -127,15 +203,7 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
         w.create_file("/", &format!("f{n:06}.bin"), &payload)
             .map_err(|e| format!("create f{n}: {e}"))?;
     }
-    let secs = t.elapsed().as_secs_f64();
-    println!(
-        "create    {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
-        files,
-        (files * size) as f64 / (1 << 20) as f64,
-        secs,
-        files as f64 / secs,
-        (files * size) as f64 / (1 << 20) as f64 / secs
-    );
+    let create_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
     let mut got = 0usize;
@@ -148,15 +216,7 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
     if got != files * size {
         return Err(format!("read back {got} bytes, expected {}", files * size));
     }
-    let secs = t.elapsed().as_secs_f64();
-    println!(
-        "read      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
-        files,
-        got as f64 / (1 << 20) as f64,
-        secs,
-        files as f64 / secs,
-        got as f64 / (1 << 20) as f64 / secs
-    );
+    let read_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
     let mut walked = 0usize;
@@ -168,13 +228,7 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
         }
         walked += batch.len();
     }
-    let secs = t.elapsed().as_secs_f64();
-    println!(
-        "enumerate {:>7} entries         {:>8.3}s  {:>8.0} entries/s",
-        walked,
-        secs,
-        walked as f64 / secs
-    );
+    let walk_s = t.elapsed().as_secs_f64();
     if walked != files + 1 {
         return Err(format!("walked {walked} entries, expected {}", files + 1));
     }
@@ -184,13 +238,7 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
         vol.unlink(&format!("/f{n:06}.bin"))
             .map_err(|e| format!("unlink f{n}: {e}"))?;
     }
-    let secs = t.elapsed().as_secs_f64();
-    println!(
-        "unlink    {:>7} files           {:>8.3}s  {:>8.0} files/s",
-        files,
-        secs,
-        files as f64 / secs
-    );
+    let unlink_s = t.elapsed().as_secs_f64();
 
     let left = vol.list("/").map_err(|e| format!("list: {e}"))?.len();
     if left != 1 {
@@ -198,7 +246,6 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
             "{left} entries left after unlinking everything, expected 1"
         ));
     }
-    println!("ok        volume still consistent: {left} entries left");
 
     // Same workload again, committed as one transaction: this is what a folder copy costs when
     // the caller hands us the whole batch instead of one name at a time (F-211).
@@ -212,18 +259,79 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
     let t = Instant::now();
     vol.create_files("/", &batch)
         .map_err(|e| format!("bulk create: {e}"))?;
-    let secs = t.elapsed().as_secs_f64().max(1e-9);
-    println!(
-        "bulk      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+    let bulk_s = t.elapsed().as_secs_f64();
+
+    let numbers = BenchNumbers {
         files,
-        (files * size) as f64 / (1 << 20) as f64,
-        secs,
-        files as f64 / secs,
-        (files * size) as f64 / (1 << 20) as f64 / secs
-    );
+        file_bytes: size,
+        image_bytes: total,
+        commit: commit.to_string(),
+        mkfs_s,
+        create_s,
+        read_s,
+        read_bytes: got,
+        walk_n: walked,
+        walk_s,
+        unlink_s,
+        bulk_s,
+    };
+
+    if json {
+        println!("{}", numbers.as_json());
+    } else {
+        println!(
+            "mkfs      {:>7} MiB image      {:>8.3}s",
+            numbers.image_bytes >> 20,
+            numbers.mkfs_s
+        );
+        println!(
+            "create    {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+            files,
+            (files * size) as f64 / (1 << 20) as f64,
+            create_s,
+            BenchNumbers::per_second(files, create_s),
+            BenchNumbers::mib((files * size) as f64) / create_s.max(1e-9)
+        );
+        println!(
+            "read      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+            files,
+            got as f64 / (1 << 20) as f64,
+            read_s,
+            BenchNumbers::per_second(files, read_s),
+            BenchNumbers::mib(got as f64) / read_s.max(1e-9)
+        );
+        println!(
+            "enumerate {:>7} entries         {:>8.3}s  {:>8.0} entries/s",
+            walked,
+            walk_s,
+            BenchNumbers::per_second(walked, walk_s)
+        );
+        println!(
+            "unlink    {:>7} files           {:>8.3}s  {:>8.0} files/s",
+            files,
+            unlink_s,
+            BenchNumbers::per_second(files, unlink_s)
+        );
+        println!("ok        volume still consistent: {left} entries left");
+        println!(
+            "bulk      {:>7} files  {:>7.1} MiB  {:>8.3}s  {:>8.0} files/s  {:>7.1} MiB/s",
+            files,
+            (files * size) as f64 / (1 << 20) as f64,
+            bulk_s,
+            BenchNumbers::per_second(files, bulk_s),
+            BenchNumbers::mib((files * size) as f64) / bulk_s.max(1e-9)
+        );
+        if numbers.commit != "barrier" {
+            println!(
+                "note      commit strategy is {:?}, not the product's barrier",
+                numbers.commit
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&wal_dir);
     Ok(())
 }
+
 fn spec_lint(strict: bool) -> Result<usize, String> {
     let root = repo_root();
     let spec = std::fs::read_to_string(root.join("SPEC.md"))

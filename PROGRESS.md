@@ -1091,3 +1091,50 @@ all. There is no way to ask the NFS client to drop `com.apple.*` attributes inst
 `vers=3,tcp,port={port},mountport={port},nolocks,nobrowse`). What reaches a Windows disk is unchanged:
 `._*` files appear when a macOS program sets an xattr, which `cp`, Finder and `xattr -w` all do. F-615
 is not "xattrs work"; it is "the install is one command".
+
+## The write was durable because nobody asked, and that was the bottleneck
+
+The audit item was "no published performance numbers", so the first thing was to measure rather than
+guess. `xtask bench` had never been run and written down. It has now, and the numbers said something
+uncomfortable about the mount: 2.15 MB/s writing 200 MiB, and — the part that mattered — 2.15 MB/s at
+4 KiB blocks, 64 KiB, 1 MiB and 8 MiB. Identical. Throughput that does not depend on the block size is
+throughput that does not depend on the wire; the cost was per byte, which for 4 KiB RPCs means the
+server was paying the same price for every one of them.
+
+It was: `write()` in `crates/ferrite-nfs/src/nfs.rs` read the client's `stable_how`, then wrote
+`let _ = stable;` and answered `FILE_SYNC`. Every 4 KiB `UNSTABLE` write — which is what macOS sends for
+ordinary buffered writes — became a journalled, flushed engine transaction. The client was saying "do not
+flush yet" and we flushed, ten thousand times.
+
+F-616 makes the answer match the request, at both ends:
+
+- `Txn::commit_loose` (engine): write the staged bytes, skip `prepare`, skip `dev.sync()`, skip the
+  journal bookkeeping. `Writer::new_loose` is the only way to reach it; `Writer::new` is untouched.
+- `State::nfs` `WRITE`: `stable == 0` takes the loose path and answers `UNSTABLE` with an 8-byte verifier
+  (the volume serial, so a stale `COMMIT` from an earlier mount of the same image is visible);
+  `stable == 1|2` keeps the durable path and the `FILE_SYNC` answer. No more claiming durability that
+  was not requested, and no more claiming `FILE_SYNC` when the write was loose.
+- `COMMIT` already called `Volume::sync`, which flushes everything written before it, so the loose
+  window closes exactly where the client said it would. Session close still clears the dirty flag
+  durably, so the Windows machine that gets the disk next finds a closed volume.
+
+Measured, same workload, before and after: 200 MiB at 1 MiB blocks 42.1 s → 26.1 s, 2.15 → 8.03 MB/s;
+32 MiB 4.05 s → 8.29 MB/s. Verified rather than assumed: 32 MiB written through the mount, unmounted,
+`verify --deep` = `clean (deep)`, `ferrite get` byte-identical to what was written (matching sha256), and
+`info` reports `dirty:false` afterwards. The new `docs/performance.md` has the tables, the commands that
+produce them, and a section on what they do not claim.
+
+Two honest notes on what did not change:
+
+- **45 ms per created file.** 500 × 8 KiB files took 22.3 s before and 22.8 s after. A create is a
+  metadata mutation and still costs a full durable commit, so F-616 moved bulk writes and left folder
+  copies alone. That is the next fix, and it is the same fix: fewer commits per unit of work.
+- **The 8 MB/s that remains is the engine, not the socket.** 8192 RPCs at ~0.5 ms each; 0.5 ms is
+  `overwrite_at` rewriting the record, the parent index and the bitmap for 4 KiB. Batch the RPCs into one
+  transaction and this moves by an order of magnitude.
+
+`xtask bench` grew the flags a document needs: `--commit barrier|full|none` (the product's barrier, the
+strong `sync_all`, or neither) and `--json`, because prose that quotes a JSON line can be checked. The
+first attempt named the flag `--no-durable` and measured the wrong thing — without the barrier strategy
+installed the engine falls back to `sync_all`, so "no durability" was *slower* than the product (95 vs
+467 files/s). The three-way flag is that mistake corrected and documented.

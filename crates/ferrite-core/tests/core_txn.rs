@@ -844,3 +844,73 @@ fn t_107_dirty_guards_mount_ro_no_write() {
         b"written under protest"
     );
 }
+
+/// T-616 / F-616: a loose commit puts the bytes on the device without a journal entry, and the next
+/// ordinary commit makes everything before it durable in one flush.
+///
+/// This is the engine half of the NFS `UNSTABLE` write. The point is the pair: the loose write is
+/// readable immediately (the client may read what it has not committed yet), and it is *not* in the
+/// WAL, so a 4 KiB write costs a write instead of a prepare-flush-clear cycle.
+#[test]
+fn t_616_a_loose_write_is_visible_and_leaves_the_log_alone() {
+    let dir = std::env::temp_dir().join(format!("ferrite-loose-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let wal_dir = dir.join("wal");
+
+    let image = mkfs::build(&ImageOptions {
+        size_bytes: 4 << 20,
+        ..Default::default()
+    })
+    .expect("image");
+    let dev = MemDevice::new(image);
+    let wal = Arc::new(Wal::open(&wal_dir).expect("wal"));
+    let vol = Volume::open_rw(Arc::new(dev), wal).expect("open");
+
+    // A durable create, so the file exists and the volume is dirty.
+    ferrite_core::write::Writer::new(&vol)
+        .create_file("/", "bit.bin", b"")
+        .expect("create");
+
+    let before = std::fs::read_dir(&wal_dir).expect("wal dir").count();
+    let loose = ferrite_core::write::Writer::new_loose(&vol);
+    loose
+        .overwrite_at("/bit.bin", 0, b"quarter")
+        .expect("loose write");
+    loose
+        .overwrite_at("/bit.bin", 7, b" more")
+        .expect("loose write");
+
+    // Visible to every reader through the volume, with no commit in between.
+    assert_eq!(vol.read_file("/bit.bin").expect("read"), b"quarter more");
+    assert_eq!(
+        std::fs::read_dir(&wal_dir).expect("wal dir").count(),
+        before,
+        "a loose write must not leave anything in the log to clean up"
+    );
+
+    // One ordinary commit after it drains the log back to empty, and the volume verifies.
+    ferrite_core::write::Writer::new(&vol)
+        .overwrite_at("/bit.bin", 12, b"!")
+        .expect("durable write");
+    assert_eq!(
+        std::fs::read_dir(&wal_dir).expect("wal dir").count(),
+        before,
+        "the durable commit leaves the log as empty as it found it"
+    );
+    assert_eq!(
+        vol.wal()
+            .expect("a writable volume has a log")
+            .pending()
+            .expect("pending"),
+        0,
+        "nothing is waiting to be replayed"
+    );
+    assert_eq!(vol.read_file("/bit.bin").expect("read"), b"quarter more!");
+    vol.set_dirty(false).expect("close clean");
+    assert!(
+        vol.is_clean(),
+        "a session that ends after a loose write is clean"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

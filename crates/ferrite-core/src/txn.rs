@@ -371,6 +371,27 @@ impl Txn<'_> {
         self.wal.clear(self.seq)?;
         Ok(())
     }
+
+    /// Commit without the journal prepare and without asking the disk to be sure (F-616).
+    ///
+    /// This is the shape an NFS client's `UNSTABLE` write asks for: the bytes are in the file and
+    /// every later read sees them, but nobody has promised they survive a power cut yet. It exists
+    /// because the alternative costs a full flush per 4 KiB RPC, which measured 2.2 MB/s through a
+    /// mount — and `UNSTABLE` is the client saying, in the protocol, that it does not need that.
+    ///
+    /// It is only safe under a rule the caller keeps: something must sync the device before the
+    /// session claims to be closed, and before any answer that says the data is durable. `Txn::commit`
+    /// does that for its own transaction, and `Volume::sync` flushes everything written before it.
+    ///
+    /// The window it opens is the ordinary one: a crash here can tear a write that no `COMMIT` ever
+    /// covered. That is what `dirty` is for — the volume says so on the next open.
+    pub fn commit_loose(mut self) -> Result<()> {
+        self.finished = true;
+        for op in &self.ops {
+            self.dev.write_at(op.offset, &op.after)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

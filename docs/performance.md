@@ -1,57 +1,101 @@
 # Measured, not felt
 
 `cargo run --release -p xtask -- bench` (defaults: 1000 files × 64 KiB on a 250 MiB image),
-MacBook Pro, APFS, Rust 1.100.0, `--release` build. These are published so "usable" is a number
-someone can argue with.
+MacBook Pro (Apple silicon), APFS, macOS 26, Rust 1.100.0, `--release` build. These are published so
+"usable" is a number someone can argue with. Every number below came from a command printed beside it;
+re-run the command and the table is either right or this document is wrong.
 
-## After (current)
+## The engine, one process, three commit strategies (F-608, F-616)
+
+```
+cargo run -q --release -p xtask -- bench --files 2000 --kb 64 --json                  # barrier (product)
+cargo run -q --release -p xtask -- bench --files 2000 --kb 64 --commit full --json   # sync_all
+cargo run -q --release -p xtask -- bench --files 2000 --kb 64 --commit none --json   # no barrier
+```
 
 | Phase | Work | Time | Rate |
 |---|---|---|---|
-| `mkfs` | 250 MiB image | 0.005 s | — |
-| create | 1000 separate files, one durable commit each | 2.05 s | **488 files/s**, 30.5 MiB/s |
-| read | 1000 files | 0.077 s | 13 031 files/s, 814 MiB/s |
-| enumerate | 1001 directory entries | < 0.001 s | 2.7 M entries/s |
-| unlink | 1000 files | 1.95–2.19 s | **457–512 files/s** |
-| bulk | 1000 files in one transaction | 0.13 s | 7 654 files/s, 478 MiB/s |
+| `mkfs` | 500 MiB image | 0.004 s | — |
+| create | 2000 files, one durable commit each, barrier | 4.28 s | **467 files/s**, 29.2 MiB/s |
+| create | 2000 files, `sync_all` | 21.3 s | 94 files/s, 5.9 MiB/s |
+| create | 2000 files, no barrier | 1.63 s | 1227 files/s, 76.7 MiB/s |
+| read | 2000 files | 0.336 s | 5 948 files/s, 372 MiB/s |
+| enumerate | 2001 directory entries | < 0.001 s | 2.65 M entries/s |
+| unlink | 2000 files, barrier | 4.85 s | 412 files/s |
+| bulk | 2000 files in one transaction | 0.36 s | 5 591 files/s, 350 MiB/s |
 
-## Before (the same run, at 0.1.5)
+Three things this table says, in order of importance:
 
-| Phase | Time | Rate |
-|---|---|---|
-| create | 14.4 s | 66–70 files/s |
-| unlink | 14.3 s | 67–70 files/s |
-| bulk | 0.16 s | 5 692–6 407 files/s |
+1. **Batching is the whole story.** One transaction per file is 467 files/s; the same 2000 files in one
+   transaction is 5591 files/s. The engine is not the limit — the commit per name is.
+2. **The barrier is cheap; `sync_all` is not.** 467 against 94 files/s is the entire reason F-608 exists,
+   and it is why "no barrier at all" (1227) is only 2.6× the barrier rather than an order of magnitude.
+   The remaining 2.6× is the transaction machinery itself, which is what F-616 attacks at the mount.
+3. **Reads are not the problem.** 372 MiB/s out of a `MemDevice` is CPU-bound parsing, and it is 45× what
+   the mount delivers today.
 
-**7.4×** on per-file create and unlink. Bulk create was never slow, which is the tell: the cost was
-per *commit*, not per byte.
+## The fix behind the top row (F-608)
 
-## What the fix was
-
-`std::fs::File::sync_all` asks macOS for `F_FULLFSYNC`, which flushes the drive's own cache too. On
-this machine's APFS volume that measured **3.42 ms** per call, against **0.36 ms** for
-`F_BARRIERFSYNC` (and 0.04 ms for a plain `fsync`). A commit issued five of them: the journal file,
-three directory barriers, and the volume itself.
-
-`F_BARRIERFSYNC` is a barrier APFS honours, and it is what the filesystem itself recommends for
-ordering file data. The engine now asks for it first and falls back to `sync_all` when a filesystem
-refuses the request (ENOTTY/EINVAL) — HFS+ on some drivers does. Durability is not weakened on the
-path that matters: the barrier is issued and its result checked, and only "this filesystem has no
-such barrier" downgrades to the slower, stronger call.
+`std::fs::File::sync_all` asks macOS for `F_FULLFSYNC`, which flushes the drive's own cache too. On this
+machine's APFS volume that measured **3.42 ms** per call, against **0.36 ms** for `F_BARRIERFSYNC` (and
+0.04 ms for a plain `fsync`). A commit issued five of them: the journal file, three directory barriers,
+and the volume itself. `F_BARRIERFSYNC` is a barrier APFS honours, and the engine now asks for it first
+and falls back to `sync_all` when a filesystem refuses it (ENOTTY/EINVAL; HFS+ on some drivers does).
+Durability is not weakened on the path that matters: the barrier is issued and its result checked, and
+only "this filesystem has no such barrier" downgrades to the slower, stronger call.
 
 Two more things fell out of the same measurement:
 
-- **A raw device was never writable.** A block device answers `F_FULLFSYNC` with `ENOTTY`, and the
-  engine read that as a failed write: every write to `/dev/diskN` returned EIO while the bytes had
-  already landed. F-607 covers the whole device path now.
+- **A raw device was never writable.** A block device answers `F_FULLFSYNC` with `ENOTTY`, and the engine
+  read that as a failed write: every write to `/dev/diskN` returned EIO while the bytes had already
+  landed. F-607 covers the whole device path now.
 - **One barrier was pure overhead.** The directory barrier after unlinking a committed journal file
-  bought 1 files/s (487 → 488) and was dropped; recovery already ignores a leftover journal that has
-  its `ok` marker beside it.
+  bought 1 files/s (487 → 488) and was dropped; recovery already ignores a leftover journal that has its
+  `ok` marker beside it.
+
+## Through the mount — loopback NFSv3, the way a user actually gets it
+
+```
+ferrite image create p.img --size 1G --label PERF
+ferrite mount p.img --at /tmp/mb2/mnt --mode rw
+dd if=/dev/urandom of=mnt/big.bin bs=1048576 count=200
+```
+
+| Operation | before F-616 | after F-616 |
+|---|---|---|
+| write 200 MiB, 1 MiB blocks | 2.15 MB/s (42.1 s) | **8.03 MB/s (26.1 s)** |
+| write 32 MiB, 1 MiB blocks | 2.15 MB/s | 8.29 MB/s |
+| write 8 MiB at 4 KiB / 64 KiB / 1 MiB / 8 MiB blocks | 2.15 / 2.17 / 2.17 / 2.15 MB/s | same shape, ~8.2 MB/s |
+| create 500 × 8 KiB files | 22.3 s (45 ms each) | 22.8 s — **unchanged** |
+| read 200 MiB back | page cache, 11.8 GB/s — not a number about the disk | same |
+| unmount, then `verify --deep` | `clean (deep)` | `clean (deep)` |
+
+The block-size row is the diagnosis, not decoration: throughput was identical at 4 KiB and at 8 MiB, so
+the cost was per byte rather than per RPC — which is only possible if the server charged the same price
+for every 4 KiB the client sent. It did: `WRITE` read the client's `stable_how` and then ignored it, so
+an `UNSTABLE` write was answered with a journalled, flushed transaction. F-616 makes the answer match the
+request (loose commit, honest `UNSTABLE` reply, `COMMIT` as the barrier), and 3.7× arrived without
+touching the engine's own speed.
+
+What is still slow, and where the next 10× lives:
+
+- **8 MB/s is per-RPC engine cost, not the wire.** 32 MiB in 4.05 s is 8192 RPCs at ~0.5 ms each, and
+  0.5 ms is what `overwrite_at` costs when it rewrites the record, the parent index and the bitmap for
+  4 KiB. Batching several RPCs into one transaction — or a larger `wsize` — moves this line by an order
+  of magnitude.
+- **45 ms per created file, untouched by F-616.** A create is a metadata mutation and still takes a full
+  durable commit. 500 files at 45 ms is 22 s, and that is what a folder copy feels like. Same fix.
+- **Reads through the mount are page cache.** `dd` of a file just written reads at 11.8 GB/s because
+  macOS kept it in memory. There is no honest cold-read number in this document, because dropping the
+  cache needs root (`purge`); the engine-level read row is the honest one.
 
 ## Limits of these numbers
 
-- 64 KiB files, one directory, no fsync contention from other processes, image on the internal SSD.
-- `MemDevice`-backed volume: this measures the engine and the journal, not the disk. A real Windows
-  disk adds the drive's own latency, which no barrier setting can remove.
-- Not measured at all: 100k-entry directories, huge sequential copies, concurrent mounts. Those were
-  judged not worth guessing about; run `xtask bench --files N --kb N` before quoting anything else.
+- 64 KiB (engine) and 8 KiB–1 MiB (mount) files, one directory, no fsync contention from other processes,
+  image on the internal SSD.
+- `MemDevice`-backed volume for the engine table: that measures the engine and the journal, not the disk.
+  A real Windows disk adds the drive's own latency, which no barrier setting removes.
+- Not measured at all: 100k-entry directories, huge sequential copies, concurrent mounts, Intel machines
+  (this build is arm64 only, F-614). Run `xtask bench --files N --kb N [--commit barrier|full|none]
+  [--json]` before quoting anything else.
+- No comparison against Paragon or Microsoft's driver: not measured here, so not stated.

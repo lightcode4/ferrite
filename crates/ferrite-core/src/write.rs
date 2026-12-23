@@ -138,6 +138,10 @@ impl Allocator {
 /// The namespace mutations Part 2 needs, each one transaction.
 pub struct Writer<'a> {
     vol: &'a Volume,
+    /// Commit without the journal barrier, for callers whose protocol already said the data does not
+    /// have to be on the platter yet (F-616). Everything else is unchanged: the bytes are written,
+    /// every read sees them, and the next ordinary commit or `Volume::sync` makes them durable.
+    loose: bool,
 }
 
 /// What a staged write will do to the disk.
@@ -172,7 +176,13 @@ impl Plan {
 
 impl<'a> Writer<'a> {
     pub fn new(vol: &'a Volume) -> Self {
-        Self { vol }
+        Self { vol, loose: false }
+    }
+
+    /// The same writer, but a mutation it makes lands on the device instead of a journalled,
+    /// flushed transaction. Only an `UNSTABLE` write wants this (F-616); see `Txn::commit_loose`.
+    pub fn new_loose(vol: &'a Volume) -> Self {
+        Self { vol, loose: true }
     }
 
     /// Turn any structural corruption a write path discovers into a sticky fail-stop (F-408).
@@ -1436,7 +1446,11 @@ impl<'a> Writer<'a> {
         }
 
         let grown = plan.mft_runs.clone();
-        txn.commit()?;
+        if self.loose {
+            txn.commit_loose()?;
+        } else {
+            txn.commit()?;
+        }
         if let Some(runs) = grown {
             self.vol.set_mft_runs(runs);
         }

@@ -29,6 +29,7 @@ const NFSPROC_MKDIR: u32 = 9;
 const NFSPROC_REMOVE: u32 = 12;
 const NFSPROC_RMDIR: u32 = 13;
 const NFSPROC_RENAME: u32 = 14;
+const NFSPROC_COMMIT: u32 = 21;
 const NFSPROC_READLINK: u32 = 5;
 const NFSPROC_LINK: u32 = 15;
 const NFSPROC_READDIRPLUS: u32 = 17;
@@ -36,6 +37,7 @@ const NFSPROC_FSSTAT: u32 = 18;
 const NFSPROC_PATHCONF: u32 = 20;
 
 const FILE_SYNC: u32 = 2;
+const UNSTABLE: u32 = 0;
 
 fn wal_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -258,26 +260,39 @@ fn read_file(h: &mut Harness, fh: &[u8]) -> Vec<u8> {
 }
 
 fn write_file(h: &mut Harness, fh: &[u8], offset: u64, data: &[u8]) -> u32 {
+    write_file_stable(h, fh, offset, data, FILE_SYNC).0
+}
+
+/// Send one WRITE. Returns (status, what the server said about durability): asking for FILE_SYNC and
+/// being told FILE_SYNC are two different claims, and F-616 is exactly that difference.
+fn write_file_stable(
+    h: &mut Harness,
+    fh: &[u8],
+    offset: u64,
+    data: &[u8],
+    stable: u32,
+) -> (u32, Option<u32>) {
     let mut args = Writer::new();
     args.opaque(fh)
         .u64(offset)
         .u32(data.len() as u32)
-        .u32(FILE_SYNC);
+        .u32(stable);
     args.opaque(data);
     let body = nfs(&mut h.stream, NFSPROC_WRITE, &args.bytes);
     let st = status(&body);
-    if st == 0 {
-        let mut r = Reader::new(&body);
-        let _ = r.u32();
-        skip_wcc(&mut r);
-        assert_eq!(
-            r.u32(),
-            Some(data.len() as u32),
-            "WRITE reports what it wrote"
-        );
-        assert_eq!(r.u32(), Some(FILE_SYNC), "and that it is on the volume");
+    if st != 0 {
+        return (st, None);
     }
-    st
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    skip_wcc(&mut r);
+    assert_eq!(
+        r.u32(),
+        Some(data.len() as u32),
+        "WRITE reports what it wrote"
+    );
+    let said = r.u32();
+    (st, said)
 }
 
 fn sattr_empty() -> Writer {
@@ -687,4 +702,54 @@ fn t_107_a_big_file_is_still_writable() {
 
     // And it still reads back.
     assert_eq!(read_file(&mut h, &fh).len(), 40_000);
+}
+
+/// T-616 / F-616: an `UNSTABLE` write is written and readable, and the reply says so instead of
+/// claiming FILE_SYNC. A client that asked for durability still gets it.
+///
+/// This is the protocol half of the throughput fix. The engine half is `Txn::commit_loose`: the bytes
+/// land on the device without a journal prepare and without a flush, which is what took a 4 KiB write
+/// from one durable transaction (2.2 MB/s through a mount) to a plain write (8.3 MB/s measured), and
+/// macOS sends `UNSTABLE` for ordinary buffered writes, `COMMIT` when it wants them kept.
+#[test]
+fn t_616_an_unstable_write_is_written_and_says_it_is_unstable() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("loose.bin").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert_eq!(r.bool(), Some(true));
+    let fh = r.opaque().expect("handle").to_vec();
+
+    // UNSTABLE: accepted, written, and answered with UNSTABLE rather than a durability claim.
+    let (st, said) = write_file_stable(&mut h, &fh, 0, b"hello", UNSTABLE);
+    assert_eq!(st, 0, "an UNSTABLE write must be accepted");
+    assert_eq!(
+        said,
+        Some(UNSTABLE),
+        "and must not claim to be on the platter"
+    );
+    let (st, said) = write_file_stable(&mut h, &fh, 5, b" world", UNSTABLE);
+    assert_eq!((st, said), (0, Some(UNSTABLE)));
+
+    // It is readable immediately: the client may read what it has not committed.
+    assert_eq!(read_file(&mut h, &fh), b"hello world");
+
+    // COMMIT is the barrier the client asked for by sending UNSTABLE.
+    let mut args = Writer::new();
+    args.opaque(&fh).u64(0).u32(0);
+    let body = nfs(&mut h.stream, NFSPROC_COMMIT, &args.bytes);
+    assert_eq!(status(&body), 0, "COMMIT must succeed");
+    assert_eq!(read_file(&mut h, &fh), b"hello world");
+
+    // A FILE_SYNC write is still answered FILE_SYNC, and the metadata the client reads back agrees.
+    let (st, said) = write_file_stable(&mut h, &fh, 11, b"!", FILE_SYNC);
+    assert_eq!(st, 0);
+    assert_eq!(said, Some(FILE_SYNC), "a durable write keeps its answer");
+    assert_eq!(read_file(&mut h, &fh), b"hello world!");
 }
