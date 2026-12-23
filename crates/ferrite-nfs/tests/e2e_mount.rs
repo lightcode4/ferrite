@@ -861,3 +861,109 @@ fn t_503_the_app_shows_what_is_mounted() {
         "listing disks is not an error: {text}"
     );
 }
+
+/// A raw device is not a file, and three things break when the code forgets that.
+///
+/// Measured on `/dev/diskN` on this machine: `sync_all` asks for `F_FULLFSYNC` and a block device
+/// answers `ENOTTY`, so every write failed with EIO while the bytes had landed; and `st_size` is 0, so
+/// any opener that trusts the file length fails with "read past end of device" — which is what
+/// `verify --deep` and `export` did on a device while `info` and `cat` worked. Both are covered here
+/// by attaching an image as a real `/dev/diskN` through `diskutil`, mounting *that*, and writing
+/// through the mount.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches a raw device with diskutil; run through make gate-e2e"]
+fn t_607_a_raw_device_takes_writes_and_the_deep_checks_see_it() {
+    let (image, dir, state) = scratch("t607");
+    let rep = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // 1. Attach the same bytes as a block device, the way a plugged-in disk appears.
+    let attach = Command::new("diskutil")
+        .args(["image", "attach", "--noMount"])
+        .arg(&image)
+        .output()
+        .expect("run diskutil");
+    assert!(
+        attach.status.success(),
+        "diskutil could not attach the image: {}",
+        rep(&attach)
+    );
+    let device = String::from_utf8_lossy(&attach.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("/dev/disk"))
+        .expect("diskutil named a device")
+        .to_string();
+    struct Detach(String);
+    impl Drop for Detach {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil").args(["detach", &self.0]).output();
+        }
+    }
+    let _detach = Detach(device.clone());
+
+    // 2. Read it through the device path.
+    let info = ferrite(&state, &["info", &device]);
+    assert!(info.status.success(), "info on a device: {}", rep(&info));
+
+    // 3. Mount it read-write and write a file through the mount. This is the step that used to fail
+    //    with EIO on every write, because of the sync.
+    let mount = ferrite(&state, &["mount", &device, "--at", dir.to_str().unwrap()]);
+    assert!(mount.status.success(), "mount a device: {}", rep(&mount));
+    let written = dir.join("through-device.txt");
+    std::fs::write(&written, b"written through a raw device\n").expect(
+        "writing through a mounted raw device must not fail: a write that fails here means the sync \
+         path is returning an ioctl error as if the data were lost",
+    );
+    std::fs::create_dir_all(dir.join("frommount")).expect("mkdir through the mount");
+    std::fs::write(dir.join("frommount/copy.txt"), b"hello\n").expect("copy through the mount");
+    assert_eq!(
+        std::fs::read_to_string(&written).expect("read back"),
+        "written through a raw device\n"
+    );
+
+    let umount = ferrite(&state, &["unmount", dir.to_str().unwrap()]);
+    assert!(umount.status.success(), "unmount: {}", rep(&umount));
+
+    // 4. The deep checks have to reach it too — they used to stop at the boot sector because the
+    //    device reports no size.
+    let deep = ferrite(&state, &["verify", &device, "--deep"]);
+    assert!(
+        deep.status.success() && rep(&deep).contains("clean"),
+        "deep verify on a device: {}",
+        rep(&deep)
+    );
+    let cat = ferrite(&state, &["cat", &device, "/through-device.txt"]);
+    assert_eq!(
+        stdout_of(&cat),
+        "written through a raw device\n",
+        "the bytes survived the unmount: {}",
+        rep(&cat)
+    );
+    let export = scratch("t607-export");
+    let out_dir = export.1.to_str().unwrap().to_string();
+    let ex = ferrite(&state, &["export", &device, &out_dir]);
+    assert!(
+        ex.status.success(),
+        "export off a device must not trust st_size: {}",
+        rep(&ex)
+    );
+    assert_eq!(
+        std::fs::read_to_string(export.1.join("frommount/copy.txt")).expect("exported copy"),
+        "hello\n"
+    );
+
+    // 5. And the mount that failed to sync never left the volume dirty.
+    let again = ferrite(&state, &["verify", &device]);
+    assert!(
+        rep(&again).contains("clean"),
+        "the volume is clean after a device session: {}",
+        rep(&again)
+    );
+}

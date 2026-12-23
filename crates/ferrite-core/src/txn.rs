@@ -109,10 +109,10 @@ impl Wal {
             .write(true)
             .open(&path)?;
         f.write_all(&buf)?;
-        f.sync_all()?;
+        crate::blockdev::durable_sync(&f)?;
         // The directory entry itself must be durable before we touch the volume.
         if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
+            let _ = crate::blockdev::durable_sync(&d);
         }
         Ok(())
     }
@@ -124,19 +124,20 @@ impl Wal {
             .write(true)
             .open(self.ok_path(seq))?;
         f.write_all(b"ok")?;
-        f.sync_all()?;
+        crate::blockdev::durable_sync(&f)?;
         if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
+            let _ = crate::blockdev::durable_sync(&d);
         }
         Ok(())
     }
 
     fn clear(&self, seq: u64) -> Result<()> {
+        // Deliberately no directory barrier here. A crash between the two unlinks leaves a journal
+        // file behind, and recovery already knows what that means: an `ok` marker beside it means
+        // "committed, discard", no marker means "roll back". Paying a barrier per commit to tidy up
+        // a file recovery is designed to ignore bought nothing (measured: 1 of 5 barriers, ~20%).
         let _ = fs::remove_file(self.wal_path(seq));
         let _ = fs::remove_file(self.ok_path(seq));
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
         Ok(())
     }
 
@@ -157,9 +158,9 @@ impl Wal {
             .write(true)
             .open(self.mounted_path())?;
         f.write_all(b"mounted\n")?;
-        f.sync_all()?;
+        crate::blockdev::durable_sync(&f)?;
         if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
+            let _ = crate::blockdev::durable_sync(&d);
         }
         Ok(())
     }
@@ -173,7 +174,7 @@ impl Wal {
     pub fn mark_closed(&self) -> Result<()> {
         let _ = fs::remove_file(self.mounted_path());
         if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
+            let _ = crate::blockdev::durable_sync(&d);
         }
         Ok(())
     }
@@ -203,7 +204,7 @@ impl Wal {
             .append(true)
             .open(self.dir.join("session.log"))?;
         writeln!(f, "{event}")?;
-        f.sync_all()?;
+        crate::blockdev::durable_sync(&f)?;
         Ok(())
     }
 

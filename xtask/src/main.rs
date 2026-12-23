@@ -90,6 +90,10 @@ fn bench(files: usize, size: usize) -> Result<(), String> {
     if files == 0 || size == 0 {
         return Err("--files and --kb must be positive".into());
     }
+    // The same durable-sync strategy the CLI installs (F-608). Without it this harness measures
+    // `sync_all` — which is why the first run of these numbers reported 66 files/s and the fix that
+    // followed it appeared to do nothing until the harness was told to ask for the barrier too.
+    ferrite_ffi::barrier::install_durable_sync();
     // Four times the payload, plus the metadata floor, so allocation never becomes the story.
     let total = (files * size * 4).max(64 << 20) as u64;
     let opts = ImageOptions {

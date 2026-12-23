@@ -27,6 +27,9 @@ const EXIT_NO_SPACE: u8 = 6;
 const JSON_SCHEMA: u32 = 1;
 
 fn main() -> ExitCode {
+    // Ask for the cheap durable barrier before any volume opens (F-608). The engine falls back to
+    // `sync_all` on its own; this only makes the common path 10x cheaper.
+    ferrite_ffi::barrier::install_durable_sync();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let json = args.iter().any(|a| a == "--json");
     match run(&args) {
@@ -753,7 +756,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             if deep {
                 // A volume too broken to open is still a finding, not an error: the boot sector
                 // is the first thing a deep verify looks at (F-405).
-                let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
+                let dev: Arc<dyn BlockDevice> = Arc::new(open_device(path, false)?);
                 let findings = ferrite_core::verify::verify_device(dev);
                 if json {
                     let items: Vec<String> = findings
@@ -830,7 +833,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
                 .unwrap_or_else(|| format!("{path}.ferrite-wal"));
-            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
+            let dev: Arc<dyn BlockDevice> = Arc::new(open_rw_device(path)?);
             let wal = Arc::new(ferrite_core::txn::Wal::open(&wal_dir)?);
             let vol = Volume::open_rw(dev.clone(), wal)?;
 
@@ -1442,7 +1445,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let (Some(path), Some(dest)) = (positional.get(1), positional.get(2)) else {
                 return Ok(usage());
             };
-            let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_only(path)?);
+            let dev: Arc<dyn BlockDevice> = Arc::new(open_device(path, false)?);
             let vol = Volume::open(dev)?;
             let report = ferrite_core::host::export(&vol, std::path::Path::new(dest))?;
             if json {

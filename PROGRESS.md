@@ -806,3 +806,40 @@ Autonomous decisions this round:
 | Windows-side external witness | no Windows machine and no VM | a Windows VM writing to an image Ferrite made, then `verify --deep` |
 | Fresh `docs/screenshots/*.png` | screen locked | run the fixture on an unlocked Mac and `screencapture -l` |
 | Notarized `.app` and a loaded FSKit extension | needs the Apple Developer Program, which this project deliberately does without | nothing, by choice — `RELEASE.md` says so |
+
+## Round: a raw device is a target, and durability got cheap
+
+Two bugs and one measurement, all found by actually plugging a disk in and reading the stopwatch.
+
+**A raw device could not be written.** `ferrite mount /dev/diskN` succeeded and then every write through
+it failed with EIO. The bytes had landed: `sync_all` asks for `F_FULLFSYNC`, a block device answers
+`ENOTTY`, and the engine reported "failed" for a request the device simply does not have. Measured, not
+guessed: `head -c 8 /dev/disk7` came back `NTFS    ` and the file appeared in `ls` after the error.
+
+**A raw device has no size.** A second bug in the same place: a device reports `st_size == 0`, so any
+opener that trusts the file length fails with "read past end of device" — which `verify --deep` and
+`export` did on a device while `info` and `cat` worked, because only the latter pair went through the
+device-aware opener.
+
+Both are pinned by **F-607**: `diskutil image attach --noMount`, mount read-write, write through the
+mount, unmount, `verify --deep` clean, `cat` reads the bytes back, `export` copies the tree, second
+`verify` still clean. Plus a policy test for the ENOTTY classification.
+
+**Durability cost 15 ms per file.** `xtask bench` had never been run (gap #7 on the audit): 1000 files
+took 14.4 s, i.e. 66 files/s, while bulk creation of the same files took 0.16 s. So the cost was per
+commit, not per byte. Measured on this APFS volume: `F_FULLFSYNC` 3.42 ms, `F_BARRIERFSYNC` 0.36 ms,
+`fsync` 0.04 ms. A commit was issuing five full flushes (journal, three directory barriers, volume).
+
+Now the barrier is asked for first and `sync_all` is the fallback for filesystems that refuse it
+(ENOTTY/EINVAL). **66 → 488 files/s** create, **67 → 512 files/s** unlink. Numbers published in
+`docs/performance.md`, including what they do *not* cover.
+
+Two honest notes:
+- The first run after the fix showed almost no improvement, because `xtask` links `ferrite-core` directly
+  and never installed the strategy — the harness was still measuring `sync_all`. Fixed in the harness.
+- One of the five barriers (the directory barrier after unlinking a committed journal) bought 1 files/s
+  and was removed; recovery ignores a leftover journal with its `ok` marker beside it.
+
+`spec-lint: 92 features declared, 92 pinned, 0 problems`; `make check` green; the ten e2e mounts green
+(`t_503` failed only because a leftover manual mount of mine was still in the mount table — cleaned up,
+not papered over).

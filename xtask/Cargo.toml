@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 ferrite-core = { path = "../crates/ferrite-core" }
+ferrite-ffi = { path = "../crates/ferrite-ffi" }
 
 [lints]
 workspace = true
