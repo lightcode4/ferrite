@@ -34,12 +34,12 @@ jobs:
       - run: cargo test -p ferrite-core --test gate -- --nocapture
 
   build:
-    name: build, verify, publish (arm64)
+    name: build, verify, publish (universal)
     needs: claims
-    # arm64, because that is the architecture this build produces: the app, the extension and the
-    # CLI are all `Mach-O arm64` and there is no universal binary (no rustup on the developer
-    # machine that made the first release, and no reason to pretend otherwise here).
-    runs-on: macos-14
+    # Intel, and universal on purpose (F-626): the CLI and the app are lipo'd from both triples, so
+    # the archive starts on the machines that have NTFS drives plugged in. Building the two slices by
+    # name means it does not matter which architecture the runner is.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +47,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           rustc --version
           xcodebuild -version
 
@@ -90,7 +91,7 @@ jobs:
           test "$TAG" = "v$VERSION" || { echo "tag $TAG is not v$VERSION"; exit 1; }
           notes=$(mktemp)
           {
-            echo "Ferrite $VERSION for Apple silicon."
+            echo "Ferrite $VERSION for Apple silicon and Intel."
             echo
             echo "Unsigned by Apple: these artifacts are ad-hoc signed and not notarized, because this"
             echo "project has no Developer ID. macOS will refuse the first launch until you right-click"

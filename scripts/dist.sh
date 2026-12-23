@@ -34,14 +34,18 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "dist: building release CLI, app and extension"
     # Same promise as the plists: an object built for a newer macOS than we claim is a lie the
     # linker only warns about.
-    ( cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN:-15.4}" cargo build --release -p ferrite-cli )
-    ( cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN:-15.4}" \
-        cargo build --release --target x86_64-apple-darwin -p ferrite-cli )
+    # Both architectures by name, never "whatever the host is": the release runs on an Intel runner
+    # and a developer's laptop is Apple silicon, and the archive must be the same file either way.
+    for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+        ( cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN:-15.4}" \
+            cargo build --release --target "$triple" -p ferrite-cli )
+    done
     ( cd "$ROOT" && make --no-print-directory app appex >/dev/null )
 fi
 
-for f in "$ROOT/target/release/ferrite" "$ROOT/target/app/Ferrite.app" \
-         "$ROOT/target/appex/Ferrite.appex"; do
+for f in "$ROOT/target/aarch64-apple-darwin/release/ferrite" \
+         "$ROOT/target/x86_64-apple-darwin/release/ferrite" \
+         "$ROOT/target/app/Ferrite.app" "$ROOT/target/appex/Ferrite.appex"; do
     [ -e "$f" ] || { echo "dist: missing $f (run without --skip-build)" >&2; exit 1; }
 done
 
@@ -49,7 +53,7 @@ rm -rf "$STAGE" "$ZIP" "$ZIP.sha256"
 mkdir -p "$STAGE"
 
 # One binary for both architectures: `cargo` builds one target per invocation.
-lipo -create "$ROOT/target/release/ferrite" \
+lipo -create "$ROOT/target/aarch64-apple-darwin/release/ferrite" \
     "$ROOT/target/x86_64-apple-darwin/release/ferrite" -output "$STAGE/ferrite"
 chmod 755 "$STAGE/ferrite"
 lipo -info "$STAGE/ferrite" | grep -q "x86_64 arm64" \
