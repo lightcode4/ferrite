@@ -188,3 +188,21 @@ anyone testing a kill-the-server scenario will hit it within a minute.
   (this build is arm64 only, F-614). Run `xtask bench --files N --kb N [--commit barrier|full|none]
   [--json]` before quoting anything else.
 - No comparison against Paragon or Microsoft's driver: not measured here, so not stated.
+
+## Where a create's milliseconds live (F-620)
+
+`xtask bench --image PATH` puts the volume on a real file instead of in memory, and
+`FERRITE_NFS_TRACE4=1` splits one create into its parts:
+
+```
+create split: name="z18"  exists=60.8µs engine=4.10ms reread=135.8µs reply=17.6µs
+create split: name="._z18" exists=50.4µs engine=4.40ms reread=66.1µs  reply=17.1µs
+```
+
+| Device, 400 × 4 KiB creates, release | result |
+|---|---|
+| `MemDevice` | 747 files/s — 1.34 ms each |
+| `FileDevice` (what a mount pays) | 411 files/s — **2.43 ms each** |
+
+The protocol around a create is ~150 µs; the engine's `create_file` is 3.2–4.4 ms. That is where the next
+work goes: one durable journal commit per create, and there are two creates per file.

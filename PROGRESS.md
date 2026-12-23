@@ -1226,3 +1226,31 @@ stops it through the stop file and parses the line. `make check` green, spec-lin
 
 Next, in order of size: the AppleDouble double-create, `post_attr`/`dir_ok` still resolving paths they
 were handed, and then batching commits.
+
+## F-620 — where a create's five milliseconds actually live
+
+Two questions were open: whether the in-memory benchmark told the truth about a real volume, and whether
+the NFS layer was adding anything to a create. Both are now measured.
+
+`xtask bench --image PATH` writes the image to disk and opens it through `FileDevice` (release build,
+400 × 4 KiB files):
+
+| Device | creates |
+|---|---|
+| `MemDevice` (what every published number used) | 747 files/s — 1.34 ms each |
+| `FileDevice` (what a mount pays) | **411 files/s — 2.43 ms each** |
+
+And with `FERRITE_NFS_TRACE4=1`, one create splits like this:
+
+```
+create split: name="z18" exists=60.8µs engine=4.10ms reread=135.8µs reply=17.6µs
+create split: name="._z18" exists=50.4µs engine=4.40ms reread=66.1µs reply=17.1µs
+```
+
+So the protocol around a create costs about **150 µs** and the engine's `create_file` costs **3.2–4.4 ms**.
+Ninety-five percent of a create is one function call. That closes the question the last three commits have
+been circling: the NFS layer is not slow, the directory lookup was not even the biggest term (it was the
+*slope*), and the thing to make cheaper is a single durable journal commit — twice per file, because macOS
+also creates the `._` sidecar.
+
+Next, in order of size: the sidecar (halves the number of creates), then the engine's per-create commit.

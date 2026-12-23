@@ -37,6 +37,7 @@ fn main() -> std::process::ExitCode {
             let mut kib = 64usize;
             let mut commit = String::from("barrier");
             let mut json = false;
+            let mut image: Option<String> = None;
             let rest: Vec<String> = args.collect();
             let mut i = 0;
             while i < rest.len() {
@@ -65,13 +66,20 @@ fn main() -> std::process::ExitCode {
                         json = true;
                         i += 1;
                     }
+                    // Put the image on a real file instead of in memory. The in-memory number is the
+                    // engine's own speed; the file number is what a mount actually pays, and the two
+                    // have never been compared (F-620).
+                    "--image" => {
+                        image = rest.get(i + 1).cloned();
+                        i += 2;
+                    }
                     other => {
                         eprintln!("xtask bench: unknown flag {other:?}");
                         return std::process::ExitCode::from(2);
                     }
                 }
             }
-            match bench(files, kib * 1024, &commit, json) {
+            match bench(files, kib * 1024, &commit, json, image.as_deref()) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("bench: {e}");
@@ -158,7 +166,13 @@ impl BenchNumbers {
 /// `commit` decides how hard each commit asks the disk to be sure (F-608): the barrier the product
 /// installs, the strong `sync_all`, or nothing at all. The difference between the first two is the
 /// price of the promise, and that is the number worth publishing.
-fn bench(files: usize, size: usize, commit: &str, json: bool) -> Result<(), String> {
+fn bench(
+    files: usize,
+    size: usize,
+    commit: &str,
+    json: bool,
+    image_path: Option<&str>,
+) -> Result<(), String> {
     if files == 0 || size == 0 {
         return Err("--files and --kb must be positive".into());
     }
@@ -193,8 +207,21 @@ fn bench(files: usize, size: usize, commit: &str, json: bool) -> Result<(), Stri
     let wal = std::sync::Arc::new(
         ferrite_core::txn::Wal::open(&wal_dir).map_err(|e| format!("wal: {e}"))?,
     );
-    let vol = Volume::open_rw(std::sync::Arc::new(MemDevice::new(image)), wal)
-        .map_err(|e| format!("mount: {e}"))?;
+    let vol = {
+        let dev: std::sync::Arc<dyn ferrite_core::blockdev::BlockDevice> = match image_path {
+            // On disk: the engine's writes and its barriers are paid for by a real file, which is
+            // what a mount actually pays. The image `mkfs` built is written out as-is, so this is a
+            // real volume and not a special case for the benchmark.
+            Some(path) => {
+                std::fs::write(path, &image).map_err(|e| format!("write image: {e}"))?;
+                let file = ferrite_core::blockdev::FileDevice::open_read_write(path)
+                    .map_err(|e| format!("open image: {e}"))?;
+                std::sync::Arc::new(file)
+            }
+            None => std::sync::Arc::new(MemDevice::new(image)),
+        };
+        Volume::open_rw(dev, wal).map_err(|e| format!("mount: {e}"))?
+    };
     let w = Writer::new(&vol);
 
     let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -422,6 +449,9 @@ fn spec_lint(strict: bool) -> Result<usize, String> {
     collect_rs(&root.join("crates"), &mut corpus);
     collect_rs(&root.join("apps"), &mut corpus);
     collect_rs(&root.join("FerriteFSModule"), &mut corpus);
+    // `xtask` is where the benchmark's own test lives (F-620). A lint that cannot see a tree cannot
+    // check that the tests in it exist, and `t_620_*` was reported as missing while it was passing.
+    collect_rs(&root.join("xtask"), &mut corpus);
     let mut pending = 0usize;
     for (feature, (fns, suite)) in &covered {
         let missing: Vec<&String> = fns
@@ -508,5 +538,44 @@ fn collect_rs(dir: &Path, out: &mut String) {
                 out.push('\n');
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// T-620: the benchmark can put its volume on a real file. That is the number a mount pays, and
+    /// until it existed every published figure came from an in-memory device — where a write costs a
+    /// `memcpy` and the barriers are free. A small run is enough: what is being tested is that the
+    /// image is really written out, really opened through the file device, and really reports the
+    /// files it made.
+    #[test]
+    fn t_620_a_bench_run_can_write_its_volume_to_a_file() {
+        let path =
+            std::env::temp_dir().join(format!("ferrite-bench-t620-{}.img", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let text = path.to_str().expect("utf-8 temp path");
+        super::bench(20, 4096, "none", true, Some(text)).expect("file-backed bench");
+        let bytes = std::fs::metadata(&path).expect("the image exists").len();
+        assert!(
+            bytes >= 64 << 20,
+            "the image is a real image: {bytes} bytes"
+        );
+        // And it is a volume, not a pile of bytes: opening it read-only must see the files the run
+        // created and then unlinked, which is the seed file alone.
+        let vol = ferrite_core::Volume::open(std::sync::Arc::new(
+            ferrite_core::blockdev::FileDevice::open_read_only(&path).expect("open"),
+        ))
+        .expect("open the image the bench wrote");
+        let entries = vol.list("/").expect("list");
+        // The run ends after creating its batch, so the volume holds the seed file plus one name per
+        // batched file — an image that can be read back, not just a file of the right size.
+        assert_eq!(
+            entries.len(),
+            21,
+            "seed plus 20 batched names: {}",
+            entries.len()
+        );
+        assert!(entries.iter().any(|e| e.name == "seed.txt"));
+        let _ = std::fs::remove_file(&path);
     }
 }

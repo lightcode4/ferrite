@@ -406,7 +406,15 @@ impl State {
         }
 
         let path = self.child(&dir, &name);
-        if self.entry(&path).is_ok() {
+        // `FERRITE_NFS_TRACE4=1` splits a create into its parts: the existence check, the engine's
+        // own create, the re-read of the new entry and the reply. The engine's create measures 2.4 ms
+        // on a file-backed volume while a whole NFS create measures 5.1 ms, so this split is the only
+        // way to know which half to work on (F-620).
+        let probe = std::env::var_os("FERRITE_NFS_TRACE4").is_some();
+        let t_pre = std::time::Instant::now();
+        let exists = self.entry(&path).is_ok();
+        let pre = t_pre.elapsed();
+        if exists {
             if kind == CreateKind::File && how != 1 {
                 // UNCHECKED over an existing file is a success: open it as-is.
                 let e = match self.entry(&path) {
@@ -418,20 +426,35 @@ impl State {
             return fail(NFS3ERR_EXIST);
         }
 
+        let t_make = std::time::Instant::now();
         let outcome = match kind {
             CreateKind::File => self.volume.create_file(&dir, &name, &[]).map(|_| ()),
             CreateKind::Dir => self.volume.create_dir(&dir, &name).map(|_| ()),
         };
+        let make = t_make.elapsed();
         if let Err(e) = &outcome {
             if std::env::var_os("FERRITE_NFS_TRACE3").is_some() {
                 eprintln!("create failed: dir={dir} name={name:?} err={e:?}");
             }
         }
         match outcome {
-            Ok(()) => match self.entry(&path) {
-                Ok(e) => self.dir_ok(&dir, &path, &e),
-                Err(err) => status_reply(&err, |_| {}),
-            },
+            Ok(()) => {
+                let t_back = std::time::Instant::now();
+                let again = self.entry(&path);
+                let back = t_back.elapsed();
+                let t_reply = std::time::Instant::now();
+                let reply = match again {
+                    Ok(e) => self.dir_ok(&dir, &path, &e),
+                    Err(err) => status_reply(&err, |_| {}),
+                };
+                if probe {
+                    eprintln!(
+                        "create split: name={name:?} exists={pre:?} engine={make:?} reread={back:?} reply={:?}",
+                        t_reply.elapsed()
+                    );
+                }
+                reply
+            }
             Err(e) => status_reply(&e, |w| {
                 let wcc = self.wcc(&dir, None);
                 w.bytes.extend_from_slice(&wcc.bytes);
