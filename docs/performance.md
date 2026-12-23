@@ -206,3 +206,24 @@ create split: name="._z18" exists=50.4µs engine=4.40ms reread=66.1µs  reply=17
 
 The protocol around a create is ~150 µs; the engine's `create_file` is 3.2–4.4 ms. That is where the next
 work goes: one durable journal commit per create, and there are two creates per file.
+
+## F-621: one file per file
+
+macOS writes an AppleDouble sidecar (`._name`) beside every file it creates, because NFSv3 has nowhere
+else to put extended attributes. Stored as files, that made a folder copy create **two** NTFS files per
+file — and it is why `._` junk appears when the same disk is opened on Windows.
+
+The server now answers a sidecar's CREATE, WRITE, READ, GETATTR, SETATTR, LOOKUP and REMOVE from a session
+table. It is never written to the volume, never appears in a listing, and always reports zero bytes.
+
+| 100 files into one directory, debug build | before | after |
+|---|---|---|
+| wall clock | 1.40 s (14.0 ms each) | **0.66 s (6.45 ms each)** |
+| NTFS files created | 200 | 100 |
+| `ls -a` of the mount | shows nothing extra | shows nothing extra |
+| `._` names on the volume | one per file | **none** |
+| `verify --deep` after unmount | `clean (deep)` | `clean (deep)` |
+
+The trade, stated plainly: Finder tags and other xattrs sent through the mount are **accepted and not
+stored**. Keeping them is the next step — write the sidecar's bytes to an NTFS named stream
+(`name:AFP_AfpInfo`) at COMMIT, where the engine already has a tested `set_stream`.

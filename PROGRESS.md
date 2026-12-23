@@ -1254,3 +1254,27 @@ been circling: the NFS layer is not slow, the directory lookup was not even the 
 also creates the `._` sidecar.
 
 Next, in order of size: the sidecar (halves the number of creates), then the engine's per-create commit.
+
+## F-621 — one file per file: the AppleDouble sidecar stops being a file
+
+The trace named the tax: every `: > file` produced `create name="x"` **and** `create name="._x"`. macOS
+writes that sidecar because NFSv3 has no xattr interface, and storing it as a real file doubled the number
+of creates in a folder copy while leaving `._name` junk for Windows.
+
+Now `State::sidecar_of` recognises the convention and seven handlers answer sidecars from
+`State::sidecars`, a per-session set: CREATE remembers the path and returns a handle with size 0, WRITE is
+accepted (and answered `FILE_SYNC`, because nothing is at stake), READ returns nothing, GETATTR says 0
+bytes, SETATTR does nothing, LOOKUP finds it while it is live, REMOVE forgets it, and READDIRPLUS never
+mentions it because it was never in the index.
+
+Measured through a mount (debug build, 100 empty files into one directory): **1.40 s → 0.66 s**, i.e.
+14.0 ms → 6.45 ms per file, with **100** NTFS files created instead of 200, `ls -a` showing no `._` names,
+none on the volume (`ferrite ls` = 110 entries, 0 sidecars) and `verify --deep` = `clean (deep)`.
+
+The cost is explicit: xattrs written through the mount are accepted and dropped. Finder tags therefore do
+not survive a copy today. The follow-up is to write the sidecar bytes into the target's `AFP_AfpInfo`
+named stream at COMMIT — the engine's `set_stream` is already implemented and tested — which keeps the
+metadata without ever showing Windows a `._` file.
+
+Verification: `t_621_a_sidecar_is_remembered_and_never_written` drives the whole life of a sidecar over
+the wire; `make check` green; spec-lint 105/105.

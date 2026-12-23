@@ -55,6 +55,12 @@ pub struct State {
     pub serial: u64,
     /// Where the volume is mounted, used only to name the export in `MOUNT` replies.
     pub export: String,
+    /// AppleDouble sidecars the client created in this session (`._name`), by path.
+    ///
+    /// macOS writes one beside every file it creates, because NFSv3 has no extended attributes; see
+    /// `sidecar_of`. They are answered here instead of being made into files, so a folder copy
+    /// creates one NTFS file per file instead of two, and Windows never sees `._` junk (F-621).
+    pub sidecars: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -85,7 +91,46 @@ impl State {
             read_only,
             serial,
             export,
+            sidecars: std::collections::HashSet::new(),
         }
+    }
+
+    /// Is this the AppleDouble sidecar of another entry — `._name` beside `name`?
+    ///
+    /// macOS creates one for every file it creates, and writes the file's Finder metadata into it,
+    /// because NFSv3 has nowhere else to put extended attributes. Stored as real files they double the
+    /// number of creates in a folder copy and show up as `._name` junk when the same disk is opened on
+    /// Windows. The name is the client's own convention, and it is unambiguous: a name of exactly `._`
+    /// is not a sidecar, and the target must exist for one to make sense.
+    fn sidecar_of(path: &str) -> Option<(&str, &str)> {
+        let at = path.rfind('/')?;
+        let (parent, name) = (&path[..at], &path[at + 1..]);
+        let target = name.strip_prefix("._")?;
+        if target.is_empty() {
+            return None;
+        }
+        Some((parent, target))
+    }
+
+    /// A stand-in for a sidecar the client asked about: the target's identity, but empty.
+    ///
+    /// The client uses the attributes only to size its cache of the metadata file, so the file id may
+    /// be the target's and the size must be zero. Returning the target's own size would make Finder
+    /// read `._name` as a copy of the file.
+    fn sidecar_entry(&self, path: &str) -> Option<Entry> {
+        let (parent, target) = Self::sidecar_of(path)?;
+        let full = if parent.is_empty() || parent == "/" {
+            format!("/{target}")
+        } else {
+            format!("{parent}/{target}")
+        };
+        let mut e = self.entry(&full).ok()?;
+        e.name = path.rsplit('/').next().unwrap_or(&e.name).to_string();
+        e.size = 0;
+        e.alloc_size = 0;
+        e.is_dir = false;
+        e.is_symlink = false;
+        Some(e)
     }
 
     /// Dispatch one NFS procedure. `args` is the body after the procedure number.
@@ -216,6 +261,17 @@ impl State {
             Err(code) => return fail(code),
         };
         let mut w = Writer::with_capacity(128);
+        // A sidecar exists only while the client is using it (F-621), and it is always empty.
+        if Self::sidecar_of(&path).is_some() {
+            return match self.sidecar_entry(&path) {
+                Some(e) if self.sidecars.contains(&path) => {
+                    w.u32(NFS3_OK);
+                    self.fattr(&mut w, &e);
+                    w.bytes
+                }
+                _ => fail(NFS3ERR_NOENT),
+            };
+        }
         match self.entry(&path) {
             Ok(e) => {
                 // GETATTR3resok carries `fattr3` directly — no `post_op_attr` bool. Sending one
@@ -244,6 +300,28 @@ impl State {
             None => return fail(NFS3ERR_INVAL),
         };
         let path = self.child(&dir, &name);
+        // Sidecars are answered from the session's own table, not from the index (F-621).
+        if Self::sidecar_of(&path).is_some() {
+            let post = self.post_attr(&dir);
+            return match self.sidecar_entry(&path) {
+                Some(e) if self.sidecars.contains(&path) => {
+                    let fh = self.handles.intern(&path, e.record);
+                    let mut w = Writer::with_capacity(160);
+                    w.u32(NFS3_OK);
+                    w.opaque(&fh);
+                    w.bool(true);
+                    self.fattr(&mut w, &e);
+                    w.bytes.extend_from_slice(&post.bytes);
+                    w.bytes
+                }
+                _ => {
+                    let mut w = Writer::with_capacity(64);
+                    w.u32(NFS3ERR_NOENT);
+                    w.bytes.extend_from_slice(&post.bytes);
+                    w.bytes
+                }
+            };
+        }
         match self.entry(&path) {
             Ok(e) => {
                 let fh = self.handles.intern(&path, e.record);
@@ -293,6 +371,21 @@ impl State {
         };
         let offset = r.u64().unwrap_or(0);
         let count = r.u32().unwrap_or(0).min(MAX_IO);
+        // A sidecar reads as an empty file (F-621): its bytes were accepted and not kept.
+        if Self::sidecar_of(&path).is_some() {
+            let mut w = Writer::with_capacity(160);
+            w.u32(NFS3_OK).bool(true);
+            match self.sidecar_entry(&path) {
+                Some(e) => self.fattr(&mut w, &e),
+                None => {
+                    w.bool(false);
+                }
+            }
+            w.u32(0);
+            w.bool(true);
+            w.opaque(&[]);
+            return w.bytes;
+        }
         let entry = match self.entry(&path) {
             Ok(e) => e,
             Err(e) => return status_reply(&e, |_| {}),
@@ -301,6 +394,16 @@ impl State {
             return fail(NFS3ERR_ISDIR);
         }
         let size = entry.size;
+        // A sidecar holds nothing we keep, so it reads as empty (F-621).
+        if Self::sidecar_of(&path).is_some() {
+            let mut w = Writer::with_capacity(160);
+            w.u32(NFS3_OK).bool(true);
+            self.fattr(&mut w, &entry);
+            w.u32(0);
+            w.bool(true);
+            w.opaque(&[]);
+            return w.bytes;
+        }
         let want = count.min(size.saturating_sub(offset) as u32);
         let data = if want == 0 {
             Vec::new()
@@ -341,6 +444,20 @@ impl State {
         let before = self.entry(&path).ok();
         if before.as_ref().is_some_and(|e| e.is_dir) {
             return fail(NFS3ERR_ISDIR);
+        }
+        // A sidecar accepts its bytes and keeps none of them (F-621): the extended attributes it
+        // carries have no home on NTFS, and storing them as files is what made a folder copy create
+        // two files per file. The reply is `FILE_SYNC` because there is nothing to be unsure about.
+        if Self::sidecar_of(&path).is_some() {
+            self.sidecars.insert(path.clone());
+            let mut w = Writer::with_capacity(160);
+            w.u32(NFS3_OK);
+            let wcc = self.wcc(&path, before.as_ref());
+            w.bytes.extend_from_slice(&wcc.bytes);
+            w.u32(data.len() as u32);
+            w.u32(2);
+            w.bytes.extend_from_slice(&self.serial.to_be_bytes());
+            return w.bytes;
         }
         // `stable` is the client telling us what it needs before we answer (F-616):
         //   0 UNSTABLE — "the bytes are yours; I will send COMMIT before I care"
@@ -406,6 +523,24 @@ impl State {
         }
 
         let path = self.child(&dir, &name);
+        // A sidecar is remembered, not created: it is the client's private place for extended
+        // attributes, and making it a file doubles the cost of every folder copy and leaves junk on
+        // the Windows side (F-621).
+        if Self::sidecar_of(&path).is_some() {
+            if kind == CreateKind::Dir {
+                return fail(NFS3ERR_INVAL);
+            }
+            self.sidecars.insert(path.clone());
+            let e = match self.sidecar_entry(&path) {
+                Some(e) => e,
+                // No target to hang the attributes on: report the directory's own entry instead.
+                None => match self.entry(&dir) {
+                    Ok(e) => e,
+                    Err(err) => return status_reply(&err, |_| {}),
+                },
+            };
+            return self.dir_ok(&dir, &path, &e);
+        }
         // `FERRITE_NFS_TRACE4=1` splits a create into its parts: the existence check, the engine's
         // own create, the re-read of the new entry and the reply. The engine's create measures 2.4 ms
         // on a file-backed volume while a whole NFS create measures 5.1 ms, so this split is the only
@@ -528,6 +663,14 @@ impl State {
             None => return fail(NFS3ERR_INVAL),
         };
         let path = self.child(&dir, &name);
+        // Removing a sidecar forgets it; there is no file to unlink (F-621).
+        if Self::sidecar_of(&path).is_some() && self.sidecars.remove(&path) {
+            let mut w = Writer::with_capacity(96);
+            w.u32(NFS3_OK);
+            let wcc = self.wcc(&dir, None);
+            w.bytes.extend_from_slice(&wcc.bytes);
+            return w.bytes;
+        }
         let entry = match self.entry(&path) {
             Ok(e) => e,
             Err(e) => {
@@ -851,6 +994,19 @@ impl State {
             return fail(NFS3ERR_ROFS);
         }
         let before = self.entry(&path).ok();
+        // A sidecar has nothing to truncate and no attributes of its own (F-621).
+        if Self::sidecar_of(&path).is_some() {
+            let sattr = match parse_sattr(r) {
+                Some(s) => s,
+                None => return fail(NFS3ERR_INVAL),
+            };
+            let _ = sattr;
+            let mut w = Writer::with_capacity(96);
+            w.u32(NFS3_OK);
+            let wcc = self.wcc(&path, before.as_ref());
+            w.bytes.extend_from_slice(&wcc.bytes);
+            return w.bytes;
+        }
         let sattr = match parse_sattr(r) {
             Some(s) => s,
             None => return fail(NFS3ERR_INVAL),

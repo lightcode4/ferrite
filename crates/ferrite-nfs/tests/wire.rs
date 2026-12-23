@@ -753,3 +753,76 @@ fn t_616_an_unstable_write_is_written_and_says_it_is_unstable() {
     assert_eq!(said, Some(FILE_SYNC), "a durable write keeps its answer");
     assert_eq!(read_file(&mut h, &fh), b"hello world!");
 }
+
+/// T-621 / F-621: the client's AppleDouble sidecar is remembered, never written, and never becomes a
+/// file on the volume.
+///
+/// macOS creates `._name` beside every file it creates, because NFSv3 has nowhere else to put
+/// extended attributes. Stored as files they double the creates in a folder copy and appear as `._`
+/// junk on the Windows side. The server answers them from the session's own table instead.
+#[test]
+fn t_621_a_sidecar_is_remembered_and_never_written() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    // Before anyone creates it, a sidecar is simply absent.
+    let (st, _) = lookup(&mut h, &root, "._notes.txt");
+    assert_eq!(st, 2, "NOENT before the client asks for one");
+
+    // CREATE of `._name` succeeds and reports an empty file whose handle works.
+    let mut args = Writer::new();
+    args.opaque(&root).string("._notes.txt").u32(0);
+    args.u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).u64(0); // sattr3, all unset
+    args.u32(0).u32(0).u32(0).u32(0); // atime/mtime unset
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE of a sidecar must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert!(
+        r.bool().expect("post_op_fh is present"),
+        "a handle comes back"
+    );
+    let sidecar_fh = r.opaque().expect("sidecar handle").to_vec();
+    let attr = post_attr(&mut r).expect("attributes come back");
+    assert_eq!(attr.size, 0, "a sidecar is always empty");
+
+    // The client writes its 4 KiB header into it: accepted, and nothing is claimed about the bytes.
+    let (st, committed) = write_file_stable(&mut h, &sidecar_fh, 0, &vec![0x41u8; 4096], FILE_SYNC);
+    assert_eq!(st, 0);
+    assert_eq!(committed, Some(FILE_SYNC));
+
+    // It reads back as empty, and it is still zero-sized afterwards.
+    assert_eq!(read_file(&mut h, &sidecar_fh), Vec::<u8>::new());
+    let mut args = Writer::new();
+    args.opaque(&sidecar_fh);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let attr = fattr(&mut Reader::new(&body[4..]));
+    assert_eq!(attr.size, 0, "the write was not stored anywhere");
+
+    // The whole point: no `._notes.txt` exists as an entry on the volume.
+    let (st, _) = lookup(&mut h, &root, "._notes.txt");
+    assert_eq!(st, 0, "the client can still find the sidecar it made");
+    let real = {
+        let mut args = Writer::new();
+        args.opaque(&root).string("").u32(0);
+        let body = nfs(&mut h.stream, NFSPROC_READDIRPLUS, &args.bytes);
+        assert_eq!(status(&body), 0);
+        String::from_utf8_lossy(&body).to_string()
+    };
+    assert!(
+        !real.contains("._notes.txt"),
+        "a readdir must not list the sidecar it never stored"
+    );
+
+    // Removing it forgets it, and the file it belonged to is untouched.
+    let mut args = Writer::new();
+    args.opaque(&root).string("._notes.txt");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(status(&body), 0, "REMOVE of a sidecar succeeds");
+    let (st, _) = lookup(&mut h, &root, "._notes.txt");
+    assert_eq!(st, 2, "and it is gone");
+    let (st, fh) = lookup(&mut h, &root, "notes.txt");
+    assert_eq!(st, 0);
+    assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+}
