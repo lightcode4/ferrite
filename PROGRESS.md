@@ -1658,3 +1658,21 @@ Verification: `t_636_a_destroyed_journal_can_be_replaced_and_only_then` (core_ve
 `t_637_a_device_gets_a_log_directory_it_can_create` (cli unit test).
 
 Also done, and recorded in `docs/witness.md`: the device path itself was witnessed from outside. A 32 MiB volume on `/dev/disk6s1` was repaired, mounted read-write, written through the mount point, unmounted and verified clean; the partition bytes were then copied off the device and handed to The Sleuth Kit on another machine, which listed `newfile.txt` (31 bytes) and `folder/deep.txt` and read the exact bytes written (`written through a device mount`). Every layer that could have lied on its own — writer, journal, NFS server, our own verifier — was out of the loop.
+
+### The device path is now one command
+
+`scripts/device-roundtrip.sh` (behind `make devicecheck`) does the whole thing: build a 32 MiB volume,
+wrap it in an MBR, `hdiutil attach` it so the kernel hands out a `/dev/diskN` partition node, **expect
+the read-write mount to refuse** because macOS filled `$LogFile` with `0xFF`, repair it with no `--wal`
+(which is F-637 being used the way a person would), mount read-write, write `newfile.txt` and
+`folder/deep.txt` through the mount point, unmount, `verify --deep`, read the bytes back, detach, and
+print one line: `device roundtrip: ok`.
+
+Writing it caught a real bug in the script itself, not the product: `hdiutil attach -nomount` prints
+`/dev/disk4	FDisk_partition_scheme	` and `/dev/disk4s1	Windows_NTFS	`, and a `sed` of the form
+`s/\(disk[0-9]*\).*/\1/` eats the `s1` — so the script mounted the whole disk and reported "not an
+NTFS volume". The node is the first whitespace-delimited field, nothing less.
+
+First run with a stale binary reproduced F-637 in the wild (`i/o error: Operation not permitted` at
+step 5); with the rebuilt binary the same step prints `$LogFile rewritten (262144 bytes; the old one
+was 0xff throughout)`.

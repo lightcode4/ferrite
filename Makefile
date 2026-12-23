@@ -18,7 +18,7 @@ CARGO ?= cargo
 STRESS ?= 6
 SWIFTC ?= xcrun swiftc
 
-.PHONY: all test quick check spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck dist distcheck
+.PHONY: all test quick check spec bench fmt clippy clean bridge bridge-check appex app appcheck helpercheck licensecheck updatecheck dist distcheck devicecheck
 
 all: spec test
 
@@ -116,6 +116,12 @@ appex:
 		echo "       com.apple.developer.fskit.fsmodule, so this build will not load - sign with"; \
 		echo "       an Apple Development identity for team <paid team> to mount it"; \
 	fi
+
+# The device path (F-636): build a volume, attach it so the kernel has a /dev node, rebuild the
+# journal macOS writes over on the way in, mount read-write, write through the mount point, verify
+# deep, read back, detach. One command, because by hand it is six whose failures are silent.
+devicecheck:
+	scripts/device-roundtrip.sh
 
 # The menu-bar app (Part 3). A SwiftUI shell over `apps/Ferrite/Sources/VolumeModel.swift`, built
 # as a real bundle: no Xcode project, three files, an Info.plist with LSUIElement (no Dock icon).

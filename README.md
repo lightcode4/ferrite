@@ -60,6 +60,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 cargo test                 # the engine, the CLI, the protocol, the invariants
 make app appcheck          # the menu-bar app and its headless model checks
 make dist distcheck        # the archive you can hand to someone, and the proof it is honest
+make devicecheck           # the real device path: attach, repair the journal, mount, write, verify
 cargo test -p ferrite-nfs --test e2e_mount -- --ignored --test-threads=1   # real mounts
 ```
 
