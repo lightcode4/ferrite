@@ -26,6 +26,20 @@ final class FerriteFSItem: FSItem {
     }
 }
 
+/// An `FSItem.Identifier` for an MFT record number, on either SDK.
+///
+/// `FSItem.Identifier.init(rawValue:)` is failable in one macOS SDK and non-failable in another, so
+/// neither `Identifier(n)` nor a bare `Identifier(rawValue: n)` compiles on both. Assigning to an
+/// explicit `Optional` makes the call legal either way, and the guard says what an impossible record
+/// number means: we built it from a record we read, so nil is a bug, not input.
+func ferriteItemIdentifier(_ record: UInt64) -> FSItem.Identifier {
+    let built: FSItem.Identifier? = FSItem.Identifier(rawValue: record)
+    guard let built else {
+        fatalError("MFT record \(record) is not a valid FSItem identifier")
+    }
+    return built
+}
+
 final class FerriteFSVolume: FSVolume, FSVolume.Operations {
     private let volume: FerriteVolume
     private let readOnly: Bool
@@ -152,7 +166,7 @@ final class FerriteFSVolume: FSVolume, FSVolume.Operations {
             return
         }
         let attributes = FSItem.Attributes()
-        attributes.fileID = FSItem.Identifier(target.record)
+        attributes.fileID = ferriteItemIdentifier(target.record)
         attributes.type = target.isDirectory ? .directory : .file
         attributes.size = target.size
         attributes.allocSize = target.size
@@ -180,7 +194,7 @@ final class FerriteFSVolume: FSVolume, FSVolume.Operations {
             var next = cookie.rawValue
             for entry in batch.entries {
                 let child = FSItem.Attributes()
-                child.fileID = FSItem.Identifier(entry.record)
+                child.fileID = ferriteItemIdentifier(entry.record)
                 child.type = entry.isDirectory ? .directory : .file
                 child.size = entry.size
                 child.allocSize = entry.size
@@ -191,7 +205,7 @@ final class FerriteFSVolume: FSVolume, FSVolume.Operations {
                 let accepted = packer.packEntry(
                     name: FSFileName(string: entry.name),
                     itemType: entry.isDirectory ? .directory : .file,
-                    itemID: FSItem.Identifier(entry.record),
+                    itemID: ferriteItemIdentifier(entry.record),
                     nextCookie: FSDirectoryCookie(rawValue: batch.cookie),
                     attributes: child
                 )
