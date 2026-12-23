@@ -10,6 +10,7 @@
 pub mod attr;
 pub mod blockdev;
 pub mod boot;
+pub mod campaign;
 pub mod checkpoint;
 pub mod diag;
 pub mod error;

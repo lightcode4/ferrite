@@ -98,14 +98,76 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        Some("fuzz") => {
+            let mut rounds = 2_000usize;
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let rest: Vec<String> = args.collect();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--rounds" => {
+                        rounds = match rest.get(i + 1).and_then(|v| v.parse().ok()) {
+                            Some(n) => n,
+                            None => {
+                                eprintln!("xtask fuzz: --rounds wants a number");
+                                return std::process::ExitCode::from(2);
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--seed" => {
+                        seed = match rest
+                            .get(i + 1)
+                            .and_then(|v| v.trim_start_matches("0x").parse().ok())
+                            .map(|n: u64| n)
+                        {
+                            Some(n) => n,
+                            None => {
+                                eprintln!("xtask fuzz: --seed wants a number");
+                                return std::process::ExitCode::from(2);
+                            }
+                        };
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("xtask fuzz: unknown flag {other:?}");
+                        return std::process::ExitCode::from(2);
+                    }
+                }
+            }
+            let started = Instant::now();
+            let report = ferrite_core::campaign::campaign(rounds, seed);
+            println!(
+                "fuzz: {} rounds, {} opened, {} panicked, in {:.1}s (seed 0x{seed:016X})",
+                report.rounds,
+                report.opened,
+                report.panics,
+                started.elapsed().as_secs_f64()
+            );
+            if report.panics > 0 {
+                // Reaching the parser at all is the campaign's only claim; a round that opened nothing
+                // means the mutations stopped getting through, not that the engine got safer.
+                eprintln!(
+                    "fuzz: first panic at round {} — reproduce with --seed 0x{seed:016X} --rounds {}",
+                    report.first_panic.unwrap_or(0),
+                    report.first_panic.map(|r| r + 1).unwrap_or(rounds)
+                );
+                std::process::ExitCode::FAILURE
+            } else if report.opened == 0 {
+                eprintln!("fuzz: no mutated image opened; the campaign is not reaching the parser");
+                std::process::ExitCode::FAILURE
+            } else {
+                std::process::ExitCode::SUCCESS
+            }
+        }
         Some(other) => {
             eprintln!(
-                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K] [--commit barrier|full|none] [--xattrs N] [--json]\n                              create/read/list/unlink timing on an in-memory volume"
+                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K] [--commit barrier|full|none] [--xattrs N] [--json]\n                              create/read/list/unlink timing on an in-memory volume\n  fuzz [--rounds N] [--seed 0xHEX]\n                              mutate an image N times and require no panic (F-628)"
             );
             std::process::ExitCode::from(2)
         }
         None => {
-            eprintln!("usage: cargo xtask <spec-lint|bench>");
+            eprintln!("usage: cargo xtask <spec-lint|bench|fuzz>");
             std::process::ExitCode::from(2)
         }
     }

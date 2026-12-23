@@ -1420,3 +1420,36 @@ end to end.
 
 Lesson worth keeping: "it builds here" is a statement about one SDK, one architecture and one disk.
 Three separate failures in this one tag were each invisible on the machine that wrote the code.
+
+## F-628 / F-629 — the fuzzer, and the first thing it found
+
+`crates/ferrite-core/src/campaign.rs` is the campaign: one body, two front doors.
+`cargo xtask fuzz --rounds 24000` runs on stable and reported 23,976 of 24,000 mutated images opening,
+zero panics, 88 MB peak RSS (flat from 12k rounds to 24k, so no leak). `cargo +nightly fuzz run volume`
+runs the same `ingest` under libFuzzer; nightly and `cargo-fuzz 0.13.2` were installed for it, `fuzz/` is
+excluded from the workspace, and `fuzz/corpus/volume/volume.img` is a real 8 MiB volume so the first
+minutes are not spent rediscovering a boot sector.
+
+Random input alone found nothing in 722,593 executions — coverage never left the boot-sector check. With
+the seeded corpus it found, in under a minute:
+
+```
+panic_const_mul_overflow
+  #15 ferrite_core::volume::Volume::open_inner
+```
+
+`boot.mft_lcn * cluster_size as u64`. A checked build aborts on a stranger's volume; a release build
+wraps and reads the middle of the volume instead of refusing. `read_runs` had the same shape twice
+(`(run.length - within_run) * cs`, `(lcn + within_run) * cs`) — and that is the shared door for every
+non-resident attribute, so the wrap was reachable far beyond the boot sector.
+
+F-629 replaced all three with `checked_sub`/`checked_mul`/`checked_add` and a `Corrupt` that names what
+overflowed. `tests/hostile_numbers.rs` poisons `$MFT`'s LCN at `u64::MAX`, `u64::MAX/2` and `1<<63`,
+requires `Err` **inside `catch_unwind`** (a panic and a refusal must not count as the same result), and
+feeds `read_runs` a run of length `u64::MAX` at LCN `u64::MAX-1`.
+
+Verification: `make check` rc=0, **32 suites**, spec-lint 113/113; the crashing input is now
+`fuzz/corpus/volume/crash-overflow.bin` so the next run starts from the bug that was fixed.
+
+Lesson: 25 test binaries and 113 pinned features agreed the parser was safe. One minute of admissions-
+grade fuzzing disagreed, and the bug was a single `*`.

@@ -1,5 +1,8 @@
 [workspace]
 resolver = "3"
+# The fuzz crate is not a member: it needs a nightly toolchain and a sanitizer, and `cargo build` at
+# the root must stay possible on stable (F-628).
+exclude = ["fuzz"]
 members = [
     "crates/ferrite-core",
     "crates/ferrite-cli",

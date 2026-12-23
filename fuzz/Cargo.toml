@@ -1,0 +1,25 @@
+[package]
+name = "ferrite-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# `cargo fuzz` wants this marker; so does anyone reading the directory wondering whether it is a
+# member of the workspace (it is not — the root `Cargo.toml` excludes it, because a fuzz crate needs
+# nightly and a sanitizer, and `cargo build` at the root must not).
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferrite-core = { path = "../crates/ferrite-core" }
+
+[[bin]]
+name = "volume"
+path = "fuzz_targets/volume.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so the root `cargo test` never tries to build a sanitizer binary.
+[workspace]

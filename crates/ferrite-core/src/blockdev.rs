@@ -292,12 +292,27 @@ pub fn read_runs(
             .ok_or(Error::Corrupt("read beyond last data run"))?;
         let within_run = vcn - run.vcn;
         let byte_in_cluster = cur % cs;
-        let avail = (run.length - within_run) * cs - byte_in_cluster;
+        // Everything here is arithmetic on numbers that came off the disk: a run length, an LCN and a
+        // VCN are whatever the volume says they are. In a checked build an overflow panics; in a
+        // release build it wraps and the read lands on the wrong cluster, which is worse than
+        // refusing. A run that does not fit the address space is corruption, not data (F-629).
+        let clusters_left = run
+            .length
+            .checked_sub(within_run)
+            .ok_or(Error::Corrupt("run length runs backwards"))?;
+        let avail = clusters_left
+            .checked_mul(cs)
+            .and_then(|bytes| bytes.checked_sub(byte_in_cluster))
+            .ok_or(Error::Corrupt("run length overflows the address space"))?;
         let take = remaining.min(avail) as usize;
 
         match run.lcn {
             Some(lcn) => {
-                let dev_off = (lcn + within_run) * cs + byte_in_cluster;
+                let dev_off = lcn
+                    .checked_add(within_run)
+                    .and_then(|lcn| lcn.checked_mul(cs))
+                    .and_then(|off| off.checked_add(byte_in_cluster))
+                    .ok_or(Error::Corrupt("cluster offset overflows the address space"))?;
                 dev.read_at(dev_off, &mut buf[done..done + take])?;
             }
             None => {

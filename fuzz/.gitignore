@@ -1,0 +1,8 @@
+# libFuzzer's own output: generated corpus entries, crash artifacts and the build directory. A corpus
+# that grows in a repository is a repository nobody clones; the two files we keep by hand are the seed
+# image and the one crash this campaign has actually found (F-628, F-629).
+corpus/volume/*
+!corpus/volume/volume.img
+!corpus/volume/crash-overflow.bin
+artifacts/
+target/

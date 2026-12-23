@@ -291,7 +291,13 @@ impl Volume {
 
         // Record 0 is the only record we can find without a run list, so read it directly.
         let mut raw = vec![0u8; record_size as usize];
-        dev.read_at(boot.mft_lcn * cluster_size as u64, &mut raw)?;
+        // `mft_lcn` is a number from the disk: a wild one must be a refusal, not a wrapped offset
+        // into the middle of somebody's volume (F-629).
+        let mft_at = boot
+            .mft_lcn
+            .checked_mul(cluster_size as u64)
+            .ok_or(Error::Corrupt("$MFT location overflows the address space"))?;
+        dev.read_at(mft_at, &mut raw)?;
         let rec0 = Record::parse(raw, 0, sector_size)?;
         if !rec0.in_use() {
             return Err(Error::Corrupt("$MFT record 0 is not in use"));
