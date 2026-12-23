@@ -1175,3 +1175,16 @@ where the 17 → 36 ms slope lives, and batching commits does not touch it.
 
 Verification: `t_617_a_trace_line_says_which_call_and_how_long` (16 lib tests in `ferrite-nfs`, all pass),
 spec-lint 101/101, `make check` and `make appcheck` green.
+
+### Addendum: what the profiler said, and a dead server's mount
+
+`sample` of the serve process during 300 creates: the accept loop asleep, the connection thread blocked
+in `recvfrom` for two thirds of the samples, no engine frames anywhere near the top. The per-RPC
+microseconds from the trace are therefore time *waiting* — on the image's I/O and on the client's own
+round trips — not time computing. That closes the question "is our code slow": it is not, which is also
+why loosening commits bought nothing.
+
+Measured by accident and worth writing down: kill the serve process while a mount is live and I/O through
+the mount **blocks forever** (`: > file` never returns), because macOS mounts NFS hard. `umount -f`
+recovers. Making the mount soft would turn a real disk's transient stall into an `EIO` in the middle of a
+write, so the hard mount stays and the recovery path is documented instead.

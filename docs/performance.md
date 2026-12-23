@@ -140,6 +140,19 @@ question. That is where the 17 → 36 ms slope lives.
 Also in F-617: the server's idle accept poll drops from 20 ms to 1 ms, so a mount that is not busy answers
 a connection immediately instead of up to 20 ms later.
 
+**What a CPU profile adds.** `sample` of the server during 300 creates shows the main thread asleep in the
+accept loop and the connection thread blocked in `recvfrom` waiting for the client for roughly two thirds
+of the samples, with almost no stack frames in the engine at all. So the microseconds the trace reports
+for `CREATE` are *waiting*, not computing: the time goes to the image's I/O and to the client's own round
+trips, which is the same conclusion the loose-commit experiment reached from the other direction.
+
+**A dead server hangs the mount.** If the serve process is killed while a mount is live, I/O through the
+mount blocks instead of failing — `: > file` never returns — because macOS mounts NFS hard. Recovering
+needs `umount -f`. That is a product decision, not a bug to paper over with `soft`: a soft mount turns a
+transient stall on a real Windows disk into an `EIO` in the middle of a write. It is listed here because
+anyone testing a kill-the-server scenario will hit it within a minute.
+
+
 ## Limits of these numbers
 
 - 64 KiB (engine) and 8 KiB–1 MiB (mount) files, one directory, no fsync contention from other processes,
