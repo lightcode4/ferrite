@@ -247,3 +247,33 @@ still shows nothing extra: `READDIRPLUS` never lists a sidecar because it was ne
 
 The round trip matters more than the number: write a tag on another Mac, copy the folder in, unmount,
 mount again — the tag is still there, because it lives in the file rather than beside it.
+
+## F-623: 4.55 ms → 1.78 ms per create
+
+`FERRITE_TXN_STATS=1` prints where a commit's time goes. On a file-backed volume it said this:
+
+| per durable commit, before | | after F-623 | |
+|---|---|---|---|
+| prepare (create `.wal`, write, `fsync` file + dir) | 867 us | rewrite a slot, `fsync` it | **326 us** |
+| apply | 33 us | | 27 us |
+| device barrier | 509 us | | 279 us |
+| mark committed (create `.ok`, `fsync` file + dir) | 680 us | append 8 bytes to the marker, `fsync` | **205 us** |
+| clear (unlink two files) | 152 us | nothing to do | **0 us** |
+| **total** | **2.24 ms** | | **0.84 ms** |
+
+The old log created and deleted three files per transaction. The new one lays out sixteen slot files
+and one append-only marker when it opens, and reuses them forever. Recovery still works: the marker says
+which sequence numbers are committed, so any slot holding a newer one is rolled back — newest first —
+and then the marker is advanced so a second open does not repeat it.
+
+| through a mount, 200 empty files, release build | before | after |
+|---|---|---|
+| wall clock | 0.909 s | **0.356 s** |
+| per file | 4.55 ms | **1.78 ms** |
+
+Debug builds do not show the saving, because there the engine's own CPU work (record parse, bitmap,
+index insert) is 3.5 ms and the syscalls are noise: 6.45 ms → 6.32 ms. That is a reminder of why the
+product ships release. `xtask bench --files 300`: 399 → **876** creates/s on a file-backed image.
+
+Cumulatively, a folder copy through the mount has gone from **17.5 ms per file to 1.78 ms**, and the
+remaining cost is now mostly the client's own round trips (seven RPCs per create) rather than our disk.

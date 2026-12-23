@@ -423,6 +423,9 @@ fn bench(
             );
         }
     }
+    if ferrite_core::txn::stats::enabled() {
+        println!("{}", ferrite_core::txn::stats::report());
+    }
     let _ = std::fs::remove_dir_all(&wal_dir);
     Ok(())
 }

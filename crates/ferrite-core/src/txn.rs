@@ -26,6 +26,46 @@ use crate::error::{Error, Result};
 
 const WAL_MAGIC: &[u8; 8] = b"FTWAL001";
 
+/// Where a commit's milliseconds go, when `FERRITE_TXN_STATS=1` is set.
+///
+/// A create on a file-backed volume costs 2.2 ms and only 0.5 ms of that is the engine's own work
+/// (measured with `xtask bench --commit none`), so the ranking of the four phases below is the whole
+/// question. Counting them costs two `Instant::now()` calls per phase and nothing when the variable
+/// is unset.
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub static COMMITS: AtomicU64 = AtomicU64::new(0);
+    pub static PREPARE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static APPLY_NS: AtomicU64 = AtomicU64::new(0);
+    pub static DEVICE_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MARK_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CLEAR_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        std::env::var_os("FERRITE_TXN_STATS").is_some()
+    }
+
+    pub fn add(counter: &AtomicU64, ns: u128) {
+        counter.fetch_add(ns as u64, Ordering::Relaxed);
+    }
+
+    /// One line: how many commits, and the average microseconds each phase took.
+    pub fn report() -> String {
+        let n = COMMITS.load(Ordering::Relaxed).max(1) as f64;
+        let us = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1000.0 / n;
+        format!(
+            "txn: {} commits, per commit: prepare {:.0}us apply {:.0}us device sync {:.0}us mark {:.0}us clear {:.0}us",
+            n as u64,
+            us(&PREPARE_NS),
+            us(&APPLY_NS),
+            us(&DEVICE_SYNC_NS),
+            us(&MARK_NS),
+            us(&CLEAR_NS)
+        )
+    }
+}
+
 /// A before-image of one staged range.
 #[derive(Debug, Clone)]
 pub struct WalEntry {
@@ -56,32 +96,93 @@ pub struct Wal {
     seq: AtomicU64,
 }
 
+/// How many `slotNN.wal` files the log keeps.
+///
+/// One transaction is in flight at a time (the write gate), so a handful would do; sixteen means a
+/// slot is not rewritten until fifteen commits later, which keeps a stale record readable for the
+/// whole window in which recovery might still need to look at it.
+const POOL: u64 = 16;
+
+/// The append-only commit marker, compacted once it passes this many bytes (512 commits).
+const MARKER_COMPACT: u64 = 4096;
+
 impl Wal {
-    /// Open (creating if needed) the log directory for one volume.
+    /// Open (creating if needed) the log directory for one volume, and lay out the files it reuses.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        let mut seq = 0u64;
-        for entry in fs::read_dir(&dir)? {
+        let wal = Self {
+            dir,
+            seq: AtomicU64::new(0),
+        };
+        wal.layout()?;
+
+        // The next sequence number must be higher than anything a crash could have left behind:
+        // the marker's newest record, any slot's record, and any per-transaction log from before
+        // the pool existed.
+        let mut seq = wal.last_committed()?;
+        for slot in 0..POOL {
+            if let Some(n) = wal.slot_seq(slot)? {
+                seq = seq.max(n);
+            }
+        }
+        for entry in fs::read_dir(&wal.dir)? {
             let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let name = entry.file_name().to_string_lossy().to_string();
             if let Some(stem) = name.strip_suffix(".wal")
                 && let Ok(n) = stem.parse::<u64>()
             {
-                seq = seq.max(n + 1);
+                seq = seq.max(n);
             }
         }
-        Ok(Self {
-            dir,
-            seq: AtomicU64::new(seq),
-        })
+        wal.seq.store(seq + 1, Ordering::Relaxed);
+        Ok(wal)
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Create the files every commit will reuse, and make their directory entries durable once.
+    ///
+    /// This is the whole point of the pool (F-623): a commit used to create `<seq>.wal`, create
+    /// `<seq>.ok` and unlink both — measured at 867 us for the first and 680 us for the second, of
+    /// which the directory `fsync`s and the file creations were most. Doing it here, once, costs the
+    /// same and then costs nothing for every transaction afterwards.
+    fn layout(&self) -> Result<()> {
+        let mut made = false;
+        for slot in 0..POOL {
+            let path = self.slot_path(slot);
+            if !path.exists() {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&path)?;
+                crate::blockdev::durable_sync(&f)?;
+                made = true;
+            }
+        }
+        if !self.marker_path().exists() {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(self.marker_path())?;
+            crate::blockdev::durable_sync(&f)?;
+            made = true;
+        }
+        if made && let Ok(d) = File::open(&self.dir) {
+            let _ = crate::blockdev::durable_sync(&d);
+        }
+        Ok(())
+    }
+
+    fn slot_path(&self, slot: u64) -> PathBuf {
+        self.dir.join(format!("slot{slot:02x}.wal"))
+    }
+
+    /// Legacy per-transaction log, from before the pool existed: still replayed, never written.
     fn wal_path(&self, seq: u64) -> PathBuf {
         self.dir.join(format!("{seq:016}.wal"))
     }
@@ -90,10 +191,57 @@ impl Wal {
         self.dir.join(format!("{seq:016}.ok"))
     }
 
-    /// Write the before-images and make them durable. After this returns, the transaction can
-    /// be rolled back no matter where the machine dies.
+    fn marker_path(&self) -> PathBuf {
+        self.dir.join("committed")
+    }
+
+    /// The newest sequence number the marker records as committed; 0 when it records none.
+    ///
+    /// Only whole 8-byte records count. The marker is appended to, never rewritten, so a crash in
+    /// the middle of an append leaves a partial record that says nothing — and says it safely.
+    fn last_committed(&self) -> Result<u64> {
+        let Ok(mut f) = File::open(self.marker_path()) else {
+            return Ok(0);
+        };
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        let whole = buf.len() / 8 * 8;
+        let mut last = 0;
+        for chunk in buf[..whole].chunks_exact(8) {
+            let n = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            last = last.max(n);
+        }
+        Ok(last)
+    }
+
+    /// Which transaction a slot's record belongs to, or `None` when the slot holds no record.
+    fn slot_seq(&self, slot: u64) -> Result<Option<u64>> {
+        let Ok(mut f) = File::open(self.slot_path(slot)) else {
+            return Ok(None);
+        };
+        let mut head = [0u8; 16];
+        let mut got = 0;
+        while got < head.len() {
+            let n = f.read(&mut head[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got < head.len() || &head[0..8] != WAL_MAGIC {
+            return Ok(None);
+        }
+        Ok(Some(u64::from_le_bytes(
+            head[8..16].try_into().expect("8-byte head"),
+        )))
+    }
+
+    /// Write the before-images into this transaction's slot and make them durable.
+    ///
+    /// After this returns the transaction can be rolled back no matter where the machine dies, and
+    /// no device write has happened yet.
     fn prepare(&self, seq: u64, ops: &[StagedWrite]) -> Result<()> {
-        let path = self.wal_path(seq);
+        let path = self.slot_path(seq % POOL);
         let mut buf = Vec::with_capacity(32 + ops.len() * 16);
         buf.extend_from_slice(WAL_MAGIC);
         buf.extend_from_slice(&seq.to_le_bytes());
@@ -109,35 +257,53 @@ impl Wal {
             .write(true)
             .open(&path)?;
         f.write_all(&buf)?;
+        // The directory entry is already durable (`layout`), so the record's own contents are the
+        // only thing that needs one here.
         crate::blockdev::durable_sync(&f)?;
-        // The directory entry itself must be durable before we touch the volume.
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = crate::blockdev::durable_sync(&d);
-        }
         Ok(())
     }
 
+    /// Record that `seq` is committed. One append, one `fsync`, no file created.
     fn mark_committed(&self, seq: u64) -> Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.marker_path())?;
+        f.write_all(&seq.to_le_bytes())?;
+        crate::blockdev::durable_sync(&f)?;
+        self.compact_marker()?;
+        Ok(())
+    }
+
+    /// Keep the marker from growing without bound: rewrite it with its newest record alone.
+    ///
+    /// Rare enough (every 512 commits) to afford the `rename` and the directory barrier.
+    fn compact_marker(&self) -> Result<()> {
+        let len = fs::metadata(self.marker_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if len < MARKER_COMPACT {
+            return Ok(());
+        }
+        let last = self.last_committed()?;
+        let tmp = self.dir.join("committed.tmp");
         let mut f = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .open(self.ok_path(seq))?;
-        f.write_all(b"ok")?;
+            .open(&tmp)?;
+        f.write_all(&last.to_le_bytes())?;
         crate::blockdev::durable_sync(&f)?;
+        fs::rename(&tmp, self.marker_path())?;
         if let Ok(d) = File::open(&self.dir) {
             let _ = crate::blockdev::durable_sync(&d);
         }
         Ok(())
     }
 
-    fn clear(&self, seq: u64) -> Result<()> {
-        // Deliberately no directory barrier here. A crash between the two unlinks leaves a journal
-        // file behind, and recovery already knows what that means: an `ok` marker beside it means
-        // "committed, discard", no marker means "roll back". Paying a barrier per commit to tidy up
-        // a file recovery is designed to ignore bought nothing (measured: 1 of 5 barriers, ~20%).
-        let _ = fs::remove_file(self.wal_path(seq));
-        let _ = fs::remove_file(self.ok_path(seq));
+    /// Nothing to clean up: the slot this transaction wrote is reused by a later one, and the
+    /// marker says what it needs to say (F-623).
+    fn clear(&self, _seq: u64) -> Result<()> {
         Ok(())
     }
 
@@ -182,15 +348,23 @@ impl Wal {
     /// Transactions staged but never marked committed: what a crash leaves behind. Reading
     /// this must not write (F-107), so it only looks at the files already on disk.
     pub fn pending(&self) -> Result<usize> {
+        let last = self.last_committed()?;
         let mut pending = 0;
+        for slot in 0..POOL {
+            if let Some(seq) = self.slot_seq(slot)?
+                && seq > last
+            {
+                pending += 1;
+            }
+        }
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(stem) = name.strip_suffix(".wal") {
-                let ok = self.dir.join(format!("{stem}.ok"));
-                if !ok.exists() {
-                    pending += 1;
-                }
+            if let Some(stem) = name.strip_suffix(".wal")
+                && stem.parse::<u64>().is_ok()
+                && !self.ok_path(stem.parse().expect("checked")).exists()
+            {
+                pending += 1;
             }
         }
         Ok(pending)
@@ -221,26 +395,67 @@ impl Wal {
 
     /// Roll back every prepared-but-uncommitted transaction, discard every committed one.
     ///
-    /// Runs before the volume is exposed for reading, so a caller never observes a torn state.
+    /// Runs before the volume is exposed for reading, so a caller never observes a torn state. Three
+    /// kinds of evidence are read: pooled slots (the only kind written now), the append-only marker,
+    /// and per-transaction `.wal`/`.ok` pairs left by an older build, which are replayed and removed.
     pub fn replay(&self, dev: &dyn BlockDevice) -> Result<ReplayReport> {
         let mut report = ReplayReport::default();
-        let mut seqs: Vec<(u64, PathBuf)> = Vec::new();
+        let last = self.last_committed()?;
+
+        // Newest first: a later transaction's before-images are the ones that must be restored
+        // last, or an earlier one would overwrite them.
+        let mut todo: Vec<(u64, Vec<WalEntry>)> = Vec::new();
+        for slot in 0..POOL {
+            let Some(seq) = self.slot_seq(slot)? else {
+                continue;
+            };
+            if seq <= last {
+                report.discarded += 1;
+                continue;
+            }
+            let mut buf = Vec::new();
+            File::open(self.slot_path(slot))?.read_to_end(&mut buf)?;
+            match parse_wal(&buf, seq) {
+                Ok(entries) => todo.push((seq, entries)),
+                // A record that does not parse was never a promise: `prepare` returns only once the
+                // record is durable, and no device write happens before that.
+                Err(_) => continue,
+            }
+        }
+        todo.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        let mut highest = last;
+        for (seq, entries) in todo {
+            for e in &entries {
+                dev.write_at(e.offset, &e.before)?;
+                report.restored_bytes += e.before.len() as u64;
+            }
+            dev.sync()?;
+            report.rolled_back += 1;
+            highest = highest.max(seq);
+        }
+        // Say so in the marker: these transactions are resolved, and a second open must not roll
+        // them back again.
+        if highest > last {
+            self.mark_committed(highest)?;
+        }
+
+        // Before the pool, the log was one file per transaction. Those are still honoured: an
+        // `.ok` beside a `.wal` meant committed, and neither belongs in the directory afterwards.
+        let mut legacy: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if let Some(stem) = name.strip_suffix(".wal")
                 && let Ok(n) = stem.parse::<u64>()
             {
-                seqs.push((n, entry.path()));
+                legacy.push((n, entry.path()));
             }
         }
-        seqs.sort_by_key(|(n, _)| *n);
-
-        for (seq, path) in seqs {
-            let committed = self.ok_path(seq).exists();
-            if committed {
+        legacy.sort_by_key(|(n, _)| *n);
+        for (seq, path) in legacy {
+            if self.ok_path(seq).exists() {
                 report.discarded += 1;
-                self.clear(seq)?;
+                self.clear_legacy(seq);
                 continue;
             }
             let mut buf = Vec::new();
@@ -252,9 +467,14 @@ impl Wal {
             }
             dev.sync()?;
             report.rolled_back += 1;
-            self.clear(seq)?;
+            self.clear_legacy(seq);
         }
         Ok(report)
+    }
+
+    fn clear_legacy(&self, seq: u64) {
+        let _ = fs::remove_file(self.wal_path(seq));
+        let _ = fs::remove_file(self.ok_path(seq));
     }
 
     /// Begin a transaction against this device.
@@ -345,6 +565,12 @@ impl Txn<'_> {
         Ok(())
     }
 
+    /// Write the before-images and make them durable, without committing — what a test needs to
+    /// leave the volume in the state a crash between prepare and mark leaves it in.
+    pub fn prepare_for_test(&self) -> Result<()> {
+        self.wal.prepare(self.seq, &self.ops)
+    }
+
     /// Read-modify-write helper: stage `f` applied to the current bytes.
     pub fn patch(&mut self, offset: u64, len: usize, f: impl FnOnce(&mut [u8])) -> Result<()> {
         let mut cur = vec![0u8; len];
@@ -362,13 +588,35 @@ impl Txn<'_> {
         if self.ops.is_empty() {
             return Ok(());
         }
+        let watch = stats::enabled();
+        let mut t = std::time::Instant::now();
         self.wal.prepare(self.seq, &self.ops)?;
+        if watch {
+            stats::add(&stats::PREPARE_NS, t.elapsed().as_nanos());
+            t = std::time::Instant::now();
+        }
         for op in &self.ops {
             self.dev.write_at(op.offset, &op.after)?;
         }
+        if watch {
+            stats::add(&stats::APPLY_NS, t.elapsed().as_nanos());
+            t = std::time::Instant::now();
+        }
         self.dev.sync()?;
+        if watch {
+            stats::add(&stats::DEVICE_SYNC_NS, t.elapsed().as_nanos());
+            t = std::time::Instant::now();
+        }
         self.wal.mark_committed(self.seq)?;
+        if watch {
+            stats::add(&stats::MARK_NS, t.elapsed().as_nanos());
+            t = std::time::Instant::now();
+        }
         self.wal.clear(self.seq)?;
+        if watch {
+            stats::add(&stats::CLEAR_NS, t.elapsed().as_nanos());
+            stats::COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -400,7 +648,7 @@ mod tests {
     use crate::blockdev::MemDevice;
 
     #[test]
-    fn committed_transaction_is_visible_and_log_is_empty() {
+    fn committed_transaction_is_visible_and_nothing_is_pending() {
         let dir = std::env::temp_dir().join(format!("ferrite-wal-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let dev = MemDevice::new(vec![0xAAu8; 4096]);
@@ -413,10 +661,17 @@ mod tests {
         let mut got = [0u8; 4];
         dev.read_at(100, &mut got).expect("read back");
         assert_eq!(got, [1, 2, 3, 4]);
+        // The files the log reuses stay on disk (F-623); what must be empty is the set of
+        // transactions waiting to be rolled back.
+        assert_eq!(
+            wal.pending().expect("pending"),
+            0,
+            "nothing waits for recovery"
+        );
         assert_eq!(
             fs::read_dir(&dir).expect("list").count(),
-            0,
-            "log must be empty after commit"
+            (POOL + 1) as usize,
+            "the pool and the marker, and nothing else"
         );
         let _ = fs::remove_dir_all(&dir);
     }

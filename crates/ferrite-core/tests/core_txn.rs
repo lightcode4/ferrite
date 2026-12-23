@@ -118,14 +118,20 @@ fn t_401_all_metadata_goes_through_wal() {
         after, original,
         "commit must change exactly the record it staged"
     );
+    // Since F-623 the log reuses a pool of slot files and an append-only marker, so the check is
+    // that no per-transaction log is left behind and nothing is waiting to be replayed.
     let left: Vec<String> = std::fs::read_dir(&dir)
         .expect("list wal")
         .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
-        .filter(|n| n.ends_with(".wal") || n.ends_with(".ok"))
+        .filter(|n| {
+            n.strip_suffix(".wal")
+                .is_some_and(|stem| stem.parse::<u64>().is_ok())
+                || n.ends_with(".ok")
+        })
         .collect();
     assert!(
         left.is_empty(),
-        "a committed transaction leaves no log behind, found {left:?}",
+        "a committed transaction leaves no per-transaction log behind, found {left:?}",
     );
 
     // (c) structural: the raw write API is only reachable from the log and the builder.
@@ -911,6 +917,97 @@ fn t_616_a_loose_write_is_visible_and_leaves_the_log_alone() {
     assert!(
         vol.is_clean(),
         "a session that ends after a loose write is clean"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T-623 / F-623: a commit creates no file and deletes no file.
+///
+/// Before the pool, every transaction created `<seq>.wal`, created `<seq>.ok` and unlinked both —
+/// three directory operations and two directory barriers per commit, 1.85 ms of the 2.24 ms a durable
+/// create cost on a file-backed volume. The log now lays its files out once and rewrites them, so a
+/// commit touches nothing in the directory at all; recovery still rolls back what was never committed.
+#[test]
+fn t_623_a_commit_leaves_the_log_directory_untouched() {
+    let dir = wal_dir("t623");
+    let dev = Arc::new(MemDevice::new(image()));
+    let wal = Arc::new(Wal::open(&dir).expect("wal"));
+    let vol = Volume::open_rw(dev.clone(), wal.clone()).expect("open rw");
+    let device: &dyn BlockDevice = dev.as_ref();
+
+    let listing = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The layout is built when the log opens, and never grows afterwards.
+    let laid_out = listing();
+    assert!(
+        laid_out.iter().any(|n| n == "committed"),
+        "the marker exists before any commit: {laid_out:?}"
+    );
+    assert!(
+        laid_out.iter().filter(|n| n.starts_with("slot")).count() >= 8,
+        "the slots exist before any commit: {laid_out:?}"
+    );
+
+    let baseline = vol.list("/").expect("list").len();
+    for n in 0..50 {
+        ferrite_core::write::Writer::new(&vol)
+            .create_file("/", &format!("p{n:03}.bin"), b"x")
+            .expect("create");
+    }
+
+    assert_eq!(
+        listing(),
+        laid_out,
+        "fifty commits left the log directory exactly as it was"
+    );
+    assert_eq!(
+        wal.pending().expect("pending"),
+        0,
+        "nothing waits for recovery"
+    );
+
+    // And the marker really is the record of those commits: rolling back nothing is a no-op, and
+    // the volume still holds every file.
+    let report = wal.replay(device).expect("replay");
+    assert_eq!(
+        report.rolled_back, 0,
+        "committed transactions are not rolled back"
+    );
+    assert_eq!(
+        vol.list("/").expect("list").len(),
+        baseline + 50,
+        "all files survive"
+    );
+
+    // A transaction that never commits is still undone: stage one, apply it by hand the way a crash
+    // between prepare and mark would leave it, and let recovery put the bytes back.
+    let before = dev.snapshot();
+    let mut txn = wal.begin(device);
+    let offset = 0x4000u64;
+    let scrambled = vec![0x5Au8; 512];
+    txn.write(offset, &scrambled).expect("stage");
+    txn.prepare_for_test().expect("prepare");
+    device
+        .write_at(offset, &scrambled)
+        .expect("apply like a crash");
+    drop(txn);
+
+    let report = wal.replay(device).expect("replay the crash");
+    assert_eq!(
+        report.rolled_back, 1,
+        "the uncommitted transaction is undone"
+    );
+    assert_eq!(
+        dev.snapshot(),
+        before,
+        "every byte the crashed transaction touched is back"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

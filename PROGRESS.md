@@ -1303,3 +1303,30 @@ One trap worth recording: `Harness` used to leave a volume dirty when dropped, b
 its thread before the blocks are read.
 
 Verification: `t_622_a_sidecar_s_metadata_survives_a_remount`; `make check` green; spec-lint 106/106.
+
+## F-623 — a commit stops creating files: 4.55 ms → 1.78 ms per create
+
+The profiler earned its keep here. `xtask bench --commit barrier|none` showed that only 0.48 ms of a
+2.2 ms create was the engine's own work, so the rest was the journal. Instrumenting `Txn::commit` with
+`FERRITE_TXN_STATS=1` named the split: prepare 867 us, device barrier 509 us, mark committed 680 us,
+clear 152 us. Both the big phases created a file and `fsync`ed the directory.
+
+Now `Wal::open` lays out sixteen `slotNN.wal` files and one `committed` marker and makes their directory
+entries durable once. A transaction rewrites `slot{seq % 16}.wal` and `fsync`s that file; its commit is
+eight appended bytes plus one `fsync`; there is nothing to unlink. The marker is append-only and only
+whole eight-byte records count, so a torn append is silence rather than a lie, and it is compacted by
+`rename` every 512 commits. Recovery rolls back every slot newer than the marker's newest record, newest
+first, then advances the marker so the work is not repeated; per-transaction `.wal`/`.ok` pairs from
+older builds are still replayed and removed.
+
+Measured: commit 2.24 ms → 0.84 ms; engine bench 399 → 876 creates/s; through a mount, 200 empty files
+0.909 s → **0.356 s** (4.55 → **1.78 ms** each, release build). A folder copy over the whole effort has
+gone 17.5 ms → 1.78 ms per file.
+
+Two things worth writing down. Debug builds hide the win (6.45 → 6.32 ms) because there the engine's CPU
+work dominates the syscalls — which is why the mount numbers in this file are release numbers.
+And killing a server without the stop file leaves the volume dirty with no journal to explain it, so
+`repair` refuses, exactly as designed (F-107); deleting the log directory while that is true throws away
+the marker that made the bit ours.
+
+Verification: `t_623_a_commit_leaves_the_log_directory_untouched`; `make check` green; spec-lint 107/107.
