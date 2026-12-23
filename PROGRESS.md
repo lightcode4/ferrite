@@ -1613,3 +1613,46 @@ Verification: `t_635_a_listed_volume_carries_its_label` (cli), `t_635_a_row_is_t
 (appcheck, including the two spellings of one path); `make check` **33 suites** + spec-lint **119
 features, 119 pinned, 0 problems**; `make appcheck` all checks passed; `make app` rebuilt and ad-hoc
 signed.
+
+## F-636 — macOS destroys the journal on purpose, so we rebuild it
+
+`diskutil image attach` writes `0xFF` over the whole `$LogFile` extent of a Ferrite volume. Not a bug
+on our side: macOS does it deliberately so Windows is forced to replay and repair. The volume then
+refuses a read-write open here as well — correctly — and until today the only way back was a Windows
+machine, which is the wrong answer for a product whose whole job is reading Windows disks.
+
+Found by trying the real-device path end to end: 32 MiB volume → `scripts/mbr.py` → `diskutil image
+attach --noMount` → `/dev/disk6s1` → `mount --mode rw` refused with `$LogFile is non-empty: a Windows
+session must replay it`. `dd` of the partition compared byte for byte against the image file showed
+offset 229 376..491 519 — exactly the log's extent — all `0xFF`, with the first byte `RSTR` before the
+attach. The same fact explains Paragon's `chkntfs` line "Failed to load NTFS journal" from earlier.
+
+`repair::reset_logfile(&Volume)` is deliberately narrow. It refuses unless:
+
+- the volume verifies clean, with `verify::JOURNAL_BUSY` as the **only** permitted finding;
+- `$LogFile` is non-resident and at least two journal pages long;
+- **every byte of the stream is the same repeated byte** — a log with any structure is somebody's
+  records, and the refusal names the offset. This caught a self-inflicted `dd` of 512 zero bytes that
+  landed inside the extent;
+- it is not already a clean log.
+
+It writes `journal::build(size, sector_size)` one cluster at a time through `vol.txn()`, commits,
+clears `VOLUME_DIRTY`, and re-verifies. `ferrite repair <image> --logfile` reaches it through
+`WritePolicy { allow_busy_logfile: true }` while keeping every other refusal. Measured on
+`/dev/disk6s1`: `info` showed `262144 bytes (unreadable)` → reset → `$LogFile rewritten (262144 bytes;
+the old one was 0xff throughout)` + `volume verifies clean; it can be written to again` → `info` shows
+`(empty)` → `mount --at /tmp/mntD --mode rw` → `newfile.txt` and `folder/deep.txt` written through the
+mount, `notes.txt` read back as `hello dev` → `unmount` → `verify --deep` **clean (deep)** →
+`cat /newfile.txt` returns `written through a device mount`.
+
+## F-637 — the log directory has to be one that can be created
+
+`repair --logfile /dev/disk6s1` with no flags answered `i/o error: Operation not permitted`, because
+the journal defaulted to `{path}.ferrite-wal` = `/dev/disk6s1.ferrite-wal`, a directory inside `/dev`.
+`--wal /tmp/waldev` worked, which is how the defect was cornered. An image keeps its journal beside it
+(that is what makes deleting the image delete the journal), `--wal` still wins, and a `/dev/*` path now
+defaults to `~/Library/Caches/ferrite/wal/<device>`.
+
+Verification: `t_636_a_destroyed_journal_can_be_replaced_and_only_then` (core_verify: refuses the
+0xFF log, refuses a log with structure naming the offset, resets, writes, verifies deep clean),
+`t_637_a_device_gets_a_log_directory_it_can_create` (cli unit test).

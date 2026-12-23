@@ -2194,3 +2194,138 @@ fn t_228_a_stale_key_is_reported_and_rebuilt() {
     );
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
+
+/// T-636 (F-636): a journal an outside program destroyed can be replaced, and only then.
+///
+/// Measured on this Mac: `diskutil image attach` writes exactly `0xFF` over a Ferrite volume's whole
+/// `$LogFile` extent — macOS does it on purpose, so Windows is forced to replay and repair. The
+/// volume then refuses read-write here as well, correctly, and until now the only way back was a
+/// Windows machine. The reset is narrow: the volume must verify clean without its journal, the log's
+/// bytes must all be the same one byte, and what is written back is exactly what `mkfs` writes.
+#[test]
+fn t_636_a_destroyed_journal_can_be_replaced_and_only_then() {
+    use ferrite_core::journal;
+    use ferrite_core::repair;
+    use ferrite_core::txn::Wal;
+
+    let clean = image();
+
+    // Where `$LogFile`'s clusters are, found through the engine rather than assumed.
+    let (log_at, log_len) = {
+        let vol = open(&clean);
+        let rec = vol.record(2).expect("$LogFile");
+        let attr = rec.attr(0x80).expect("attr").expect("$DATA");
+        let ferrite_core::attr::Value::NonResident(nr) = &attr.value else {
+            panic!("$LogFile must be non-resident");
+        };
+        let cs = vol.cluster_size() as u64;
+        let first = nr.runs.first().expect("a run").lcn.expect("a real cluster");
+        assert_eq!(nr.runs.len(), 1, "a fresh volume keeps its log in one run");
+        (first * cs, nr.data_size)
+    };
+
+    let wal = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-log-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Arc::new(Wal::open(&dir).expect("wal"))
+    };
+    let past_the_log = || ferrite_core::volume::WritePolicy {
+        allow_busy_logfile: true,
+        ..Default::default()
+    };
+
+    // What macOS leaves behind: the whole extent one repeated byte.
+    let clobbered = |fill: u8| {
+        let mut bytes = clean.clone();
+        for b in &mut bytes[log_at as usize..(log_at + log_len) as usize] {
+            *b = fill;
+        }
+        bytes
+    };
+
+    // 1. Such a volume refuses read-write, and says which of its parts is the problem.
+    let dead = clobbered(0xFF);
+    let refusal = Volume::open_rw(Arc::new(MemDevice::new(dead.clone())), wal("refuse"))
+        .err()
+        .expect("a destroyed journal must refuse a writable open");
+    assert!(
+        refusal.to_string().contains("LogFile"),
+        "the refusal names the journal: {refusal}"
+    );
+    let findings = verify::verify_device(Arc::new(MemDevice::new(dead.clone())));
+    assert!(
+        findings.iter().any(|f| f.code == verify::JOURNAL_BUSY),
+        "and the verifier says the same: {findings:?}"
+    );
+
+    // 2. A log that still has structure is somebody's records: refused, and the byte is named.
+    let mut mixed = dead.clone();
+    mixed[log_at as usize + 40] = 0x00;
+    let vol = Volume::open_rw_with_policy(
+        Arc::new(MemDevice::new(mixed)),
+        wal("mixed"),
+        past_the_log(),
+    )
+    .expect("open past the log");
+    let report = repair::reset_logfile(&vol).expect("repair runs");
+    assert!(
+        report
+            .refused
+            .as_deref()
+            .is_some_and(|r| r.contains("not the")),
+        "a partly destroyed log is refused: {:?}",
+        report.refused
+    );
+    assert_eq!(report.bytes, 0, "and nothing was written");
+    drop(vol);
+
+    // 3. The real thing: replace it, then the volume is writable again, and it verifies clean.
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemDevice::new(dead.clone()));
+    let vol =
+        Volume::open_rw_with_policy(dev.clone(), wal("reset"), past_the_log()).expect("open past");
+    let report = repair::reset_logfile(&vol).expect("repair runs");
+    assert_eq!(report.refused, None, "the reset was allowed");
+    assert_eq!(
+        report.was_filled_with,
+        Some(0xFF),
+        "it says what it replaced"
+    );
+    assert_eq!(report.bytes, log_len, "the whole stream, not a prefix");
+    assert!(
+        report.findings_after.is_empty(),
+        "{:?}",
+        report.findings_after
+    );
+    assert_eq!(
+        vol.info().expect("info").journal,
+        journal::State::Empty,
+        "and the volume now has the clean log mkfs writes"
+    );
+    vol.close_clean().expect("clean unmount");
+
+    // A fresh handle — with the default policy, the one that refused in step 1 — can write.
+    let vol = Volume::open_rw(dev.clone(), wal("after")).expect("writable again");
+    vol.create_file(
+        "/",
+        "after-reset.txt",
+        b"written after the journal was replaced",
+    )
+    .expect("write");
+    vol.close_clean().expect("clean unmount");
+    let vol = Volume::open(dev.clone()).expect("reopen");
+    assert_eq!(
+        vol.read_file("/after-reset.txt").expect("read"),
+        b"written after the journal was replaced"
+    );
+    assert!(
+        verify::verify_deep(&vol).is_empty(),
+        "and it still verifies clean"
+    );
+}

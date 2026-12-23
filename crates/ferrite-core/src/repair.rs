@@ -612,3 +612,127 @@ fn mentions(f: &verify::Finding, dir: u64) -> bool {
         .and_then(|n| n.parse::<u64>().ok())
         .is_some_and(|n| n == dir)
 }
+
+/// What a journal reset did, or why it declined.
+#[derive(Debug, Clone, Default)]
+pub struct LogReset {
+    pub refused: Option<String>,
+    /// Bytes of the log stream rewritten.
+    pub bytes: u64,
+    /// The byte the old log was full of, when there was one to replace.
+    pub was_filled_with: Option<u8>,
+    pub findings_before: usize,
+    /// Findings that survived the reset (should be empty; non-empty is a bug).
+    pub findings_after: Vec<String>,
+}
+
+/// Put a clean `$LogFile` on a volume whose log an outside program destroyed (F-636).
+///
+/// macOS does this deliberately: attaching a disk image, or letting Apple's own NTFS driver touch a
+/// disk, fills the `$LogFile` extent with `0xFF` so Windows is forced to replay and repair. Measured
+/// on a Ferrite volume that was clean as a file: `diskutil image attach` wrote exactly 262144 bytes
+/// of `0xFF` over the log's clusters, first bytes `RSTR` → `0xFF`. The volume then refuses
+/// read-write here too, correctly — `0xFF` is not a log — and the only way back was a Windows
+/// machine.
+///
+/// The reset is narrow enough to be safe, and refuses everything else:
+///
+/// * the volume must verify clean deeply *without* the log (nothing to replay, nothing to lose);
+/// * the log's bytes must be **one repeated byte** — every byte equal. A destroyed log and a zeroed
+///   log both mean "no log at all"; anything with structure is somebody's records and is refused;
+/// * what replaces it is exactly what `mkfs` writes: two `RSTR` pages, one `NTFS` client, LSNs zero.
+///
+/// The volume is left clean, in one transaction, and the result is verified again.
+pub fn reset_logfile(vol: &Volume) -> Result<LogReset> {
+    let findings = verify::verify_deep(vol);
+    let mut report = LogReset {
+        findings_before: findings.len(),
+        ..LogReset::default()
+    };
+
+    // The one finding that is ours to fix: the log itself. Anything else means the volume needs
+    // more than a new journal, and replacing the log would hide the reason it was unreadable.
+    if let Some(blocking) = findings.iter().find(|f| f.code != verify::JOURNAL_BUSY) {
+        report.refused = Some(format!(
+            "refusing to reset the journal: the volume has a finding in {} layer ({:#06x} {}), \
+             and a journal is only replaceable on a volume that does not need one",
+            blocking.class.as_str(),
+            blocking.code,
+            blocking.detail
+        ));
+        return Ok(report);
+    }
+
+    let rec = vol.record(2)?;
+    let Some(attr) = rec.attr(crate::attr::ATTR_DATA)? else {
+        report.refused = Some("refusing to reset the journal: $LogFile has no $DATA".to_string());
+        return Ok(report);
+    };
+    let Value::NonResident(nr) = &attr.value else {
+        report.refused = Some(
+            "refusing to reset the journal: $LogFile is resident, which is not a journal"
+                .to_string(),
+        );
+        return Ok(report);
+    };
+    let size = nr.data_size;
+    let runs = nr.runs.clone();
+    if size < 2 * crate::journal::PAGE as u64 {
+        report.refused = Some(format!(
+            "refusing to reset the journal: it is {size} bytes, smaller than two restart pages"
+        ));
+        return Ok(report);
+    }
+
+    // Read the whole stream and require a single repeated byte. A partially destroyed log keeps
+    // somebody's records and is not ours to throw away.
+    let extent = vol.attr_bytes(&attr)?;
+    let first = extent[0];
+    if let Some(at) = extent.iter().position(|b| *b != first) {
+        report.refused = Some(format!(
+            "refusing to reset the journal: byte {:#x} of it is {:#04x}, not the {:#04x} the rest is \
+             — that is a log with content, not a destroyed one",
+            at, extent[at], first
+        ));
+        return Ok(report);
+    }
+    if crate::journal::state(&extent) == crate::journal::State::Empty {
+        report.refused =
+            Some("refusing to reset the journal: it already is a clean log".to_string());
+        return Ok(report);
+    }
+
+    let fresh = crate::journal::build(size, vol.sector_size());
+    let cs = vol.cluster_size() as u64;
+    let mut victim: Vec<u8> = Vec::with_capacity(extent.len());
+    victim.extend_from_slice(&fresh);
+    victim.resize(extent.len().max(fresh.len()), 0);
+
+    let mut txn = vol.txn()?;
+    // Cluster at a time, so the mapping is the same one the reader proved.
+    for run in &runs {
+        let Some(lcn) = run.lcn else { continue };
+        for i in 0..run.length {
+            let start = ((run.vcn + i) * cs) as usize;
+            if start >= victim.len() {
+                break;
+            }
+            let end = (start + cs as usize).min(victim.len());
+            let mut cluster = vec![0u8; cs as usize];
+            cluster[..end - start].copy_from_slice(&victim[start..end]);
+            txn.write((lcn + i) * cs, &cluster)?;
+        }
+    }
+    txn.commit()?;
+    // A log we replaced is a volume we now believe: the mark Windows would have cleared.
+    vol.set_dirty(false)?;
+
+    report.bytes = size;
+    report.was_filled_with = Some(first);
+    for f in verify::verify_deep(vol) {
+        report
+            .findings_after
+            .push(format!("{:#06x} {}", f.code, f.detail));
+    }
+    Ok(report)
+}

@@ -183,13 +183,32 @@ fn open_device(path: &str, writable: bool) -> ferrite_core::Result<FileDevice> {
     }
 }
 
-/// The `--wal DIR` argument, defaulted next to the image.
+/// The `--wal DIR` argument, defaulted beside the image — or, for a raw device, somewhere it can
+/// actually be created (F-637).
+///
+/// An image's journal belongs next to the image: that is what makes deleting the image delete the
+/// journal with it, and what keeps two copies of one volume apart. A device has no such place.
+/// `/dev/disk4s1.ferrite-wal` is a directory inside `/dev`, which only root may write — measured:
+/// `repair --logfile /dev/disk6s1` answered `i/o error: Operation not permitted` until `--wal` was
+/// given. The per-user cache is the honest alternative: the log is a crash journal for *this* user's
+/// session, and it is created fresh on demand.
 fn wal_dir_for(args: &[String], path: &str) -> String {
-    args.iter()
+    if let Some(dir) = args
+        .iter()
         .position(|a| a == "--wal")
         .and_then(|i| args.get(i + 1))
-        .cloned()
-        .unwrap_or_else(|| format!("{path}.ferrite-wal"))
+    {
+        return dir.clone();
+    }
+    if let Some(device) = path.strip_prefix("/dev/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let name: String = device
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        return format!("{home}/Library/Caches/ferrite/wal/{name}");
+    }
+    format!("{path}.ferrite-wal")
 }
 
 /// `ferrite serve` — hold a volume open and speak NFSv3 to whoever mounts it.
@@ -527,7 +546,7 @@ fn usage() -> u8 {
   ferrite ls <image> [path] [-R|--recursive] [--depth N] [-l|--long] [--json]
   ferrite cat <image> <path> [--json]
   ferrite verify <image> [--deep] [--json]
-  ferrite repair <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror] [--json]
+  ferrite repair <image> [--wal DIR] [--all | --index | --mft-bitmap | --mirror | --logfile] [--json]
   ferrite rollback <image> [--wal DIR] [--json]
   ferrite image create <out> [--size BYTES] [--cluster BYTES] [--label NAME] [--from DIR] [--json]
   ferrite export <image> <dest> [--json]
@@ -821,12 +840,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let Some(path) = positional.get(1) else {
                 return Ok(usage());
             };
-            let wal_dir = args
-                .iter()
-                .position(|a| a == "--wal")
-                .and_then(|i| args.get(i + 1))
-                .cloned()
-                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let wal_dir = wal_dir_for(args, path);
             let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open_read_write(path)?);
             let ckpt = ferrite_core::checkpoint::Checkpoint::open(
                 std::path::Path::new(&wal_dir).join("checkpoint"),
@@ -927,15 +941,25 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let Some(path) = positional.get(1) else {
                 return Ok(usage());
             };
-            let wal_dir = args
-                .iter()
-                .position(|a| a == "--wal")
-                .and_then(|i| args.get(i + 1))
-                .cloned()
-                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let wal_dir = wal_dir_for(args, path);
             let dev: Arc<dyn BlockDevice> = Arc::new(open_rw_device(path)?);
             let wal = Arc::new(ferrite_core::txn::Wal::open(&wal_dir)?);
-            let vol = Volume::open_rw(dev.clone(), wal)?;
+            // `--logfile` is the one repair that has to get *past* the log to fix it: the volume it
+            // is asked about is exactly the one every other open refuses (F-636). Nothing else is
+            // relaxed — a dirty volume or a hibernated one still refuses, because a new journal is
+            // not a licence to ignore what the dirty bit means.
+            let vol = if args.iter().any(|a| a == "--logfile") {
+                Volume::open_rw_with_policy(
+                    dev.clone(),
+                    wal,
+                    ferrite_core::volume::WritePolicy {
+                        allow_busy_logfile: true,
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                Volume::open_rw(dev.clone(), wal)?
+            };
 
             // `repair --index` rebuilds directory indexes from their records; plain `repair`
             // reconciles `$Bitmap`. Two narrow scopes, never one "fix everything" (F-215 / F-406).
@@ -972,6 +996,52 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                         println!("{path}: rebuilt the index of record {dir} ({keys} keys)");
                     }
                     println!("{path}: {} index(es) rebuilt", report.rebuilt.len());
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_OK);
+            }
+
+            // `repair --logfile` puts a clean journal on a volume whose log an outside program
+            // destroyed — macOS does exactly that on purpose (F-636).
+            if args.iter().any(|a| a == "--logfile") {
+                let report = ferrite_core::repair::reset_logfile(&vol)?;
+                if let Some(reason) = &report.refused {
+                    if json {
+                        println!(
+                            "{{\"schema\":{},\"command\":\"repair\",\"repaired\":false,\"reason\":{},\"bytes\":0}}",
+                            JSON_SCHEMA,
+                            json_string(reason)
+                        );
+                    } else {
+                        println!("{path}: {reason}");
+                    }
+                    vol.close_clean()?;
+                    return Ok(EXIT_REFUSED);
+                }
+                if json {
+                    println!(
+                        "{{\"schema\":{},\"command\":\"repair\",\"repaired\":true,\"logfile_bytes\":{},\"was_filled_with\":{},\"left\":{}}}",
+                        JSON_SCHEMA,
+                        report.bytes,
+                        report
+                            .was_filled_with
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "null".into()),
+                        report.findings_after.len()
+                    );
+                } else {
+                    println!(
+                        "{path}: $LogFile rewritten ({} bytes; the old one was {:#04x} throughout)",
+                        report.bytes,
+                        report.was_filled_with.unwrap_or(0)
+                    );
+                    if report.findings_after.is_empty() {
+                        println!("{path}: volume verifies clean; it can be written to again");
+                    } else {
+                        for f in &report.findings_after {
+                            println!("{path}: still found: {f}");
+                        }
+                    }
                 }
                 vol.close_clean()?;
                 return Ok(EXIT_OK);
@@ -1484,12 +1554,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let Some(path) = positional.get(1) else {
                 return Ok(usage());
             };
-            let wal_dir = args
-                .iter()
-                .position(|a| a == "--wal")
-                .and_then(|i| args.get(i + 1))
-                .cloned()
-                .unwrap_or_else(|| format!("{path}.ferrite-wal"));
+            let wal_dir = wal_dir_for(args, path);
             let out = args
                 .iter()
                 .position(|a| a == "-o" || a == "--out")
@@ -1795,3 +1860,41 @@ fn json_string(s: &str) -> String {
 
 #[allow(dead_code)]
 fn unused(_: &Node) {}
+
+#[cfg(test)]
+mod wal_dir_tests {
+    use super::wal_dir_for;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// T-637 (F-637): an image's log sits beside it; a device's log does not go into `/dev`.
+    #[test]
+    fn t_637_a_device_gets_a_log_directory_it_can_create() {
+        assert_eq!(
+            wal_dir_for(&args(&[]), "/tmp/work.img"),
+            "/tmp/work.img.ferrite-wal",
+            "beside the image, so deleting the image deletes the journal"
+        );
+        assert_eq!(
+            wal_dir_for(&args(&["--wal", "/tmp/mine"]), "/dev/disk4s1"),
+            "/tmp/mine",
+            "an explicit directory always wins"
+        );
+        let device = wal_dir_for(&args(&[]), "/dev/disk4s1");
+        assert!(
+            !device.starts_with("/dev/"),
+            "a log directory inside /dev cannot be created without root: {device}"
+        );
+        assert!(
+            device.ends_with("/Library/Caches/ferrite/wal/disk4s1"),
+            "the per-user cache, named after the device: {device}"
+        );
+        assert_ne!(
+            wal_dir_for(&args(&[]), "/dev/disk4"),
+            device,
+            "two device nodes do not share one journal"
+        );
+    }
+}
