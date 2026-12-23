@@ -229,3 +229,33 @@ afterwards, and asserts that `RSTR` reads back from the device at offset 684 032
 mount — so the test measures the engine on a block device, not `diskutil`'s opinion of the image.
 The same `0xFF` shows up when a sparse image is attached: this is the reason a bare image is never
 the source of truth for a device test.
+
+## The device path, witnessed from outside
+
+Everything above was witnessed on an *image file*. The claim that matters for the product is the
+device path — a volume opened at `/dev/diskN`, mounted read-write, written through the mount, and then
+read by a driver that shares no code with ours.
+
+Done on 2026-12-23, on a 32 MiB volume wrapped in an MBR image and attached (`/dev/disk6s1`):
+
+1. `diskutil image attach` had filled the whole 262 144-byte `$LogFile` with `0xFF`, so the first
+   read-write mount refused. `ferrite repair /dev/disk6s1 --logfile` rebuilt the stream (F-636);
+   `info` then said `$LogFile: 262144 bytes (empty)`.
+2. `ferrite mount /dev/disk6s1 --at /tmp/mntD --mode rw`, then `newfile.txt` and `folder/deep.txt`
+   written through the mount point, and `notes.txt` read back as `hello dev`.
+3. `ferrite unmount /tmp/mntD`, then `verify --deep` → `clean (deep)`.
+4. The partition's bytes were copied off the device with `dd` and handed to The Sleuth Kit on a
+   different machine (`python3 scripts/witness-tsk.py dev-after.img`), which shares no code with
+   Ferrite at all.
+
+```
+opened: ftype=1(NTFS) block=4096 blocks=8192 root=5
+//newfile.txt f(31)
+//folder d(152)
+/folder/deep.txt f(7)
+/newfile.txt: b'written through a device mount\n'
+```
+
+The file TSK reads is the file written through a mount on a block device. Every layer that could
+have lied on its own — the writer, the journal, the NFS server, our verifier — was skipped, and the
+bytes still agree.

@@ -1656,3 +1656,5 @@ defaults to `~/Library/Caches/ferrite/wal/<device>`.
 Verification: `t_636_a_destroyed_journal_can_be_replaced_and_only_then` (core_verify: refuses the
 0xFF log, refuses a log with structure naming the offset, resets, writes, verifies deep clean),
 `t_637_a_device_gets_a_log_directory_it_can_create` (cli unit test).
+
+Also done, and recorded in `docs/witness.md`: the device path itself was witnessed from outside. A 32 MiB volume on `/dev/disk6s1` was repaired, mounted read-write, written through the mount point, unmounted and verified clean; the partition bytes were then copied off the device and handed to The Sleuth Kit on another machine, which listed `newfile.txt` (31 bytes) and `folder/deep.txt` and read the exact bytes written (`written through a device mount`). Every layer that could have lied on its own — writer, journal, NFS server, our own verifier — was out of the loop.
