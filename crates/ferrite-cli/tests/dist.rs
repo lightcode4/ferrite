@@ -62,7 +62,7 @@ fn t_116_dist_is_an_honest_archive() {
     let zip = zips.pop().expect("the archive");
     let name = zip.file_stem().expect("stem").to_string_lossy().to_string();
     assert!(
-        name.starts_with("Ferrite-") && name.contains("macos-arm64"),
+        name.starts_with("Ferrite-") && name.contains("macos-universal"),
         "the archive is named for what it is: {name}"
     );
     let side = out.join(format!("{name}.zip.sha256"));
@@ -109,6 +109,23 @@ fn t_116_dist_is_an_honest_archive() {
     assert!(
         listing.trim().is_empty(),
         "the archive carries AppleDouble files: {listing}"
+    );
+
+    // Both architectures, in the same file (F-626): an arm64-only archive does not start on the
+    // Intel Macs that have the most NTFS drives attached.
+    let (_, said) = run(&stage, "lipo", &["-info", "ferrite"]);
+    assert!(
+        said.contains("x86_64") && said.contains("arm64"),
+        "the shipped binary is not universal: {said}"
+    );
+    let (_, said) = run(
+        &stage,
+        "lipo",
+        &["-info", "Ferrite.app/Contents/MacOS/Ferrite"],
+    );
+    assert!(
+        said.contains("x86_64") && said.contains("arm64"),
+        "the shipped app is not universal: {said}"
     );
 
     // The CLI works without a toolchain beside it.

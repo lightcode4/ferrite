@@ -23,7 +23,7 @@ done
 
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
 [ -n "$VERSION" ] || { echo "dmg: no version in Cargo.toml" >&2; exit 1; }
-ARCH=arm64
+ARCH=universal
 NAME="Ferrite-$VERSION-macos-$ARCH"
 DMG="$OUT/$NAME.dmg"
 STAGE="$OUT/dmg-stage"

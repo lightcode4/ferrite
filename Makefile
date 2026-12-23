@@ -118,17 +118,26 @@ appcheck:
 		-o target/appcheck/appcheck
 	target/appcheck/appcheck
 
+# Universal on purpose (F-626): the Intel Macs are the ones with the most NTFS drives plugged in,
+# and an arm64-only download simply does not start there. Both slices are built here and joined with
+# `lipo`, because `swiftc` emits one architecture per invocation.
 app:
 	rm -rf $(APP)
-	mkdir -p $(APP)/Contents/MacOS
+	mkdir -p $(APP)/Contents/MacOS target/app-slices
 	$(SWIFTC) -target arm64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
 		-module-name Ferrite -parse-as-library -emit-executable \
-		apps/Ferrite/Sources/*.swift -o $(APP)/Contents/MacOS/Ferrite
+		apps/Ferrite/Sources/*.swift -o target/app-slices/Ferrite-arm64
+	$(SWIFTC) -target x86_64-apple-macos$(MACOS_MIN) -sdk "$(SDK)" -swift-version 5 \
+		-module-name Ferrite -parse-as-library -emit-executable \
+		apps/Ferrite/Sources/*.swift -o target/app-slices/Ferrite-x86_64
+	lipo -create target/app-slices/Ferrite-arm64 target/app-slices/Ferrite-x86_64 \
+		-output $(APP)/Contents/MacOS/Ferrite
 	cp apps/Ferrite/Resources/Info.plist $(APP)/Contents/Info.plist
 	plutil -lint $(APP)/Contents/Info.plist
 	codesign --force --sign - --timestamp=none $(APP)
 	codesign --verify --strict $(APP)
-	@echo "app: $(APP) built and signed (ad-hoc; notarisation needs a Developer ID, F-602)"
+	lipo -info $(APP)/Contents/MacOS/Ferrite | grep -q "x86_64 arm64"
+	@echo "app: $(APP) built and signed (ad-hoc, universal; notarisation needs a Developer ID, F-602)"
 
 # The privileged helper's policy (F-111): pure functions, so the whole least-privilege argument is
 # checkable without root, XPC or a signature. Installing the daemon itself is F-604.

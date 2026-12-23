@@ -1359,3 +1359,19 @@ without build-time growth room, `verify_deep` empty, all 400 there after a remou
 
 Lesson worth keeping: the engine tests that passed were the ones with generous fixtures. A directory
 sized by `mkfs` is not a directory made by the code path a user's copy actually takes.
+
+## F-626 — both architectures, in one download
+
+`file target/app/Ferrite.app/Contents/MacOS/Ferrite` said `Mach-O 64-bit executable arm64`, and so did
+the shipped `ferrite`. Intel Macs — the ones most likely to have a Windows drive plugged in — could not
+start it at all. `swiftc` emits one architecture per invocation, so `make app` now builds two
+executables and `lipo -create`s them, asserting `lipo -info` names `x86_64 arm64` before signing;
+`dist.sh` builds `ferrite-cli` for `x86_64-apple-darwin` beside the host build and lipos the staged
+binary, refusing to produce an archive that is thin. Archive and image are named `macos-universal`.
+
+The FSKit extension stays arm64 and dormant (F-124's reason: it cannot load with an ad-hoc identity),
+so it is documented rather than disguised.
+
+Verification: `make dist` and `make dmg` produce `Ferrite-0.1.5-macos-universal.{zip,dmg}`;
+`make distcheck` green (both binaries report both architectures); `make appcheck` green;
+spec-lint 110/110.
