@@ -16,6 +16,10 @@ import Foundation
 public struct VolumeRecord: Equatable {
     /// The device (`/dev/disk4s1`) — stable while attached, and what eject needs.
     public var device: String
+    /// What identifies this row. Not the device: every loopback NFS export on this machine is
+    /// `127.0.0.1:/export`, so keying rows by device collapsed three mounted volumes into one — the
+    /// window showed one and hid two (F-630).
+    public var id: String { mountPoint }
     /// The last path component of the mount point, which is what a person calls the volume.
     public var name: String
     public var mountPoint: String
@@ -208,17 +212,22 @@ public final class VolumeModel {
     /// The mode the *next* mount of this volume will use. Defaults to read-write: that is what a
     /// user asks for when they install an NTFS driver, and the engine refuses (F-107) when it is
     /// unsafe, so the default is safe to be optimistic about.
-    public func nextMountMode(for record: VolumeRecord) -> NextMountMode {
-        nextMountMode(forDevice: record.device)
-    }
-
     /// Remember the mode for the next mount. The current mount is untouched — changing it would
     /// mean unmounting under whatever is copying a file.
     public func setNextMountMode(_ mode: NextMountMode, for record: VolumeRecord) {
-        setNextMountMode(mode, forDevice: record.device)
+        prefs.set(mode.rawValue, forKey: Self.nextModePrefix + record.id)
     }
 
     /// True when the current mount already matches what the user asked for next time.
+    /// The mode asked for next time, for a mounted volume. Keyed by mount point rather than device
+    /// for the same reason the rows are (F-630).
+    public func nextMountMode(for record: VolumeRecord) -> NextMountMode {
+        guard let raw = prefs.string(forKey: Self.nextModePrefix + record.id),
+            let mode = NextMountMode(rawValue: raw)
+        else { return .readWrite }
+        return mode
+    }
+
     public func modeIsApplied(for record: VolumeRecord) -> Bool {
         switch nextMountMode(for: record) {
         case .readOnly: record.readOnly
@@ -232,7 +241,7 @@ public final class VolumeModel {
         actionError = ""
         do {
             try source.eject(record: record)
-            volumes.removeAll { $0.device == record.device }
+            volumes.removeAll { $0.id == record.id }
         } catch {
             actionError = "Could not eject \(record.name): \(error)"
         }
@@ -259,11 +268,34 @@ public final class VolumeModel {
         return "Ferrite \(name) (\(number))"
     }
 
-    /// "12.4 GB of 465 GB free", or an admission when the filesystem did not answer. "0 B of 0 B
+    /// "12.4 GB free of 465 GB", or an admission when the filesystem did not answer. "0 B of 0 B
     /// free" is the failure mode to avoid: it is a number, and it is wrong.
+    ///
+    /// The word order changed after looking at the window: "1.1 GB of 1.1 GB free" reads as *total*
+    /// until the last word, and on a nearly empty fixture volume the two numbers are identical, so the
+    /// line said nothing at all (F-630).
     public static func capacityLabel(_ record: VolumeRecord) -> String {
         guard record.capacityBytes > 0 else { return "capacity unavailable" }
-        return "\(bytes(record.freeBytes)) of \(bytes(record.capacityBytes)) free"
+        return "\(bytes(record.freeBytes)) free of \(bytes(record.capacityBytes))"
+    }
+
+    /// The menu-bar glyph, which is the whole product while the panel is closed. Three states, in the
+    /// order a person cares about them: something is mounted read-write; something NTFS is attached
+    /// and *not* mounted (the "plugged in my Windows disk" case, which used to look identical to no
+    /// disk at all); nothing to do.
+    public static func menuBarSymbol(readWriteMounted: Bool, unmountedNTFS: Bool) -> String {
+        if readWriteMounted { return "externaldrive.fill" }
+        if unmountedNTFS { return "externaldrive.badge.plus" }
+        return "externaldrive"
+    }
+
+    /// What the menu bar has to be told, computed once so the app and the test cannot disagree about
+    /// which state wins.
+    public static func menuBarSymbol(volumes: [VolumeRecord], available: [AttachedDisk]) -> String {
+        menuBarSymbol(
+            readWriteMounted: volumes.contains { !$0.readOnly },
+            unmountedNTFS: !available.isEmpty
+        )
     }
 
     public static func bytes(_ value: UInt64) -> String {
@@ -305,9 +337,15 @@ public final class MountTableSource: VolumeSource {
     public func eject(record: VolumeRecord) throws {
         // `diskutil eject` is the only supported way to ask for an unmount that also releases the
         // device; a plain `umount` leaves the disk attached and the FSKit session alive.
+        //
+        // Except for the loopback export, whose "device" is `127.0.0.1:/export` and not a disk at
+        // all: `diskutil eject` answers "not a whole disk", so that row could never be removed
+        // (F-630). A volume with no device behind it is unmounted at its mount point.
+        let realDevice = record.device.hasPrefix("/dev/")
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["eject", record.device]
+        process.executableURL = URL(
+            fileURLWithPath: realDevice ? "/usr/sbin/diskutil" : "/sbin/umount")
+        process.arguments = realDevice ? ["eject", record.device] : [record.mountPoint]
         let pipe = Pipe()
         process.standardError = pipe
         process.standardOutput = pipe

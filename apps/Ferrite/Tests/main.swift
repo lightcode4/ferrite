@@ -21,8 +21,10 @@ final class FakeSource: VolumeSource {
 
     func eject(record: VolumeRecord) throws {
         if let ejectError { throw ejectError }
-        ejected.append(record.device)
-        records.removeAll { $0.device == record.device }
+        // By row, not by device: three loopback volumes share `127.0.0.1:/export`, so a fake that
+        // removed by device would have hidden the bug it exists to catch (F-630).
+        ejected.append(record.id)
+        records.removeAll { $0.id == record.id }
     }
 }
 
@@ -125,7 +127,7 @@ func t_110_volume_model_reflects_and_persists() {
     // Eject: success removes the row, failure keeps it and says why.
     model.eject(model.volumes[0])
     check(model.volumes.count == 1, "ejecting removes the row")
-    check(source.ejected == ["/dev/disk5s2"], "eject went to the right device")
+    check(source.ejected == ["/Volumes/Photos"], "eject went to the right row")
     check(model.lastError.isEmpty, "a successful eject reports nothing")
 
     source.ejectError = EjectFailure()
@@ -146,8 +148,8 @@ func t_110_volume_model_reflects_and_persists() {
     check(VolumeModel.bytes(999) == "999 B", "bytes under a thousand print as bytes")
     check(VolumeModel.bytes(1_500_000) == "1.5 MB", "bytes scale at a thousand")
     check(
-        VolumeModel.capacityLabel(record("/dev/disk6", "X", readOnly: false)) == "250.0 GB of 500.0 GB free",
-        "the capacity line reads as one sentence"
+        VolumeModel.capacityLabel(record("/dev/disk6", "X", readOnly: false)) == "250.0 GB free of 500.0 GB",
+        "the capacity line reads as one sentence, with the number that matters first"
     )
 
 }
@@ -333,8 +335,87 @@ let blindModel = VolumeModel(source: FakeSource(), prefs: MemoryStore(), catalog
 blindModel.refresh()
 check(blindModel.visibleError.contains("attached disks"), "an unreadable disk list is admitted")
 
-t_110_volume_model_reflects_and_persists()
+
+// MARK: - the menu bar, and the sentence under the rows
+
+/// F-630. What the window and the menu bar say was checked in the running app, not in the source: a
+/// capacity line whose two numbers can be identical, a menu-bar glyph that could not tell "a Windows
+/// disk is attached" from "nothing is attached", and an action with no result line.
+func t_630_the_menu_bar_and_the_capacity_line_say_which_state_this_is() {
+    let readOnly = record("/dev/disk6", "Work", readOnly: true)
+
+    // 1. The glyph. Read-write wins over an unattached disk, because what is mounted is more urgent
+    //    than what could be; an attached-but-unmounted NTFS disk is not the same picture as nothing.
+    check(
+        VolumeModel.menuBarSymbol(readWriteMounted: true, unmountedNTFS: true) == "externaldrive.fill",
+        "a writable mount is the loudest state"
+    )
+    check(
+        VolumeModel.menuBarSymbol(readWriteMounted: false, unmountedNTFS: true) == "externaldrive.badge.plus",
+        "an attached, unmounted NTFS disk has to be visible in the menu bar"
+    )
+    check(
+        VolumeModel.menuBarSymbol(readWriteMounted: false, unmountedNTFS: false) == "externaldrive",
+        "nothing to do is a plain drive"
+    )
+    // …and the two-argument form agrees with the one that takes the lists, so the app cannot pick a
+    // different state than the test did.
+    check(
+        VolumeModel.menuBarSymbol(volumes: [readOnly], available: []) == "externaldrive",
+        "a read-only mount alone is not a filled drive"
+    )
+    check(
+        VolumeModel.menuBarSymbol(
+            volumes: [readOnly],
+            available: [AttachedDisk(device: "/dev/disk9s1", name: "STICK", sizeBytes: 1)]
+        ) == "externaldrive.badge.plus",
+        "a read-only mount beside an unmounted disk still shows the disk"
+    )
+
+    // 2. The capacity sentence puts the number that changes first. "1.1 GB of 1.1 GB free" is what a
+    //    fresh fixture volume printed, and it reads as a total until the last word.
+    let fresh = record("/dev/disk7", "Fresh", readOnly: false, capacity: 1_100_000_000, free: 1_100_000_000)
+    check(
+        VolumeModel.capacityLabel(fresh) == "1.1 GB free of 1.1 GB",
+        "the free number comes first, so an empty volume does not read as a total"
+    )
+    check(
+        VolumeModel.capacityLabel(fresh).hasPrefix("1.1 GB free"),
+        "the first clause is the free space"
+    )
+
+    // 3. Three volumes can share one device string — every loopback NFS export is
+    //    `127.0.0.1:/export` — and the window keyed its rows by device, so it drew one row and hid
+    //    the rest. Identity is the mount point; ejecting one leaves the others.
+    func loopback(_ point: String) -> VolumeRecord {
+        VolumeRecord(
+            device: "127.0.0.1:/export", name: (point as NSString).lastPathComponent,
+            mountPoint: point, readOnly: false, capacityBytes: 1_000_000, freeBytes: 500_000,
+            statusReason: "Mounted read-write; changes go through the journal")
+    }
+    let three = [loopback("/tmp/a"), loopback("/tmp/b"), loopback("/tmp/c")]
+    check(Set(three.map(\.id)).count == 3, "three volumes on one device are three rows, not one")
+
+    let shared = FakeSource(records: three)
+    let sharedModel = VolumeModel(source: shared, prefs: MemoryStore(), catalog: FakeCatalog())
+    sharedModel.refresh()
+    check(sharedModel.volumes.count == 3, "all three rows survive the refresh")
+    sharedModel.eject(three[1])
+    check(shared.ejected == ["/tmp/b"], "eject asks about the row it was given")
+    check(sharedModel.volumes.count == 2, "ejecting one of three leaves two")
+    check(!sharedModel.volumes.contains { $0.mountPoint == "/tmp/b" }, "the ejected row is gone")
+
+    // The next-mount preference is per volume too, so setting one does not set its neighbours.
+    sharedModel.setNextMountMode(.readOnly, for: sharedModel.volumes[0])
+    check(
+        sharedModel.nextMountMode(for: sharedModel.volumes[0]) == .readOnly
+            && sharedModel.nextMountMode(for: sharedModel.volumes[1]) == .readWrite,
+        "a mode set on one loopback volume does not leak to the next"
+    )
+}
+
 t_115_the_window_says_only_what_is_true()
+t_630_the_menu_bar_and_the_capacity_line_say_which_state_this_is()
 
 if failures == 0 {
     print("appcheck: all checks passed")

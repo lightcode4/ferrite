@@ -25,9 +25,10 @@ struct FerriteApp: App {
         MenuBarExtra {
             VolumeList(state: state, compact: true)
         } label: {
-            // The icon carries the state: a filled drive means at least one volume is writable,
-            // so the menu bar answers "am I read-only?" without opening anything.
-            Label("Ferrite", systemImage: state.volumes.contains { !$0.readOnly } ? "externaldrive.fill" : "externaldrive")
+            // The icon carries the state, in the order a person cares about it: a filled drive means
+            // at least one volume is writable; a badge-plus means an NTFS disk is attached and waiting
+            // to be mounted, which used to look exactly like having no disk at all (F-630).
+            Label("Ferrite", systemImage: state.menuBarSymbol)
         }
         .menuBarExtraStyle(.window)
 
@@ -35,7 +36,7 @@ struct FerriteApp: App {
             VolumeList(state: state, compact: false)
                 .frame(minWidth: 520, minHeight: 280)
         }
-        .defaultSize(width: 620, height: 360)
+        .defaultSize(width: 620, height: 430)
         // A menu-bar app with `LSUIElement` has no Dock icon and no window on launch, so a first
         // run looks like nothing happened. Present the window once; after that macOS restores
         // whatever the user left open.
@@ -55,9 +56,19 @@ final class AppState: ObservableObject {
     @Published var available: [AttachedDisk] = []
     @Published var lastError: String = ""
     @Published var actionError: String = ""
+    /// Devices whose row is currently working. A real disk takes a second or more to mount, and the
+    /// first version ran `Process` on the main thread: the window froze, with no spinner and no way to
+    /// see that anything had been asked for (F-630).
+    @Published var busy: Set<String> = []
+    /// A neutral sentence after a successful action. Errors are red and live in `message`; this is the
+    /// other half of an action having a result.
+    @Published var actionNote: String = ""
 
     private let model: VolumeModel
     private var timer: Timer?
+    /// One serial queue for actions: two mounts at once would fight over the same mount table, and a
+    /// mount and an eject on the same device would race.
+    private let actions = DispatchQueue(label: "com.lightcode4.ferrite.actions")
 
     init(model: VolumeModel = VolumeModel(source: MountTableSource(), prefs: DefaultsStore())) {
         self.model = model
@@ -68,10 +79,25 @@ final class AppState: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        // …but a mount made in Terminal should not wait for the poll to be noticed: clicking the app
+        // is the strongest signal that the person is looking at it right now (F-630).
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
     }
 
     /// What the red line says, by the model's rule rather than a second copy of it.
     var message: String { actionError.isEmpty ? lastError : actionError }
+
+    /// The line under the rows when there is nothing wrong: the last thing that worked.
+    var note: String { message.isEmpty ? actionNote : "" }
+
+    /// The menu-bar glyph, decided by the model so the test can pin it.
+    var menuBarSymbol: String {
+        VolumeModel.menuBarSymbol(volumes: volumes, available: available)
+    }
 
     func refresh() {
         model.refresh()
@@ -81,9 +107,27 @@ final class AppState: ObservableObject {
         actionError = model.actionError
     }
 
+    /// Work a device's row is doing, so the row can show it and refuse a second click.
+    func isBusy(_ device: String) -> Bool { busy.contains(device) }
+
     func mount(_ disk: AttachedDisk) {
-        model.mount(disk)
-        refresh()
+        let key = disk.device
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        actionNote = ""
+        let point = model.mountPoint(for: disk)
+        actions.async { [weak self] in
+            guard let self else { return }
+            self.model.mount(disk)
+            let failed = !self.model.actionError.isEmpty
+            DispatchQueue.main.async {
+                self.busy.remove(key)
+                self.refresh()
+                if !failed {
+                    self.actionNote = "\(disk.name) mounted at \(point)"
+                }
+            }
+        }
     }
 
     func mountPoint(for disk: AttachedDisk) -> String { model.mountPoint(for: disk) }
@@ -102,10 +146,22 @@ final class AppState: ObservableObject {
     }
 
     func eject(_ record: VolumeRecord) {
-        model.eject(record)
-        volumes = model.volumes
-        lastError = model.lastError
-        actionError = model.actionError
+        let key = record.device
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        actionNote = ""
+        actions.async { [weak self] in
+            guard let self else { return }
+            self.model.eject(record)
+            let failed = !self.model.actionError.isEmpty
+            DispatchQueue.main.async {
+                self.busy.remove(key)
+                self.refresh()
+                if !failed {
+                    self.actionNote = "Ejected \(record.name)"
+                }
+            }
+        }
     }
 }
 
@@ -124,7 +180,7 @@ struct VolumeList: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(state.volumes, id: \.device) { record in
+                        ForEach(state.volumes, id: \.id) { record in
                             VolumeRow(state: state, record: record, compact: compact)
                             Divider()
                         }
@@ -145,6 +201,14 @@ struct VolumeList: View {
                     .foregroundStyle(.red)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .textSelection(.enabled)
+            } else if !state.note.isEmpty {
+                // The other half of an action having a result: mounted, ejected, at this path.
+                Text(state.note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .textSelection(.enabled)
             }
 
@@ -190,7 +254,7 @@ struct VolumeRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: record.readOnly ? "externaldrive" : "externaldrive.fill")
                     .foregroundStyle(record.readOnly ? .secondary : .primary)
                 Text(record.name).font(.headline)
@@ -242,13 +306,19 @@ struct VolumeRow: View {
 
                 Spacer()
 
-                Button("Eject") { state.eject(record) }
-                    .disabled(record.mountPoint == "/")
-                    .accessibilityLabel("Eject \(record.name)")
+                if state.isBusy(record.id) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Ejecting \(record.name)")
+                } else {
+                    Button("Eject") { state.eject(record) }
+                        .disabled(record.mountPoint == "/")
+                        .accessibilityLabel("Eject \(record.name)")
+                }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
     }
 }
 
@@ -298,9 +368,15 @@ struct AttachedRow: View {
 
                 Spacer()
 
-                Button("Mount") { state.mount(disk) }
-                    .keyboardShortcut(.defaultAction)
-                    .accessibilityLabel("Mount \(disk.name)")
+                if state.isBusy(disk.device) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Mounting \(disk.name)")
+                } else {
+                    Button("Mount") { state.mount(disk) }
+                        .keyboardShortcut(.defaultAction)
+                        .accessibilityLabel("Mount \(disk.name)")
+                }
             }
         }
         .padding(.horizontal, 12)

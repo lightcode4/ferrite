@@ -1453,3 +1453,47 @@ Verification: `make check` rc=0, **32 suites**, spec-lint 113/113; the crashing 
 
 Lesson: 25 test binaries and 113 pinned features agreed the parser was safe. One minute of admissions-
 grade fuzzing disagreed, and the bug was a single `*`.
+
+## F-630 — the window was hiding two of the three volumes
+
+Five defects, all found by looking at the running app rather than at the source, and all in code I had
+just written.
+
+**Three mounted volumes drew as one row.** `ForEach(state.volumes, id: \.device)`. Every volume mounted
+through the loopback NFS path has the device string `127.0.0.1:/export`; SwiftUI therefore saw one
+identity where there were three, drew one row, and kept whichever it felt like. Identity is now the
+mount point, which is the only thing that actually differs. The same key was wrong in two more places:
+`nextMountMode(for:)` is keyed by it (so a mode chosen on one loopback volume was previously shared by
+all of them), and eject filtered `volumes.removeAll { $0.device == record.device }` — removing every row,
+not the one clicked.
+
+**Eject on a loopback row never worked.** `diskutil eject 127.0.0.1:/export` answers "not a whole disk".
+A record with no `/dev/` device is now unmounted at its mount point.
+
+**The capacity line was a puzzle.** `1.1 GB of 1.1 GB free` — a total until the last word, and on a
+fresh volume both numbers are equal, so the sentence carried no information. It now reads
+`1.1 GB free of 1.1 GB`.
+
+**The window froze when it worked.** Mount and eject ran `Process` on the main thread. One second on an
+image; on a real disk, the whole window. Each row now has a busy flag, a spinner replaces the button,
+and a second click is refused. Success is reported (`Ejected mnt3`) instead of happening silently.
+
+**The menu bar had two states where the product has three.** It could not tell "a Windows disk is
+attached and unmounted" — the one case where opening the app is the right thing to do — from "nothing is
+attached". `externaldrive.fill` when something is mounted read-write, `externaldrive.badge.plus` when an
+NTFS disk is waiting, `externaldrive` when there is nothing.
+
+Also: the window refreshes on `didBecomeActive`, so a mount made in Terminal does not wait up to five
+seconds for the poll; and the default height went 360 → 430, because three rows and a control bar did
+not fit in 360 and the third row was clipped rather than scrolling.
+
+`t_630` drives three records that share `127.0.0.1:/export`: three distinct ids, three rows, eject the
+middle one → one call, two rows, the right one gone; the mode preference set on `mnt2` does not appear on
+`mnt3`; the three glyphs in priority order; the capacity sentence's first clause is the free space.
+
+Verification: `make check` rc=0, **32 suites**, spec-lint 114/114; `make appcheck` green; screenshots in
+`docs/screenshots/{volumes,empty}.png` retaken from the built app at 0.1.6 (4).
+
+Cost, written down rather than hidden: a row is titled by the mount point's last segment (`mnt2`), not by
+the NTFS volume label (`Work Disk`). The label is in `$Volume` and the engine knows it; the app has no
+path to it yet — that needs either a `label` column in `ferrite volume list --json` or an FFI call.
