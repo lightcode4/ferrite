@@ -83,11 +83,62 @@ What is still slow, and where the next 10× lives:
   0.5 ms is what `overwrite_at` costs when it rewrites the record, the parent index and the bitmap for
   4 KiB. Batching several RPCs into one transaction — or a larger `wsize` — moves this line by an order
   of magnitude.
-- **45 ms per created file, untouched by F-616.** A create is a metadata mutation and still takes a full
-  durable commit. 500 files at 45 ms is 22 s, and that is what a folder copy feels like. Same fix.
+- **45 ms per created file, untouched by F-616 — and it gets worse as the directory fills.** See below;
+  the cause is not the commit.
 - **Reads through the mount are page cache.** `dd` of a file just written reads at 11.8 GB/s because
   macOS kept it in memory. There is no honest cold-read number in this document, because dropping the
   cache needs root (`purge`); the engine-level read row is the honest one.
+
+## The create path, measured (F-617)
+
+A folder copy is mostly `create`. `FERRITE_NFS_TRACE=1` now stamps every RPC with the microseconds the
+server itself spent (`us=`), so the cost can be attributed instead of guessed. One `: > file` through the
+mount is seven RPCs:
+
+| # | RPC | proc | what it is |
+|---|---|---|---|
+| 1 | `LOOKUP` ×n | 3 | the client resolving the parent and checking the name (answers `NOENT`) |
+| 2 | `CREATE` | 8 | "unchecked" create, which the client sends twice |
+| 3 | `WRITE` | 7 | 4132 bytes on the wire for an empty file (header + verifier) |
+| 4 | `COMMIT` | 21 | the barrier |
+| 5 | `GETATTR` | 1 | attributes for the reply |
+| 6 | `SETATTR` | 2 | size/mtime |
+
+Server-side microseconds, same image, same mount:
+
+| RPC | directory with 3 entries | directory with ~700 entries |
+|---|---|---|
+| `CREATE` | 4.1–4.5 ms | 6.4–10.6 ms |
+| `WRITE` | 2.1–2.6 ms | 8.5 ms |
+| `GETATTR` (a pure read) | 0.03 ms | 1.8–2.0 ms |
+| `SETATTR` | 0.1 ms | 4.9 ms |
+| `COMMIT` | 0.9–2.3 ms | 2.8 ms |
+
+Controlled scaling run on a fresh 512 MiB volume, one directory, `time` around 100 creates:
+
+| entries already in the directory | wall clock per create |
+|---|---|
+| 0 → 100 | **17.5 ms** |
+| 100 → 400 | 23.5 ms |
+| 400 → 500 | 36.3 ms |
+
+So the price of creating a file rises with the size of the directory it lands in. The engine alone does
+not do this (`xtask bench` stays at 467 files/s with 2000 entries, and `ferrite stat` on the 700-entry
+image is 10 ms including process start), which places the cost in the resolution work each RPC does —
+`dir_lookup` walking the directory index — repeated several times per RPC and six times per create.
+
+**Tried and rejected:** committing every metadata mutation loosely (no journal barrier, no flush).
+It made `CREATE` 3.5× cheaper (4.3 → 1.2 ms) and moved wall clock by **nothing** (19.5 ms before,
+19.5 ms after), while downgrading a crash from "the log replays your last operations" to "the volume says
+it is dirty and `repair --all` must be run". A change that costs durability and buys no speed was reverted
+rather than kept for its optics.
+
+**What that leaves as the next fix.** Not batching, and not the journal: the lookup itself. Descend the
+`$I30` tree instead of walking the leaf chain, and resolve each path once per RPC instead of once per
+question. That is where the 17 → 36 ms slope lives.
+
+Also in F-617: the server's idle accept poll drops from 20 ms to 1 ms, so a mount that is not busy answers
+a connection immediately instead of up to 20 ms later.
 
 ## Limits of these numbers
 

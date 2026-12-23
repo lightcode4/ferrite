@@ -65,7 +65,11 @@ impl Server {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
+                    // A listening socket with nothing to accept is the common case, so this is the
+                    // loop's idle cost. It was 20 ms, which is also the latency a client pays for
+                    // opening a connection when one arrives just after a poll: 1 ms is still 1000
+                    // wakeups a second on a socket that is idle almost always.
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
@@ -111,6 +115,7 @@ pub fn serve_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Resu
                             Ok(g) => g,
                             Err(poisoned) => poisoned.into_inner(),
                         };
+                        let started = std::time::Instant::now();
                         let body = if call.program == NFS_PROGRAM {
                             guard.nfs(call.procedure, call.args)
                         } else {
@@ -118,14 +123,19 @@ pub fn serve_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Resu
                         };
                         if trace {
                             let status = crate::xdr::Reader::new(&body).u32().unwrap_or(u32::MAX);
-                            eprintln!(
-                                "nfs trace: prog={} vers={} proc={} args={} status={} reply={}",
-                                call.program,
-                                call.version,
-                                call.procedure,
-                                call.args.len(),
-                                status,
-                                body.len()
+                            // Microseconds, because "which call is slow" is the only question this
+                            // trace gets asked and a count of calls cannot answer it.
+                            eprint!(
+                                "{}",
+                                trace_line(
+                                    call.program,
+                                    call.version,
+                                    call.procedure,
+                                    call.args.len(),
+                                    status,
+                                    body.len(),
+                                    started.elapsed().as_micros()
+                                )
                             );
                         }
                         drop(guard);
@@ -179,4 +189,51 @@ pub fn accepted_status(reply: &[u8]) -> Option<u32> {
 /// Flush and close: the mount point's last words.
 pub fn shutdown(writer: &mut TcpStream) -> io::Result<()> {
     writer.flush()
+}
+
+/// One line of `FERRITE_NFS_TRACE` output. Split out from the loop that prints it so the format is
+/// pinned by a test: anything reading these lines (a profile, a bug report) needs `us=` to stay where
+/// it is, and needs the numbers to stay in this order.
+pub fn trace_line(
+    prog: u32,
+    vers: u32,
+    proc_: u32,
+    args: usize,
+    status: u32,
+    reply: usize,
+    us: u128,
+) -> String {
+    format!(
+        "nfs trace: prog={prog} vers={vers} proc={proc_} args={args} status={status} reply={reply} us={us}\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trace_line;
+
+    #[test]
+    fn t_617_a_trace_line_says_which_call_and_how_long() {
+        let line = trace_line(100003, 3, 8, 60, 0, 24, 1823);
+        assert_eq!(
+            line,
+            "nfs trace: prog=100003 vers=3 proc=8 args=60 status=0 reply=24 us=1823\n"
+        );
+        // Parsing is what a reader does: every field must be recoverable by name.
+        for (key, value) in [
+            ("prog=", "100003"),
+            ("vers=", "3"),
+            ("proc=", "8"),
+            ("args=", "60"),
+            ("status=", "0"),
+            ("reply=", "24"),
+            ("us=", "1823"),
+        ] {
+            assert!(
+                line.contains(&format!("{key}{value}")),
+                "{key} lost: {line}"
+            );
+        }
+        assert!(line.ends_with('\n'));
+    }
 }

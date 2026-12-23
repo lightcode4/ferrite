@@ -1138,3 +1138,40 @@ strong `sync_all`, or neither) and `--json`, because prose that quotes a JSON li
 first attempt named the flag `--no-durable` and measured the wrong thing — without the barrier strategy
 installed the engine falls back to `sync_all`, so "no durability" was *slower* than the product (95 vs
 467 files/s). The three-way flag is that mistake corrected and documented.
+
+## F-617 — the folder-copy question, answered with numbers instead of a guess
+
+The ask was "make folder copy faster". Before changing anything: a create through the mount is **seven
+RPCs** (`LOOKUP`, `CREATE` twice because the client sends an unchecked create, `WRITE` of 4132 bytes for
+an empty file, `COMMIT`, `GETATTR`, `SETATTR`), and `FERRITE_NFS_TRACE=1` now stamps each one with the
+microseconds the server spent (`us=`), which is the only way to know which of them is the expensive one.
+
+The controlled experiment: a fresh 512 MiB volume, one directory, `time` around 100 creates.
+
+| entries already in the directory | wall clock per create |
+|---|---|
+| 0 → 100 | 17.5 ms |
+| 100 → 400 | 23.5 ms |
+| 400 → 500 | 36.3 ms |
+
+The price of creating a file rises with the size of the directory it lands in. The engine does not do
+this (`xtask bench` holds 467 files/s at 2000 entries; `ferrite stat` on the 700-entry image is 10 ms
+including process start). Server-side per-RPC microseconds on the same image confirm it: `GETATTR`, a pure
+read, costs 0.03 ms on a 3-entry directory and 1.8 ms on a 700-entry one.
+
+**Implemented, measured, rejected:** commit every metadata mutation loosely — no journal prepare, no
+barrier, `Writer::new_durable` for the paths that must not be. It made the server's `CREATE` 3.5× cheaper
+(4.3 → 1.2 ms) and moved wall clock by **nothing** (19.5 ms before, 19.5 ms after), while turning a crash
+from "the log replays your last operations" into "the volume says it is dirty and `repair --all` must be
+run". A change that spends durability and buys no speed was reverted rather than kept because it looked
+like progress. The mechanism is not in the tree.
+
+What shipped: the trace's `us=` field, its formatter pinned by a test, and an idle accept poll of 1 ms
+instead of 20 ms (a quiet mount now answers a new connection at once instead of up to 20 ms later).
+
+What the numbers leave as the real fix: **the lookup itself**. Descend the `$I30` tree instead of walking
+the leaf chain, and resolve a given path once per RPC rather than once per question that needs it. That is
+where the 17 → 36 ms slope lives, and batching commits does not touch it.
+
+Verification: `t_617_a_trace_line_says_which_call_and_how_long` (16 lib tests in `ferrite-nfs`, all pass),
+spec-lint 101/101, `make check` and `make appcheck` green.
