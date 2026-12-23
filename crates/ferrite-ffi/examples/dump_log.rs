@@ -46,7 +46,17 @@ fn main() {
     }
     let data = vol.attr_bytes(&rec.attr(0x80).unwrap().unwrap()).unwrap();
     println!("read {} bytes; first 24: {:02x?}", data.len(), &data[..24]);
-    for row in 0..12 {
+    println!(
+        "journal::state -> {:?}",
+        ferrite_core::journal::state(&data)
+    );
+    for (label, off) in [("last page", data.len() - 4096), ("page 2", 8192)] {
+        println!(
+            "{label} at {off}: {:?}",
+            String::from_utf8_lossy(&data[off..off + 4])
+        );
+    }
+    for row in 0..22 {
         let o = 0x30 + row * 16;
         let line: Vec<String> = (0..16).map(|i| format!("{:02x}", data[o + i])).collect();
         println!("{o:#06x}  {}", line.join(" "));

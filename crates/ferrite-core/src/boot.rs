@@ -154,8 +154,13 @@ impl BootSector {
         b[0x0B..0x0D].copy_from_slice(&bytes_per_sector.to_le_bytes());
         b[0x0D] = sectors_per_cluster;
         b[0x0E..0x10].copy_from_slice(&0u16.to_le_bytes()); // reserved sectors
-        b[0x10] = 0xF8; // media descriptor: fixed disk
-        // 0x11..0x24: sectors/track, heads, hidden sectors — all zero on NTFS.
+        // 0x10..0x15 is five bytes the format reserves as zero, and the media descriptor lives at
+        // 0x15 — not at 0x10, where this used to write it (F-611). A real volume's BPB reads
+        // `…00 00 00 00 00 f8 00 00 …` there; ours read `…f8 00 00 …`, so every field after it was
+        // one byte off by inspection.
+        b[0x10..0x15].copy_from_slice(&[0u8; 5]);
+        b[0x15] = 0xF8; // media descriptor: fixed disk
+        // 0x16..0x24: sectors/track, heads, hidden sectors — zero, as NTFS leaves them.
         b[0x24..0x28].copy_from_slice(&0x0080_0080u32.to_le_bytes()); // drive number + ext boot signature
         b[0x28..0x30].copy_from_slice(&total_sectors.to_le_bytes());
         b[0x30..0x38].copy_from_slice(&mft_lcn.to_le_bytes());
@@ -189,6 +194,19 @@ mod tests {
         let mut raw = BootSector::build(512, 8, 32768, 1, 33, 1, -10);
         raw[510] = 0;
         assert!(matches!(BootSector::parse(&raw), Err(Error::Corrupt(_))));
+    }
+
+    /// The BPB's reserved bytes and media descriptor sit where the format says they do (F-611).
+    #[test]
+    fn t_611_the_media_descriptor_is_where_the_format_says() {
+        let raw = BootSector::build(512, 8, 32768, 1, 33, 0xDEAD_BEEF, -10);
+        assert_eq!(
+            &raw[0x10..0x16],
+            &[0, 0, 0, 0, 0, 0xF8],
+            "five reserved zeros, then 0xF8"
+        );
+        assert_eq!(&raw[0x24..0x28], &[0x80, 0x00, 0x80, 0x00]);
+        assert_eq!(&raw[0x28..0x30], &32768u64.to_le_bytes()[..]);
     }
 
     #[test]

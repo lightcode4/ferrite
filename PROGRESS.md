@@ -919,3 +919,43 @@ The same disk also handed over the real journal layout, byte by byte — two `RS
 `NTFS` at `+0x70`, and update-sequence arrays closing every 512-byte sector. That is written down
 in `docs/witness.md` under "What that disk's journal looks like" and is the spec for the next
 feature: a `$LogFile` we generate that Paragon's `chkntfs` stops refusing.
+
+## a journal Windows can recognise, and where the media descriptor goes
+
+`$LogFile` is now a real log (F-610). `crates/ferrite-core/src/journal.rs` builds it from the layout
+read off the real disk: two `RSTR` pages, an update-sequence array whose stride comes from the
+sector size (`usa_count - 1`, so 512 and 4096 both work), a `RESTART_AREA` with `current_lsn` at
+zero, one `CLIENT_RECORD` in use whose name is `NTFS` in UTF-16, and 64 pages of `0xFF`-free zeroed
+log behind them — 256 KiB, non-resident, allocated by every volume we format. The reader answers
+three states, not two: `Empty` (both restart pages parse, one client, no `RCRD` page anywhere),
+`NeedsReplay` (records present), `Unreadable` (will not parse).
+
+The refusal to write changed with it. It used to be "`logfile_size > 0`", which refused every disk
+Windows had ever formatted, because Windows leaves its journal non-empty until it is unmounted
+cleanly. It is now "the log is `Unreadable`", and `is_clean()` requires `!dirty && journal == Empty`.
+That is the honest predicate: a log we cannot parse is the case where writing would destroy
+someone's session; a log with a non-zero LSN but no records is not.
+
+Then the boot sector: `boot.rs` wrote the media descriptor byte at `0x10`, where the format has
+reserved zeroes, instead of `0x15` (F-611). Found by comparing our volume with one Paragon's own
+formatter produced — every other BPB field matched, this one did not. `chkntfs` moved from
+`Failed to load NTFS journal.` to reading `Type of the filesystem is NTFS.` and the label, then
+stopped at `This volume cannot be checked with this version of UFSD.`; `fsutil dirty query` still
+answers `UFSD::Init: returns a000101c / File system is not consistent`. That is the next wall and it
+is not the journal any more — a Paragon-formatted volume passes `chkntfs` with a journal that is
+8 MiB of pure `0xFF`, so `chkntfs` never needed a valid log. What it needs is something else in the
+volume's initialisation, and the difference list is now short and written down: `$Secure:$SDS`, the
+`$Extend` children (`$ObjId`, `$Quota`, `$Reparse`, `$UsnJrnl`), `$Volume`'s `$OBJECT_ID` and
+`$SECURITY_DESCRIPTOR`, `$MFT`'s non-resident bitmap, a 128 KiB `$UpCase`.
+
+A measurement worth keeping, in `docs/witness.md`: **`diskutil image attach` rewrites the image it
+attaches.** The volume's journal region comes back `0xFF` — in the file and through the device —
+while the label and tree survive, and a dense copy of the image loses it too, so it is not the
+sparse hole showing through. `t_607` now keeps the image's bytes before the attach, writes them back
+onto the device, and asserts `RSTR` reads from the device before mounting, so the test measures our
+engine and not `diskutil`. The refusal that this exposed was correct and was not loosened.
+
+Gate: `make check` green (fmt, clippy, 129 tests, spec-lint 95/95), `make appcheck` green, and all
+10 `e2e_mount` tests pass with no leaked mounts — one had leaked a loopback NFS mount from an earlier
+crash, which was why `t_503` claimed a fresh state directory was not fresh; the mount table, not the
+state file, is what that test reads, and the stale mount was cleared.

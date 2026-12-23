@@ -28,6 +28,9 @@ pub struct VolumeInfo {
     pub mft_mirror_lcn: u64,
     pub dirty: bool,
     pub logfile_size: u64,
+    /// What `$LogFile`'s own restart pages say (F-610). A log's size is not its state: a real
+    /// volume's log is 64 MiB and empty, and a 24-byte stub is unreadable rather than quiet.
+    pub journal: crate::journal::State,
     pub read_only: bool,
     /// Clusters `$Bitmap` says are free, and the same figure in bytes (F-234).
     pub free_clusters: u64,
@@ -196,7 +199,13 @@ impl Volume {
         let hibernated = probe.lookup("/hiberfil.sys").is_ok();
         drop(probe);
 
-        if info.logfile_size > 0 && !policy.allow_busy_logfile {
+        // A log is a reason to refuse only when it holds something we cannot read (F-403) — a
+        // log that parses and is empty, or one whose records a clean volume has already flushed,
+        // is what every real NTFS volume looks like (F-610). A torn or stubbed log still refuses.
+        if info.logfile_size > 0
+            && info.journal == crate::journal::State::Unreadable
+            && !policy.allow_busy_logfile
+        {
             return Err(Error::Refused(Refusal::BusyLogFile.detail()));
         }
 
@@ -227,7 +236,11 @@ impl Volume {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if info.logfile_size > 0 {
-            vol.log_session("mount: logfile override accepted, $LogFile left untouched")?;
+            vol.log_session(&format!(
+                "mount: $LogFile is {} ({} bytes) and was left untouched",
+                info.journal.as_str(),
+                info.logfile_size
+            ))?;
         }
         if info.dirty {
             if our_journal {
@@ -561,6 +574,20 @@ impl Volume {
             },
             Err(_) => 0,
         };
+        // The restart pages decide what the log is doing; its length says nothing (F-610).
+        let journal = {
+            let prefix = self.mft().record(2).ok().and_then(|r| {
+                let attr = r.attr(ATTR_DATA).ok().flatten()?;
+                if logfile_size == 0 {
+                    return None;
+                }
+                self.attr_prefix(&attr, 2 * crate::journal::PAGE).ok()
+            });
+            match prefix {
+                Some(bytes) => crate::journal::state(&bytes),
+                None => crate::journal::State::Unreadable,
+            }
+        };
 
         // Free space is what the cluster map says, counted for the whole volume; a bitmap that
         // cannot be read says "unknown" (0) rather than a guess.
@@ -591,6 +618,7 @@ impl Volume {
             mft_mirror_lcn: self.boot.mftmirr_lcn,
             dirty,
             logfile_size,
+            journal,
             read_only: !self.dev.is_writable(),
             free_clusters,
             free_bytes: free_clusters * self.cluster_size as u64,
@@ -634,6 +662,25 @@ impl Volume {
     /// Read a whole attribute value (resident, or non-resident without compression).
     pub fn attr_bytes(&self, a: &Attribute<'_>) -> Result<Vec<u8>> {
         read_attribute_stream(self.dev.as_ref(), a, self.cluster_size)
+    }
+
+    /// Read at most `len` bytes from the front of a stream — enough for a header, without paying
+    /// for a whole 64 MiB log to look at its first page (F-610).
+    pub fn attr_prefix(&self, a: &Attribute<'_>, len: usize) -> Result<Vec<u8>> {
+        match &a.value {
+            Value::Resident(v) => Ok(v.iter().take(len).copied().collect()),
+            Value::NonResident(nr) => {
+                if nr.compressed {
+                    return Err(Error::Unsupported(
+                        "compressed attribute needs record context",
+                    ));
+                }
+                let want = (nr.data_size as usize).min(len);
+                let mut buf = vec![0u8; want];
+                read_runs(self.dev.as_ref(), &nr.runs, self.cluster_size, 0, &mut buf)?;
+                Ok(buf)
+            }
+        }
     }
 
     /// Every `$FILE_NAME` value a record carries, following `$ATTRIBUTE_LIST` (F-229).
@@ -811,10 +858,17 @@ impl Volume {
         }
         let info = self.info();
         match info {
-            Ok(i) if i.logfile_size > 0 => findings.push((
+            Ok(i) if i.journal == crate::journal::State::NeedsReplay => findings.push((
                 0x3001,
                 format!(
-                    "$LogFile is non-empty ({} bytes): volume needs Windows to finish",
+                    "$LogFile holds records only an NTFS driver can replay ({} bytes)",
+                    i.logfile_size
+                ),
+            )),
+            Ok(i) if i.journal == crate::journal::State::Unreadable => findings.push((
+                0x3004,
+                format!(
+                    "$LogFile is not a readable log ({} bytes): restart pages do not parse",
                     i.logfile_size
                 ),
             )),
@@ -832,7 +886,7 @@ impl Volume {
     /// Make a volume with no `$LogFile` content and no dirty flag — what Part 1 fixtures look like.
     pub fn is_clean(&self) -> bool {
         match self.info() {
-            Ok(i) => !i.dirty && i.logfile_size == 0,
+            Ok(i) => !i.dirty && i.journal == crate::journal::State::Empty,
             Err(_) => false,
         }
     }

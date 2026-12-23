@@ -327,12 +327,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         Ok(start)
     };
 
-    // $LogFile content first: a "Windows did not finish" fixture owns one cluster.
-    let logfile_lcn = if opts.busy_logfile {
-        Some(alloc(1, &mut used, &mut next_free)?)
-    } else {
-        None
-    };
+    // `$LogFile` first. It is a real journal, not a stub: 64 pages of it, two of which are restart
+    // pages (F-610). A volume whose log a real NTFS driver cannot load is a volume Windows offers
+    // to format — measured with Paragon's `chkntfs`, which said `Failed to load NTFS journal` about
+    // every volume we used to make. The `busy_logfile` fixture keeps the log's space but leaves it
+    // unreadable, which is what "Windows did not finish" looks like to us (F-403).
+    let logfile_bytes = crate::journal::DEFAULT_BYTES;
+    let logfile_clusters = logfile_bytes.div_ceil(cs).max(2);
+    let logfile_lcn = alloc(logfile_clusters, &mut used, &mut next_free)?;
 
     // Which directories need `$INDEX_ALLOCATION`? Decided by building a trial index root and
     // measuring it: a root that would not fit in a 1 KiB record moves its keys into INDX blocks.
@@ -524,17 +526,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
         std_info(FILE_ATTR_ARCHIVE),
         file_name(5, "$LogFile", 0, 0, 0, &[], false),
     ];
-    match logfile_lcn {
-        Some(lcn) => logfile_record.push(data_nonresident(
-            &[(Some(lcn), 1)],
-            cs,
-            cs,
-            cs,
-            ATTR_DATA,
-            false,
-        )),
-        None => logfile_record.push(data_resident(&[])),
-    }
+    logfile_record.push(data_nonresident(
+        &[(Some(logfile_lcn), logfile_clusters)],
+        logfile_clusters * cs,
+        logfile_clusters * cs,
+        logfile_clusters * cs,
+        ATTR_DATA,
+        false,
+    ));
     records.push(system_record(2, "$LogFile", logfile_record, geo)?);
 
     let mut vol_info = vec![0u8; 12];
@@ -742,6 +741,13 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     for (i, record) in records.iter().take(4).enumerate() {
         put(mirr_off + i as u64 * rec as u64, record)?;
     }
+    // A clean journal, or a deliberately unreadable one for the busy fixture.
+    let log = if opts.busy_logfile {
+        vec![0u8; (logfile_clusters * cs) as usize]
+    } else {
+        crate::journal::build(logfile_clusters * cs, sector as u32)
+    };
+    put(logfile_lcn * cs, &log)?;
     put(upcase_lcn * cs, &upcase_bytes_vec)?;
     put(bitmap_lcn * cs, &bitmap)?;
     if let Some((lcn, _)) = mft_map_runs {

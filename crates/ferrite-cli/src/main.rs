@@ -568,7 +568,11 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                 println!("index block:      {} bytes", info.index_block_size);
                 println!("records:          {}", info.record_capacity);
                 println!("dirty:            {}", info.dirty);
-                println!("$LogFile:         {} bytes", info.logfile_size);
+                println!(
+                    "$LogFile:         {} bytes ({})",
+                    info.logfile_size,
+                    info.journal.as_str()
+                );
                 println!(
                     "free:             {} bytes ({} clusters)",
                     info.free_bytes, info.free_clusters
@@ -1392,7 +1396,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             let volume_text = match open(path) {
                 Ok(vol) => match vol.info() {
                     Ok(info) => format!(
-                        "label: {}\nserial: {:#018x}\nsector: {}\ncluster: {}\nclusters: {}\nsize: {}\nrecord: {}\nindex block: {}\ncapacity: {}\ndirty: {}\nlogfile: {}\nread-only: {}\n",
+                        "label: {}\nserial: {:#018x}\nsector: {}\ncluster: {}\nclusters: {}\nsize: {}\nrecord: {}\nindex block: {}\ncapacity: {}\ndirty: {}\nlogfile: {} ({})\nread-only: {}\n",
                         info.label.unwrap_or_else(|| "(none)".into()),
                         info.serial,
                         info.bytes_per_sector,
@@ -1404,6 +1408,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                         info.record_capacity,
                         info.dirty,
                         info.logfile_size,
+                        info.journal.as_str(),
                         info.read_only
                     ),
                     Err(e) => format!("volume opened but would not report geometry: {e}\n"),

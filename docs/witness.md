@@ -154,3 +154,29 @@ That is the target our formatter has to hit: two restart pages, a restart area, 
 number. `cargo run -p ferrite-ffi --example dump_log -- <device>` prints exactly this table for any
 volume, and `--example dump_rec -- <device> <n>` prints one MFT record's attributes — both exist
 because reading a stranger's disk needs a way to ask it questions.
+
+## `diskutil image attach` rewrites the image it attaches
+
+Measured today, twice, on this Mac: attaching a freshly made 16 MiB NTFS image and its 32 MiB
+sibling with
+
+```
+diskutil image attach --noMount /tmp/k.img      # prints /dev/disk8
+```
+
+leaves the volume's journal region reading `0xFF` — through the device *and* in the file itself.
+Before the attach the same bytes hold two `RSTR` pages at offset 684 032; afterwards they hold
+nothing. The volume's boot sector, label and directory tree come back intact, so the attach is not
+rewriting everything, and a dense copy of the image (holes materialised by reading the whole file
+and writing it back) loses the journal too, so it is not the sparse-file hole being exposed either.
+
+The consequence for us is honest and therefore worth stating plainly: after such an attach, our
+engine refuses that volume for read-write with `$LogFile is non-empty: a Windows session must replay
+it before we write`, because a log page of `0xFF` genuinely is not a log. That refusal is correct;
+what would be wrong is loosening it to make a test pass.
+
+`t_607` therefore reads the image's bytes *before* the attach, pushes them back onto the device
+afterwards, and asserts that `RSTR` reads back from the device at offset 684 032 before it tries to
+mount — so the test measures the engine on a block device, not `diskutil`'s opinion of the image.
+The same `0xFF` shows up when a sparse image is attached: this is the reason a bare image is never
+the source of truth for a device test.

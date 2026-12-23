@@ -346,7 +346,7 @@ fn t_403_logfile_guard_never_truncates() {
 
     let lines = wal.session_log().expect("session log");
     assert!(
-        lines.iter().any(|l| l.contains("logfile override")),
+        lines.iter().any(|l| l.contains("$LogFile is unreadable")),
         "the override must be in the session log: {lines:?}",
     );
 

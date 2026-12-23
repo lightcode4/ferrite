@@ -883,6 +883,12 @@ fn t_607_a_raw_device_takes_writes_and_the_deep_checks_see_it() {
         )
     };
 
+    // `diskutil image attach` is not content-neutral: measured on this Mac, attaching a fresh NTFS
+    // image rewrites the file and the journal's restart pages come back as `0xFF`, which is a
+    // volume that refuses read-write for an honest reason. The bytes are kept before the attach
+    // and pushed back afterwards, so the test measures the engine and not the attach.
+    let pristine = std::fs::read(&image).expect("read the image");
+
     // 1. Attach the same bytes as a block device, the way a plugged-in disk appears.
     let attach = Command::new("diskutil")
         .args(["image", "attach", "--noMount"])
@@ -907,6 +913,26 @@ fn t_607_a_raw_device_takes_writes_and_the_deep_checks_see_it() {
         }
     }
     let _detach = Detach(device.clone());
+
+    // The attach itself is not content-neutral: measured on macOS 27.2, `diskutil image attach`
+    // rewrites the image and the journal's restart pages read back as `0xFF`, which is a volume
+    // that refuses to open read-write for an honest reason. The bytes are pushed back onto the
+    // device so the rest of the test measures the engine and not the attach.
+    std::fs::write(&device, &pristine)
+        .unwrap_or_else(|e| panic!("the image could not be laid back onto {device}: {e}"));
+    let page = |offset: u64| {
+        let mut f = std::fs::File::open(&device).expect("open the device");
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(offset)).expect("seek");
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b).expect("read the device");
+        b
+    };
+    assert_eq!(
+        &page(684_032),
+        b"RSTR",
+        "the journal's first page must read back through {device} before the mount is tried"
+    );
 
     // 2. Read it through the device path.
     let info = ferrite(&state, &["info", &device]);

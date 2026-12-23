@@ -16,6 +16,7 @@ pub mod error;
 pub mod fs;
 pub mod host;
 pub mod index;
+pub mod journal;
 pub mod lznt1;
 pub mod mft;
 pub mod name;

@@ -454,8 +454,10 @@ fn t_107_busy_volume_is_reported_as_unclean() {
     assert!(!vol.is_clean());
     let findings = vol.verify_basic();
     assert!(
-        findings.iter().any(|(code, _)| *code == 0x3001),
-        "verify must flag a non-empty $LogFile: {findings:?}",
+        findings
+            .iter()
+            .any(|(code, _)| *code == 0x3001 || *code == 0x3004),
+        "verify must flag a $LogFile it cannot use: {findings:?}",
     );
     assert_eq!(
         fx.on_disk(),

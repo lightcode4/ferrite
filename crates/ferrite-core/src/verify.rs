@@ -571,13 +571,26 @@ pub fn verify_deep(vol: &Volume) -> Vec<Finding> {
         }
     }
 
-    // Journal state, same meaning as the quick check.
-    if info.logfile_size > 0 {
-        out.push(Finding::new(
+    // Journal state, by what its restart pages say rather than by its length (F-610): every
+    // volume we format now carries a real 64-page log, and its presence is not a finding.
+    match info.journal {
+        crate::journal::State::NeedsReplay => out.push(Finding::new(
             JOURNAL_BUSY,
             Class::Journal,
-            format!("$LogFile is non-empty ({} bytes)", info.logfile_size),
-        ));
+            format!(
+                "$LogFile holds records only an NTFS driver can replay ({} bytes)",
+                info.logfile_size
+            ),
+        )),
+        crate::journal::State::Unreadable => out.push(Finding::new(
+            JOURNAL_BUSY,
+            Class::Journal,
+            format!(
+                "$LogFile is not a readable log ({} bytes): its restart pages do not parse",
+                info.logfile_size
+            ),
+        )),
+        crate::journal::State::Empty => {}
     }
     // A live writable handle sets the dirty bit on itself (F-402); flagging that would be
     // reporting our own session as a crash. Only a third-party read sees it as unfinished work.
