@@ -414,8 +414,62 @@ func t_630_the_menu_bar_and_the_capacity_line_say_which_state_this_is() {
     )
 }
 
+// MARK: - the row's name
+
+/// F-635. A row used to be titled by its mount point's last segment, so a disk called `Work Disk`
+/// showed up as `mnt2` — the place, not the name. The label is in `$Volume`, the CLI now reports it,
+/// and a volume without one must still look like something.
+func t_635_a_row_is_titled_by_the_volume_not_by_the_mount_point() {
+    // 1. The CLI's own JSON, including the shapes that must not produce a title.
+    let json = """
+        {"schema":1,"command":"volume list","automount":false,"volumes":[
+          {"image":"/tmp/a.img","mode":"rw","mount_point":"/Volumes/mnt2","pid":1,"label":"Work Disk"},
+          {"image":"/tmp/b.img","mode":"rw","mount_point":"/Volumes/mnt3","pid":2,"label":null},
+          {"image":"/tmp/c.img","mode":"ro","mount_point":"/Volumes/mnt4","pid":3,"label":"   "},
+          {"image":"/tmp/d.img","mode":"ro","mount_point":null,"pid":4,"label":"Nowhere"}
+        ]}
+        """
+    let labels = MountTableSource.labels(fromVolumeListJSON: json)
+    check(labels.count == 1, "only a real label on a real mount point becomes a title")
+    check(labels["/Volumes/mnt2"] == "Work Disk", "the label is keyed by the mount point")
+    check(
+        MountTableSource.labels(fromVolumeListJSON: "not json").isEmpty,
+        "garbage from the CLI titles nothing instead of throwing"
+    )
+
+    // 2. Attaching them: the named row is titled by its volume, the rest fall back.
+    func loopback(_ point: String) -> VolumeRecord {
+        VolumeRecord(
+            device: "127.0.0.1:/export", name: (point as NSString).lastPathComponent,
+            mountPoint: point, readOnly: false, capacityBytes: 1_000_000, freeBytes: 500_000,
+            statusReason: "Mounted read-write; changes go through the journal")
+    }
+    let titled = MountTableSource.titled(
+        [loopback("/Volumes/mnt2"), loopback("/Volumes/mnt3")], labels: labels)
+    check(titled[0].title == "Work Disk", "a labelled volume is titled by its label")
+    check(titled[0].name == "mnt2", "the mount point's last segment is still there for anyone who asks")
+    check(titled[1].title == "mnt3", "a volume with no label is titled by its mount point")
+    check(titled[1].label == nil, "no label is no label, not an empty string")
+
+    // The same directory spelled two ways: `mount(8)` resolves `/tmp` to `/private/tmp` and the CLI
+    // does not, so a row matched by string equality would lose its name on macOS.
+    let spanned = MountTableSource.titled(
+        [loopback("/private/tmp/mnt2")], labels: ["/tmp/mnt2": "Work Disk"])
+    check(spanned[0].title == "Work Disk", "a symlinked path is the same row, not a stranger")
+
+    // 3. A CLI that cannot answer leaves the rows mounted, just untitled.
+    let source = MountTableSource(
+        listMounts: { "127.0.0.1:/export on /Volumes/mnt2 (nfs, nodev, nobrowse, read-only)" },
+        statfsOf: { _ in (1_000, 500) },
+        labels: { throw MountTableSource.EjectError(message: "ferrite: not installed") })
+    let records = (try? source.list()) ?? []
+    check(records.count == 1, "a failing label lookup still lists the mount")
+    check(records.first?.title == "mnt2", "and the row is titled by the mount point")
+}
+
 t_115_the_window_says_only_what_is_true()
 t_630_the_menu_bar_and_the_capacity_line_say_which_state_this_is()
+t_635_a_row_is_titled_by_the_volume_not_by_the_mount_point()
 
 if failures == 0 {
     print("appcheck: all checks passed")

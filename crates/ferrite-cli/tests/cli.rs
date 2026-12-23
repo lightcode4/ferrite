@@ -823,3 +823,79 @@ fn t_619_serve_json_is_json() {
         "the port is where a caller looks for it: {line}"
     );
 }
+
+/// T-635 (F-635): a listed volume says what the disk is called, so the window can use the name
+/// instead of the mount point's last segment.
+///
+/// The window titled a row `mnt2` for a disk called `Work Disk`, because the only name it had was
+/// the mount point. The label is in `$Volume` and the CLI already knows how to read it; this pins it
+/// onto `volume list --json`, including the two shapes that must not break the listing: an image
+/// that has gone away, and a volume with no label at all.
+#[test]
+fn t_635_a_listed_volume_carries_its_label() {
+    let dir = scratch("label");
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).expect("state dir");
+    let named = dir.join("named.img");
+    let unnamed = dir.join("unnamed.img");
+    let gone = dir.join("gone.img");
+    let named = named.to_str().expect("path").to_string();
+    let unnamed = unnamed.to_str().expect("path").to_string();
+    let gone = gone.to_str().expect("path").to_string();
+
+    assert_eq!(
+        ferrite(&[
+            "image",
+            "create",
+            &named,
+            "--size",
+            "8388608",
+            "--label",
+            "Work Disk"
+        ])
+        .0,
+        0
+    );
+    // An empty label is a volume with no name, which is the shape the window must not print.
+    assert_eq!(
+        ferrite(&[
+            "image", "create", &unnamed, "--size", "8388608", "--label", ""
+        ])
+        .0,
+        0
+    );
+
+    let table = format!(
+        "volume\t{named}\trw\t/Volumes/mnt2\t1234\t127.0.0.1:9\t/tmp/stop\t/dev/disk9s1\n\
+         volume\t{unnamed}\trw\t/Volumes/mnt3\t1235\t127.0.0.1:9\t/tmp/stop\t/dev/disk9s2\n\
+         volume\t{gone}\trw\t/Volumes/mnt4\t1236\t127.0.0.1:9\t/tmp/stop\t/dev/disk9s3\n"
+    );
+    std::fs::write(state.join("volumes.txt"), table).expect("state");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+        .args(["volume", "list", "--json"])
+        .env("FERRITE_STATE_DIR", &state)
+        .output()
+        .expect("run ferrite");
+    assert_eq!(out.status.code().unwrap_or(-1), 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        text.contains("{\"image\":\"/") && text.contains("\"label\":\"Work Disk\""),
+        "the label belongs to the named volume: {text}"
+    );
+    assert_eq!(
+        text.matches("\"label\":null").count(),
+        2,
+        "an unlabelled volume and a missing image are both null, not absent and not an error: {text}"
+    );
+    // And the parse still works: every row is a well-formed JSON object with the old fields.
+    for field in ["\"mode\":", "\"mount_point\":", "\"pid\":"] {
+        assert_eq!(
+            text.matches(field).count(),
+            3,
+            "{field} still on every row: {text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

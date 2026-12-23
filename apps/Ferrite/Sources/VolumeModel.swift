@@ -20,8 +20,20 @@ public struct VolumeRecord: Equatable {
     /// `127.0.0.1:/export`, so keying rows by device collapsed three mounted volumes into one — the
     /// window showed one and hid two (F-630).
     public var id: String { mountPoint }
-    /// The last path component of the mount point, which is what a person calls the volume.
+    /// The last path component of the mount point — `mnt2` — which is where the volume is, not what
+    /// it is called.
     public var name: String
+    /// The NTFS label out of `$Volume` (`Work Disk`), when the CLI could read it. This is the name a
+    /// person gave the disk, and it is what a row should say (F-635).
+    public var label: String?
+    /// What a row is titled with: the volume's own name, falling back to the mount point's last
+    /// segment when the volume has no label or could not be opened.
+    public var title: String {
+        if let label, !label.trimmingCharacters(in: .whitespaces).isEmpty { return label }
+        return name
+    }
+    /// The mount point, for a person who needs to know where the volume actually is.
+    public var location: String { mountPoint }
     public var mountPoint: String
     /// What this mount actually is, right now — not what the user asked for.
     public var readOnly: Bool
@@ -37,7 +49,8 @@ public struct VolumeRecord: Equatable {
         readOnly: Bool,
         capacityBytes: UInt64,
         freeBytes: UInt64,
-        statusReason: String
+        statusReason: String,
+        label: String? = nil
     ) {
         self.device = device
         self.name = name
@@ -46,6 +59,7 @@ public struct VolumeRecord: Equatable {
         self.capacityBytes = capacityBytes
         self.freeBytes = freeBytes
         self.statusReason = statusReason
+        self.label = label
     }
 }
 
@@ -317,21 +331,91 @@ public final class MountTableSource: VolumeSource {
     /// a different table if it ever needs to.
     public typealias MountLister = () throws -> String
     public typealias StatFSEvaluator = (String) -> (capacity: UInt64, free: UInt64)?
+    /// Mount point → the volume's own label, from `ferrite volume list --json`.
+    public typealias LabelLookup = () throws -> [String: String]
 
     private let listMounts: MountLister
     private let statfsOf: StatFSEvaluator
+    private let labelsOf: LabelLookup
 
     public init(
         listMounts: @escaping MountLister = MountTableSource.systemMounts,
-        statfsOf: @escaping StatFSEvaluator = MountTableSource.systemStatFS
+        statfsOf: @escaping StatFSEvaluator = MountTableSource.systemStatFS,
+        labels: @escaping LabelLookup = MountTableSource.systemLabels
     ) {
         self.listMounts = listMounts
         self.statfsOf = statfsOf
+        self.labelsOf = labels
     }
 
     public func list() throws -> [VolumeRecord] {
         let text = try listMounts()
-        return MountTableSource.parse(text: text, statfs: statfsOf)
+        let records = MountTableSource.parse(text: text, statfs: statfsOf)
+        // A label is a nicety: a CLI that is missing, still starting or listing a volume that has
+        // gone away must leave the rows mounted and titled by their mount point, not empty.
+        let labels = (try? labelsOf()) ?? [:]
+        return MountTableSource.titled(records, labels: labels)
+    }
+
+    /// Attach each volume's own name to the row that shows it.
+    ///
+    /// Compared by resolved path, because the two sides spell a mount point differently: `mount(8)`
+    /// prints `/private/tmp/mntA` and the CLI records the `/tmp/mntA` it was given. The same
+    /// directory, two strings, and a row that silently lost its name (F-635).
+    public static func titled(
+        _ records: [VolumeRecord],
+        labels: [String: String]
+    ) -> [VolumeRecord] {
+        var byPath: [String: String] = [:]
+        for (point, label) in labels {
+            byPath[canonical(point)] = label
+        }
+        return records.map { record in
+            var copy = record
+            copy.label = byPath[canonical(record.mountPoint)]
+            return copy
+        }
+    }
+
+    /// One spelling for a mount point, so `/tmp/x` and `/private/tmp/x` compare equal.
+    ///
+    /// macOS keeps `/tmp`, `/var` and `/etc` as firmlinks under `/private`, so `mount(8)` prints the
+    /// resolved form while the CLI records the path it was handed. `NSString`'s
+    /// `resolvingSymlinksInPath` does not know about firmlinks (measured: it leaves `/tmp` alone),
+    /// so the prefix is stripped on both sides instead — no filesystem call, and nothing to be
+    /// wrong about when the directory is not there.
+    public static func canonical(_ path: String) -> String {
+        for root in ["/private/tmp", "/private/var", "/private/etc"]
+        where path == root || path.hasPrefix(root + "/") {
+            return String(path.dropFirst("/private".count))
+        }
+        return path
+    }
+
+    /// Parse the CLI's `volume list --json` into mount point → label. Only volumes the CLI could
+    /// open appear; a `null` label or a `null` mount point is simply absent.
+    public static func labels(fromVolumeListJSON json: String) -> [String: String] {
+        guard let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let volumes = root["volumes"] as? [[String: Any]]
+        else { return [:] }
+        var out: [String: String] = [:]
+        for volume in volumes {
+            guard let point = volume["mount_point"] as? String,
+                let label = volume["label"] as? String,
+                !label.trimmingCharacters(in: .whitespaces).isEmpty
+            else { continue }
+            out[point] = label
+        }
+        return out
+    }
+
+    /// The real lookup: ask the CLI, which reads `$Volume` for each listed image.
+    public static func systemLabels() throws -> [String: String] {
+        guard let cli = DiskutilCatalog.findCLI() else { return [:] }
+        let result = try DiskutilCatalog.runProcess([cli, "volume", "list", "--json"])
+        guard result.status == 0 else { return [:] }
+        return labels(fromVolumeListJSON: result.out)
     }
 
     public func eject(record: VolumeRecord) throws {

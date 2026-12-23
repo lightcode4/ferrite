@@ -158,7 +158,7 @@ final class AppState: ObservableObject {
                 self.busy.remove(key)
                 self.refresh()
                 if !failed {
-                    self.actionNote = "Ejected \(record.name)"
+                    self.actionNote = "Ejected \(record.title)"
                 }
             }
         }
@@ -257,11 +257,12 @@ struct VolumeRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: record.readOnly ? "externaldrive" : "externaldrive.fill")
                     .foregroundStyle(record.readOnly ? .secondary : .primary)
-                Text(record.name).font(.headline)
+                // The disk's own name (`Work Disk`), not where it happens to be mounted (`mnt2`).
+                Text(record.title).font(.headline)
                 Spacer()
                 Text(VolumeModel.modeLabel(record))
                     .font(.caption)
-                    .accessibilityLabel("\(record.name) is \(record.readOnly ? "read-only" : "read-write")")
+                    .accessibilityLabel("\(record.title) is \(record.readOnly ? "read-only" : "read-write")")
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(record.readOnly ? Color.secondary.opacity(0.15) : Color.accentColor.opacity(0.18))
@@ -295,7 +296,7 @@ struct VolumeRow: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .accessibilityLabel("Mode for the next mount of \(record.name)")
+                .accessibilityLabel("Mode for the next mount of \(record.title)")
                 .frame(maxWidth: compact ? 200 : 260)
 
                 if !state.applied(for: record) {
@@ -309,11 +310,11 @@ struct VolumeRow: View {
                 if state.isBusy(record.id) {
                     ProgressView()
                         .controlSize(.small)
-                        .accessibilityLabel("Ejecting \(record.name)")
+                        .accessibilityLabel("Ejecting \(record.title)")
                 } else {
                     Button("Eject") { state.eject(record) }
                         .disabled(record.mountPoint == "/")
-                        .accessibilityLabel("Eject \(record.name)")
+                        .accessibilityLabel("Eject \(record.title)")
                 }
             }
         }

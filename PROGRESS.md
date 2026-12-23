@@ -1574,3 +1574,42 @@ last key.
 
 Verification: `cargo test --workspace` **33 suites, all ok** (witness now 4 tests); clippy `-D warnings` clean; spec-lint
 **118 features, 118 pinned, 0 problems**.
+
+## F-635 — a row says the disk's name, not the mount point
+
+The window titled each row by its mount point's last segment, so a disk called `Work Disk` appeared as
+`mnt2`. The name was on the volume all along (`$Volume`'s `$FILE_NAME`, which `ferrite info` prints) and
+the app had no path to it. Two small pieces close that:
+
+- `ferrite volume list --json` carries `label`, read read-only from each listed image, `null` when the
+  volume has no label or will not open — one dead image must not fail a listing the app polls every
+  five seconds.
+- `VolumeRecord` gains `label` and `title`; `MountTableSource` asks the CLI for the labels and attaches
+  them. A volume without one is still titled by its mount point, and a CLI that cannot answer leaves the
+  rows mounted rather than empty.
+
+Two things only showed up by running it, which is why the dump exists:
+
+- **`mount(8)` and the CLI spell a mount point differently.** The CLI records `/tmp/mntA`; `mount`
+  prints `/private/tmp/mntA`. String equality lost the name silently. `NSString.resolvingSymlinksInPath`
+  does not fix it either (measured: it leaves `/tmp` alone — firmlink, not symlink), so both sides are
+  normalised by stripping `/private` from `/private/{tmp,var,etc}`.
+- `--dump-state` now carries `title` and `label` too, so the JSON and the window cannot disagree about
+  what a row says.
+
+Evidence from the built app with two mounted volumes (`Work Disk` rw, `Backup` ro):
+
+```
+Work Disk    /private/tmp/mntA    label=Work Disk
+Backup       /private/tmp/mntB    label=Backup
+mnt2         …/ferrite-bench/mnt2 label=null      # a volume with no label keeps its mount point
+```
+
+Not retaken: `docs/screenshots/`. `screencapture` returns a black frame on this machine now (screen
+recording permission is not granted to the shell), so the dump is the evidence this time rather than a
+picture.
+
+Verification: `t_635_a_listed_volume_carries_its_label` (cli), `t_635_a_row_is_titled_by_the_volume_not_by_the_mount_point`
+(appcheck, including the two spellings of one path); `make check` **33 suites** + spec-lint **119
+features, 119 pinned, 0 problems**; `make appcheck` all checks passed; `make app` rebuilt and ad-hoc
+signed.

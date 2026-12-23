@@ -426,7 +426,7 @@ fn volume_cmd(args: &[String], positional: &[&String], json: bool) -> Result<u8,
                     .iter()
                     .map(|v| {
                         format!(
-                            "{{\"image\":{},\"mode\":{},\"mount_point\":{},\"pid\":{}}}",
+                            "{{\"image\":{},\"mode\":{},\"mount_point\":{},\"pid\":{},\"label\":{}}}",
                             json_string(&v.image),
                             json_string(&v.mode),
                             v.mount_point
@@ -435,6 +435,14 @@ fn volume_cmd(args: &[String], positional: &[&String], json: bool) -> Result<u8,
                                 .unwrap_or_else(|| "null".into()),
                             v.pid
                                 .map(|p| p.to_string())
+                                .unwrap_or_else(|| "null".into()),
+                            // The volume's own label, read from `$Volume`. The window titles a row
+                            // by it because that is the name a person gave the disk; deriving it
+                            // from the mount point printed `mnt2` for a disk called `Work Disk`.
+                            // A volume that will not open, or has no label, says `null` rather than
+                            // failing the listing.
+                            volume_label(&v.image)
+                                .map(|l| json_string(&l))
                                 .unwrap_or_else(|| "null".into())
                         )
                     })
@@ -555,6 +563,16 @@ exit codes:
 every --json object carries \"schema\": 1"
     );
     EXIT_USAGE
+}
+
+/// A listed volume's NTFS label, or `None` — for the window's row titles.
+///
+/// Read-only and best-effort on purpose: `volume list` is polled every few seconds by the app, so it
+/// must not fail because one image moved away, and it must not take a write lock on anything.
+fn volume_label(image: &str) -> Option<String> {
+    let vol = open(image).ok()?;
+    let info = vol.info().ok()?;
+    info.label.filter(|l| !l.trim().is_empty())
 }
 
 fn open(path: &str) -> ferrite_core::Result<Volume> {

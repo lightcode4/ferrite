@@ -28,6 +28,8 @@ enum StateDump {
             return """
             {"device":\(quote(record.device)),\
             "name":\(quote(record.name)),\
+            "title":\(quote(record.title)),\
+            "label":\(record.label.map(quote) ?? "null"),\
             "mount_point":\(quote(record.mountPoint)),\
             "read_only":\(record.readOnly),\
             "mode":\(quote(mode)),\
