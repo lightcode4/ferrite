@@ -843,3 +843,46 @@ Two honest notes:
 `spec-lint: 92 features declared, 92 pinned, 0 problems`; `make check` green; the ten e2e mounts green
 (`t_503` failed only because a leftover manual mount of mine was still in the mount table — cleaned up,
 not papered over).
+
+## Round: the outside opinion, and what it caught
+
+A Windows machine appeared and the audit list said our own verifier was the only witness. It is still
+the only one that *passes*, but it is no longer the only one that has spoken.
+
+**What I could reach.** The Windows box went offline before I could touch it and the Linux host has no
+NTFS driver (`/proc/filesystems` has no `ntfs3`, no `ntfs-3g`, no sudo). What did work: The Sleuth Kit
+via `pytsk3` on the Linux host, and — on this Mac — Paragon's UFSD driver, the same commercial engine
+"NTFS for Mac" is built on.
+
+**What they said.** TSK refuses our volume outright (`Cannot determine file system type`) while opening
+a hand-made FAT12 image in the same process, so the library is fine. Paragon's `chkntfs` is more useful:
+
+    Type of the filesystem is NTFS.
+    Serial number 46657272-69746501.
+    Failed to load NTFS journal.
+    Volume label is: WITNESS.
+
+It read the serial and the label out of our structures — an outside implementation agreeing with
+`ferrite info` — and then refused for exactly one reason: **there is no journal it can load.** `$LogFile`
+in our volumes is a resident stub of zeros; real NTFS requires a non-resident log of at least 256 KiB
+with `RSTR` restart pages, a restart area and client records. Windows treats a volume without one as
+damaged and offers to format it. That is the real answer to "can it fix my Windows disk": not yet, and
+now we know precisely what is missing.
+
+**Two format bugs it flushed out, both fixed.**
+- **No backup boot sector.** Real NTFS keeps a copy of sector 0 in the last sector; `chkdsk` recovers a
+  damaged first sector from it. The image builder now writes it.
+- **A bare volume is not a disk.** Both drivers refuse a filesystem starting at byte 0. `scripts/mbr.py`
+  wraps one in an MBR with a type-`0x07` partition at 1 MiB, `scripts/vhd.py` wraps that in a fixed VHD.
+  With the table in place `diskutil list` finally calls the partition `Windows_NTFS`; without it, it saw
+  an empty disk. Both scripts stay in the repo because they are how the witness is reproduced.
+
+Details, exact commands and what is still open: `docs/witness.md`.
+
+Autonomous decisions:
+- **Did not fake a pass.** Nothing in `SPEC.md` claims a Windows mount. The witness work is recorded in
+  `docs/witness.md` and here, not turned into a feature row that a test could only pretend to prove.
+- **Did not keep iterating on the journal blind.** It is a byte-exact structure with a weak oracle; it
+  deserves its own round with `chkntfs` as the loop, not the tail end of this one.
+- **Kept the temporary `witness-0.1.5` prerelease** on GitHub so the exact bytes under discussion stay
+  reproducible.

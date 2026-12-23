@@ -729,6 +729,11 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
 
     // 7. Assemble the image.
     put(0, &boot)?;
+    // A real NTFS volume keeps a copy of the boot sector in its last sector, and both Windows and
+    // `chkdsk` treat it as the recovery path for a damaged first sector. We had never written one —
+    // found when an independent reader (The Sleuth Kit) refused the volume outright. The copy sits in
+    // the volume's final 512 bytes, whatever the cluster size.
+    put(opts.size_bytes - sector as u64, &boot)?;
     let mft_off = mft_lcn * cs;
     for (i, record) in records.iter().enumerate() {
         put(mft_off + i as u64 * rec as u64, record)?;
