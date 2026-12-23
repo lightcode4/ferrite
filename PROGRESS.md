@@ -1375,3 +1375,48 @@ so it is documented rather than disguised.
 Verification: `make dist` and `make dmg` produce `Ferrite-0.1.5-macos-universal.{zip,dmg}`;
 `make distcheck` green (both binaries report both architectures); `make appcheck` green;
 spec-lint 110/110.
+
+## F-627 — the release publishes, instead of only building on this laptop
+
+Three things were true at once: `make check` was green here, `make dist` was green here, and every
+tagged release run died in the `(universal)` job. Two of the failures were only possible on the runner.
+
+1. **The SDKs disagree about a signature, and the laptop's SDK won.** The first run failed to compile
+   `FerriteFSVolume.swift`: `FSItem.Identifier(entry.record)` was rejected for a missing `rawValue:`
+   label, and the labeled form here returns `FSItem.Identifier?` on a SDK whose unlabeled form this
+   tree had been using for weeks. Neither spelling compiles on both. The fix is one helper,
+   `ferriteItemIdentifier`, whose argument is assigned into an explicit `Optional` — legal whether the
+   initializer is failable or not — with a `guard` that says a nil record is a bug in us, not input
+   from a stranger's disk.
+2. **The link step followed the host.** With the Swift compiling, the build failed again:
+   `ld: symbol(s) not found for architecture arm64` for every `_frt_*` symbol. `make appex` built
+   `ferrite-ffi` for the host and then linked that static library into an `arm64` bundle, which links
+   on an M-series laptop and cannot link on an Intel runner. `make appex` now builds the library per
+   triple (`aarch64-apple-darwin`, `x86_64-apple-darwin`), compiles the bundle twice and joins it with
+   `lipo`. The extension that ships is universal like everything else beside it — dormant, but not
+   the odd file out.
+3. **A test was measuring GitHub's disk.** `t_608_the_barrier_is_the_cheap_one` asserted 2 ms per
+   barrier; the shared runner measured 12 ms per `F_BARRIERFSYNC` on a virtual disk and failed. The
+   code was right and the assertion was a property of the machine. It now counts what the code did —
+   a `fallbacks()` counter, required not to move, which proves the barrier was accepted — and then
+   compares the barrier against `sync_all` on the same file, best of three batches of twenty. An
+   absolute millisecond bound is a statement about a disk; a ratio at least compares two calls made
+   here, in this process, on this filesystem.
+
+Then tag `v0.1.6` published: `claims` green (1m52s), `(universal)` green (14m28s), assets
+`Ferrite-0.1.6-macos-universal.zip` (4,460,616 B) and `.dmg` (4,303,599 B) with sidecar checksums.
+Downloaded and checked as a stranger would: `.zip.sha256` verifies, `SHA256SUMS` inside verifies
+every file, `lipo -info` reports `x86_64 arm64` for `ferrite`, `Ferrite.app` and `Ferrite.appex`,
+`codesign --verify --strict` passes on the app, and the shipped CLI formats an 8 MiB image.
+
+The tap formula is the other half of a release and it is easy to forget: **every re-tag changes the
+tarball checksum**, so the formula was regenerated from `v0.1.6`'s tarball after the final move and
+re-pushed (`d49ad11`). `brew upgrade ferrite` moved 0.1.5 → 0.1.6 on this machine. A stale checksum
+would pass here — the clone is already local — and fail for everyone else.
+
+Verification: `make check` rc=0 (30 suites), spec-lint 111/111, `make dist`/`dmg`/`distcheck` green
+(3 tests: `t_116`, `t_614`, `t_627`), release run 51419050855 success, published assets verified
+end to end.
+
+Lesson worth keeping: "it builds here" is a statement about one SDK, one architecture and one disk.
+Three separate failures in this one tag were each invisible on the machine that wrote the code.

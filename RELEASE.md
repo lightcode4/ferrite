@@ -30,8 +30,10 @@ below are still true (`T-602`).
 ## How it is distributed, then
 
 `make dist` builds the release CLI, the app and the extension and packs them into
-`dist/Ferrite-<version>-macos-arm64.zip`, with `Ferrite-<version>-macos-arm64.zip.sha256` beside it and
-a `SHA256SUMS` inside covering every file. `scripts/install.sh` verifies those checksums before copying
+`dist/Ferrite-<version>-macos-universal.zip`, with `Ferrite-<version>-macos-universal.zip.sha256` beside
+it and a `SHA256SUMS` inside covering every file. All three binaries carry `x86_64` and `arm64` in the
+same file: the Intel Macs are the ones with the most NTFS drives attached, and an arm64-only download
+would not start on them. `scripts/install.sh` verifies those checksums before copying
 anything, then writes the app to `~/Applications` and the CLI to `~/.local/bin` — no password, no
 launch agent, no reboot, `--dry-run` to look first. `make distcheck` unpacks the archive and proves it:
 contents, checksums, both signatures, a dry run that creates nothing, and a release binary that runs
@@ -46,11 +48,13 @@ get is a build macOS pre-approves — hence the first-open warning, which is sta
 - They get a menu-bar app and a CLI that mount, read, write and eject real NTFS volumes, signed by
   nobody — so macOS will warn on first open and Gatekeeper will ask for a right-click → Open.
 - They also get a `.dmg` (`make dmg`, and the release workflow attaches one to every tagged
-- There is a Homebrew path too: `brew install --HEAD` builds `main` from source, because a stable
-  formula needs the checksum of a tarball that a tag has to publish first. `scripts/brew-formula.sh
-  <tag>` produces that stable formula from the real download, so the number in the tap is always one
-  somebody computed. Nothing is notarized on this path either — but this binary is compiled on the
-  user's own machine, which is the one case where that costs nothing.
+- There are two Homebrew paths. `brew install --HEAD lightcode4/tap/ferrite` builds `main` from
+  source; `brew install lightcode4/tap/ferrite` takes the stable formula, whose checksum was computed
+  from the tag's real tarball by `scripts/brew-formula.sh <tag>`. Every re-tag changes that tarball,
+  so the formula is regenerated and re-pushed after each one — a stale checksum is a download that
+  fails for every stranger and passes only on the machine that built it. Nothing is notarized on this
+  path either, but the binary is compiled on the user's own machine, which is the one case where that
+  costs nothing.
   release): open it, drag `Ferrite.app` to Applications, run `install-ferrite.sh` if they want the
   command on their `PATH`. It is still ad-hoc signed and still not notarized, so the first open is
   still a right-click → Open.

@@ -1,4 +1,4 @@
-//! T-116 / F-116: the distributable is an archive that tells the truth and can be checked.
+//! T-116 / F-116 and T-118 / F-627: the distributable is an archive that tells the truth and can be checked.
 //!
 //! `scripts/dist.sh` is the only way a build leaves this repository. There is no Developer ID, so
 //! the archive cannot be notarized, cannot carry the FSKit entitlement and cannot go in the App
@@ -348,4 +348,80 @@ fn t_615_the_formula_names_verbs_that_exist() {
         .permissions()
         .mode();
     assert!(mode & 0o111 != 0, "the generator is not executable");
+}
+
+/// F-627: the dormant extension is in the archive, and it is built for both architectures.
+///
+/// It cannot load — an ad-hoc identity cannot carry `com.apple.developer.fskit.fsmodule` — but a thin
+/// slice here is a second lie of the same kind the archive already refuses: a build step that quietly
+/// followed the host. The link failure that started this was an Intel runner trying to put an
+/// `x86_64` static library inside an `arm64` bundle, so the bundle is built twice and joined, and
+/// this test reads the joined file rather than trusting `Makefile` to have done it.
+#[test]
+#[ignore = "builds the release CLI, the app and the extension"]
+fn t_627_the_extension_in_the_archive_is_universal() {
+    let root = repo_root();
+    let out = scratch("appex-out");
+    let (ok, said) = run(
+        &root,
+        "./scripts/dist.sh",
+        &["--out", out.to_str().expect("utf-8")],
+    );
+    assert!(ok, "dist failed: {said}");
+
+    let zip = std::fs::read_dir(&out)
+        .expect("dist output")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "zip"))
+        .expect("the archive");
+    let name = zip.file_stem().expect("stem").to_string_lossy().to_string();
+
+    let unpacked = scratch("appex-unpacked");
+    let (ok, said) = run(
+        &unpacked,
+        "ditto",
+        &["-x", "-k", zip.to_str().expect("utf-8"), "."],
+    );
+    assert!(ok, "ditto -x failed: {said}");
+    let stage = unpacked.join(&name);
+    let binary = "Ferrite.appex/Contents/MacOS/FerriteFSModule";
+
+    let (ok, said) = run(&stage, "lipo", &["-info", binary]);
+    assert!(ok, "lipo cannot read {binary}: {said}");
+    assert!(
+        said.contains("x86_64") && said.contains("arm64"),
+        "the shipped extension is one architecture: {said}"
+    );
+
+    // It still links against FSKit and still carries the class the system looks for, on both slices.
+    let (ok, said) = run(&stage, "otool", &["-L", binary]);
+    assert!(ok, "otool failed: {said}");
+    assert!(
+        said.contains("FSKit.framework"),
+        "the extension no longer links FSKit: {said}"
+    );
+    let (ok, said) = run(&stage, "nm", &[binary]);
+    assert!(ok, "nm failed: {said}");
+    assert!(
+        said.contains("_TtC15FerriteFSModule16FerriteExtension"),
+        "the extension class is gone: {said}"
+    );
+
+    // An ad-hoc signature: it verifies, and it does not pretend to carry the entitlement it cannot.
+    let (ok, said) = run(
+        &stage,
+        "codesign",
+        &["--verify", "--strict", "Ferrite.appex"],
+    );
+    assert!(ok, "the extension's signature does not verify: {said}");
+    let (_, said) = run(
+        &stage,
+        "codesign",
+        &["-d", "--entitlements", ":-", "Ferrite.appex"],
+    );
+    assert!(
+        !said.contains("com.apple.developer.fskit.fsmodule"),
+        "an ad-hoc signature cannot carry the FSKit entitlement, so it must not claim it: {said}"
+    );
 }
