@@ -1676,3 +1676,65 @@ NTFS volume". The node is the first whitespace-delimited field, nothing less.
 First run with a stale binary reproduced F-637 in the wild (`i/o error: Operation not permitted` at
 step 5); with the rebuilt binary the same step prints `$LogFile rewritten (262144 bytes; the old one
 was 0xff throughout)`.
+
+## Measuring the copy path — and a write that is silently dropped
+
+The question was the one a person asks with their hand on the mouse: how long does copying a folder
+onto a Windows disk take? Measured through a mount, default options, 768 MiB volume, release build:
+1 000 files × 4 KiB in **4.30 s** (233 files/s; the same tree into APFS is 0.14 s), 128 MiB with `cp`
+in **10.83 s** (12.4 MB/s), the same with `dd bs=1m` in 4.22 s (31.8 MB/s), and 128 MiB read back in
+0.15 s (850 MB/s). Published in `docs/performance.md`.
+
+The write side is a promise per RPC: macOS asks for `stable` writes on the ordinary `cp` path, and
+each one is a journalled transaction plus a barrier. The obvious lever is a bigger RPC — the server
+advertises 128 KiB in `FSINFO`, but the mount was never asking for it. Tried it:
+
+```
+"vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,rsize=131072,wsize=131072"
+```
+
+128 MiB dropped to **0.50 s (268 MB/s)**. It is not a speedup. On a fresh volume with that mount:
+`cp` of a 128 MiB file reported success in 0.00 s and created nothing; `ditto` of 1 000 files reported
+success and landed 86. A probe at the protocol layer (write 4 K / 16 K / 32 K / 64 K / 128 K twice,
+the second time at the end of what was already there) localises it: everything up to 64 KiB doubles
+the file correctly, and **a 128 KiB write at offset 131 072 is dropped while the reply says OK**.
+
+Decision taken without asking: the mount options are reverted (`git diff` clean), the numbers above
+are the real ones, and the defect is written down here rather than papered over. Enabling the option
+would have shipped a filesystem that reports success and loses data — the one failure this product
+cannot have. Next: pin it with a test at the protocol layer, fix the drop, then re-measure; the 8× is
+real once the bytes are, and 12.4 MB/s is what a folder copy actually costs today.
+
+Everything else in this area is unchanged and green: `make check` 33 suites, spec-lint 121/121, and
+`make devicecheck` (the device roundtrip) passes.
+
+## Measuring the copy path — and a write that is silently dropped
+
+The question was the one a person asks with their hand on the mouse: how long does copying a folder
+onto a Windows disk take? Measured through a mount, default options, 768 MiB volume, release build:
+1 000 files × 4 KiB in **4.30 s** (233 files/s; the same tree into APFS is 0.14 s), 128 MiB with `cp`
+in **10.83 s** (12.4 MB/s), the same with `dd bs=1m` in 4.22 s (31.8 MB/s), and 128 MiB read back in
+0.15 s (850 MB/s). Published in `docs/performance.md`.
+
+The write side is a promise per RPC: macOS asks for `stable` writes on the ordinary `cp` path, and
+each one is a journalled transaction plus a barrier. The obvious lever is a bigger RPC — the server
+advertises 128 KiB in `FSINFO`, but the mount was never asking for it. Tried it:
+
+```
+"vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,rsize=131072,wsize=131072"
+```
+
+128 MiB dropped to **0.50 s (268 MB/s)**. It is not a speedup. On a fresh volume with that mount:
+`cp` of a 128 MiB file reported success in 0.00 s and created nothing; `ditto` of 1 000 files reported
+success and landed 86. A probe at the protocol layer (write 4 K / 16 K / 32 K / 64 K / 128 K twice,
+the second time at the end of what was already there) localises it: everything up to 64 KiB doubles
+the file correctly, and **a 128 KiB write at offset 131 072 is dropped while the reply says OK**.
+
+Decision taken without asking: the mount options are reverted (`git diff` clean), the numbers above
+are the real ones, and the defect is written down here rather than papered over. Enabling the option
+would have shipped a filesystem that reports success and loses data — the one failure this product
+cannot have. Next: pin it with a test at the protocol layer, fix the drop, then re-measure; the 8× is
+real once the bytes are, and 12.4 MB/s is what a folder copy actually costs today.
+
+Everything else in this area is unchanged and green: `make check` 33 suites, spec-lint 121/121, and
+`make devicecheck` (the device roundtrip) passes.
