@@ -45,8 +45,12 @@ get is a build macOS pre-approves — hence the first-open warning, which is sta
 
 - They get a menu-bar app and a CLI that mount, read, write and eject real NTFS volumes, signed by
   nobody — so macOS will warn on first open and Gatekeeper will ask for a right-click → Open.
-- They do **not** get a double-clickable `.dmg` that installs silently, an FSKit volume that appears
-  in Disk Utility as a native filesystem, or an App Store listing.
+- They also get a `.dmg` (`make dmg`, and the release workflow attaches one to every tagged
+  release): open it, drag `Ferrite.app` to Applications, run `install-ferrite.sh` if they want the
+  command on their `PATH`. It is still ad-hoc signed and still not notarized, so the first open is
+  still a right-click → Open.
+- They do **not** get an installer that needs no click at all, an FSKit volume that appears in Disk
+  Utility as a native filesystem, or an App Store listing.
 - Mounting a **raw disk** asks for authorization in a system dialog (`authopen`), because macOS gives
   no unprivileged process access to `/dev/diskN` at all — not even a read. That dialog is Apple's,
   it names the device, and it lasts exactly as long as the mount. Images need no dialog.

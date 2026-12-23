@@ -1,0 +1,120 @@
+name: release
+
+# A tag makes a release, because that is the only thing a person can do deliberately.
+#
+# Everything here is unsigned-by-Apple on purpose: there is no Developer ID in this project and no
+# plan to buy one, so the artifacts are ad-hoc signed, checksummed, and say so. What this workflow
+# adds over `make dist` on a laptop is *witness*: a second machine that does not share our build
+# directory builds the same tree and publishes what it got, so a "works on my Mac" claim has a
+# second author. `scripts/dist.sh` — not this file — is still the only thing that decides what goes
+# in a release; this file only calls it, checks it, and uploads it.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # The claims are cheap to check and expensive to get wrong, so they gate the artifacts.
+  claims:
+    name: the tree still keeps its promises
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo run -q -p xtask -- spec-lint
+      - run: cargo test -p ferrite-core --test gate -- --nocapture
+
+  build:
+    name: build, verify, publish (arm64)
+    needs: claims
+    # arm64, because that is the architecture this build produces: the app, the extension and the
+    # CLI are all `Mach-O arm64` and there is no universal binary (no rustup on the developer
+    # machine that made the first release, and no reason to pretend otherwise here).
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          xcodebuild -version
+
+      - name: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: the archive and the image
+        run: |
+          make dist OUT="$PWD/dist"
+          make dmg OUT="$PWD/dist"
+
+      - name: what we are about to publish is what it says
+        run: |
+          set -eu
+          cd dist
+          shasum -a 256 -c ./*.zip.sha256
+          shasum -a 256 -c ./*.dmg.sha256
+          hdiutil verify ./*.dmg
+          # The archive's own checksums, inside the archive, on this machine too.
+          unzip -q ./*.zip -d unpacked
+          ( cd unpacked/Ferrite-* && shasum -a 256 -c SHA256SUMS )
+          # Ad-hoc is the only signature possible; anything else would be a surprise worth failing on.
+          codesign -dv unpacked/Ferrite-*/Ferrite.app 2>&1 | grep -q adhoc
+          # The binary runs on a machine that never built it.
+          ./unpacked/Ferrite-*/ferrite info /nonexistent.img 2>&1 | grep -q "i/o error"
+
+      - name: publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="$GITHUB_REF_NAME"
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$TAG" = "v$VERSION" || { echo "tag $TAG is not v$VERSION"; exit 1; }
+          notes=$(mktemp)
+          {
+            echo "Ferrite $VERSION for Apple silicon."
+            echo
+            echo "Unsigned by Apple: these artifacts are ad-hoc signed and not notarized, because this"
+            echo "project has no Developer ID. macOS will refuse the first launch until you right-click"
+            echo "the app and choose Open, or run \`xattr -d com.apple.quarantine\` on it."
+            echo
+            echo "Verify before you trust: \`shasum -a 256 -c <file>.sha256\`."
+            echo "Install the command line tool: \`./install.sh --prefix ~/.local\` from the archive."
+            echo
+            echo "The FSKit extension is included and will not load without entitlements we cannot sign;"
+            echo "mounting goes through the loopback NFS server instead. See RELEASE.md."
+          } > "$notes"
+          gh release create "$TAG" \
+            --title "Ferrite $VERSION" \
+            --notes-file "$notes" \
+            dist/*.zip dist/*.zip.sha256 dist/*.dmg dist/*.dmg.sha256
+
+      - name: keep the artifacts even when the tag check fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-release
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: warn

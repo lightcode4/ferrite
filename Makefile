@@ -164,6 +164,10 @@ dist:
 
 # Proves the archive above is what it says: contents, checksums, ad-hoc signatures, a dry-run
 # installer that writes nothing, and a binary that runs outside the build tree.
+# The same build as a disk image: drag-and-drop, still ad-hoc signed, still not notarized (F-614).
+dmg:
+	./scripts/dmg.sh $(if $(OUT),--out $(OUT),)
+
 distcheck:
 	$(CARGO) test -p ferrite-cli --test dist -- --ignored --test-threads=1
 

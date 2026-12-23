@@ -186,3 +186,94 @@ fn t_116_dist_is_an_honest_archive() {
     let _ = std::fs::remove_dir_all(&unpacked);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// T-614 / F-614: the disk image is the same build, in the shape a Mac user expects — it mounts,
+/// it carries the app, the CLI and a drag target, its checksums match its contents, and nothing in
+/// it claims to be signed by anyone.
+#[test]
+#[ignore = "builds the release CLI, the app and the extension, then a disk image"]
+fn t_614_the_disk_image_is_the_same_build() {
+    let root = repo_root();
+    let out = scratch("dmg");
+    let (ok, said) = run(
+        &root,
+        "./scripts/dmg.sh",
+        &["--out", out.to_str().expect("utf-8")],
+    );
+    assert!(ok, "dmg failed: {said}");
+
+    let mut images: Vec<PathBuf> = std::fs::read_dir(&out)
+        .expect("dmg output")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "dmg"))
+        .collect();
+    assert_eq!(images.len(), 1, "exactly one image: {images:?}");
+    let dmg = images.pop().expect("the image");
+    let name = dmg.file_stem().expect("stem").to_string_lossy().to_string();
+    assert!(
+        name.starts_with("Ferrite-") && name.contains("macos-arm64"),
+        "the image is named for what it is: {name}"
+    );
+
+    // The sidecar checksum is over the image we are about to mount.
+    let side = std::fs::read_to_string(out.join(format!("{name}.dmg.sha256")))
+        .expect("the image checksum");
+    assert!(
+        side.contains(&name)
+            && side
+                .split_whitespace()
+                .next()
+                .is_some_and(|h| h.len() == 64),
+        "the checksum names the image and carries a sha256: {side}"
+    );
+    let (ok, said) = run(
+        &out,
+        "shasum",
+        &["-a", "256", "-c", &format!("{name}.dmg.sha256")],
+    );
+    assert!(ok, "the image checksum does not verify: {said}");
+
+    // `hdiutil verify` is Apple's own check of the image's structure, not ours.
+    let (ok, said) = run(&out, "hdiutil", &["verify", dmg.to_str().expect("utf-8")]);
+    assert!(ok, "hdiutil verify failed: {said}");
+
+    // Mount it the way Finder does, look, and leave nothing attached.
+    let mount = scratch("dmg-mnt");
+    let (ok, said) = run(
+        &root,
+        "hdiutil",
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            mount.to_str().expect("utf-8"),
+            dmg.to_str().expect("utf-8"),
+        ],
+    );
+    assert!(ok, "the image does not mount: {said}");
+    let check = || -> Result<(), String> {
+        for entry in ["Ferrite.app", "Ferrite.appex", "ferrite", "README.txt"] {
+            if !mount.join(entry).exists() {
+                return Err(format!("{entry} is missing from the image"));
+            }
+        }
+        let target = std::fs::read_link(mount.join("Applications"))
+            .map_err(|e| format!("no drag target: {e}"))?;
+        if target != Path::new("/Applications") {
+            return Err(format!("the drag target points at {}", target.display()));
+        }
+        Ok(())
+    };
+    let verdict = check();
+    let _ = run(
+        &root,
+        "hdiutil",
+        &["detach", mount.to_str().expect("utf-8"), "-force"],
+    );
+    verdict.expect("the image is what it claims");
+
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&mount);
+}

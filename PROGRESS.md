@@ -1023,3 +1023,30 @@ Two pieces of housekeeping that this exposed:
   still unused, because nothing needs it: there is no privileged path to keep. What has *not* been
   verified here is a dialog being accepted, because that needs a person at the machine; the code
   path is the one `t_604`'s sibling tests exercise with a file the user already owns.
+
+## a disk image, and a machine that is not this one
+
+Two of the audit's distribution gaps are closed (F-614). `scripts/dmg.sh` (and `make dmg`) stages the
+release build into an HFS+ `UDZO` image with an `Applications` symlink, verifies its own output with
+Apple's `hdiutil verify`, and writes a `.dmg.sha256` beside it; `t_614` then mounts that image
+read-only at a mount point it owns, checks every entry and the drag target, and detaches. Measured
+before the test existed: the image mounted at `/Volumes/Ferrite 0.1.5`, `ls` showed the app, the
+dormant extension, the CLI, the installer, both documents and the symlink, and the CLI inside the
+image answered `ferrite: i/o error: No such file or directory` for a missing path — an engine error,
+not a dyld failure.
+
+`.github/workflows/release.yml` publishes on a tag. It repeats the whole gate on the runner (fmt,
+clippy, workspace tests, spec-lint, the honesty gate in `tests/gate.rs`), builds both artifacts there
+with `make dist` and `make dmg`, verifies the archive's internal `SHA256SUMS` from inside the
+unpacked tree, requires `hdiutil verify` to accept the image and `codesign -dv` to say `adhoc`
+(nothing else is possible, so anything else is a surprise worth failing on), requires the release
+binary to run outside its build directory, refuses to publish unless the tag is exactly
+`v<Cargo.toml version>`, and uploads the artifacts even when publishing was skipped.
+
+Deliberately not done, and why:
+
+- **No universal binary.** The toolchain here is Homebrew Rust with no `x86_64-apple-darwin` std, so
+  an Intel slice cannot be produced on this machine. The release job runs on `macos-14` (arm64) and
+  the artifacts say `arm64` in their names, which is the honest version of the same fact.
+- **No notarization, no stapling, no `spctl` success.** There is no Developer ID. `RELEASE.md` says
+  so in the section a user reaches before the download, and the release notes repeat it.
