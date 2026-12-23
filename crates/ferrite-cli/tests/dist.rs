@@ -229,7 +229,7 @@ fn t_614_the_disk_image_is_the_same_build() {
     let dmg = images.pop().expect("the image");
     let name = dmg.file_stem().expect("stem").to_string_lossy().to_string();
     assert!(
-        name.starts_with("Ferrite-") && name.contains("macos-arm64"),
+        name.starts_with("Ferrite-") && name.contains("macos-universal"),
         "the image is named for what it is: {name}"
     );
 
