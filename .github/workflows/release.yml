@@ -103,10 +103,21 @@ jobs:
             echo "The FSKit extension is included and will not load without entitlements we cannot sign;"
             echo "mounting goes through the loopback NFS server instead. See RELEASE.md."
           } > "$notes"
-          gh release create "$TAG" \
-            --title "Ferrite $VERSION" \
-            --notes-file "$notes" \
-            dist/*.zip dist/*.zip.sha256 dist/*.dmg dist/*.dmg.sha256
+          # A re-tag has to be able to refresh a release that already exists: `gh release create`
+          # refuses a tag it has published before ("a release with the same tag name already
+          # exists"), which is exactly what happens when the first attempt failed after publishing,
+          # or when a tag is moved onto a newer commit. Upload with --clobber and rewrite the notes
+          # instead of failing the job on a release that is already there and already correct.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/*.zip dist/*.zip.sha256 dist/*.dmg dist/*.dmg.sha256 --clobber
+            gh release edit "$TAG" --title "Ferrite $VERSION" --notes-file "$notes"
+          else
+            gh release create "$TAG" \
+              --title "Ferrite $VERSION" \
+              --notes-file "$notes" \
+              dist/*.zip dist/*.zip.sha256 dist/*.dmg dist/*.dmg.sha256
+          fi
 
       - name: keep the artifacts even when the tag check fails
         if: always()
