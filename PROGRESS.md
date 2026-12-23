@@ -1278,3 +1278,28 @@ metadata without ever showing Windows a `._` file.
 
 Verification: `t_621_a_sidecar_is_remembered_and_never_written` drives the whole life of a sidecar over
 the wire; `make check` green; spec-lint 105/105.
+
+## F-622 — the sidecar's bytes go onto the file, in `AFP_AfpInfo`
+
+F-621's trade was explicit: tags were accepted and dropped. Closing that, the bytes a client writes into
+`._name` are buffered and, at COMMIT, stored in an `AFP_AfpInfo` named stream on the target file — the
+name Apple's own NTFS driver uses. LOOKUP, GETATTR and READ serve them back with their real size, so a
+remount still shows the metadata; SETATTR truncates them; REMOVE deletes the stream, because that is how
+a client deletes tags. The sidecar is still not a directory entry, so Windows sees one file and no `._`
+junk.
+
+Cost, measured with a new `xtask bench --xattrs N`: **2673 us** to store a 4 KiB stream on a file-backed
+image with the product's barrier commit, **62 us** to read it back. A folder copy of 100 files went
+1.32 s → 1.74 s when every file carries metadata — the price of one commit per file, not of a second
+file.
+
+The test is a remount: it writes an AppleDouble header through a sidecar, commits, stops the server the
+way a clean unmount does, starts a new server on the same blocks, and requires the sidecar back with
+exactly those bytes — then removes it and opens the volume directly to prove the stream existed on
+`/notes.txt` and went away with it.
+
+One trap worth recording: `Harness` used to leave a volume dirty when dropped, because the server's
+`end_session` had not run yet; the remount test needs `Harness::close`, which stops the server and joins
+its thread before the blocks are read.
+
+Verification: `t_622_a_sidecar_s_metadata_survives_a_remount`; `make check` green; spec-lint 106/106.

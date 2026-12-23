@@ -45,6 +45,12 @@ const NF3LNK: u32 = 5;
 /// Largest single READ/WRITE we advertise; the client will not ask for more.
 pub const MAX_IO: u32 = 128 * 1024;
 
+/// The named `$DATA` stream that keeps a sidecar's bytes on the file it belongs to (F-622).
+///
+/// `AFP_AfpInfo` is the name Apple's own NTFS driver uses for Finder metadata, so a disk written here
+/// carries tags to a Mac that mounts it through NTFS-3G or Paragon, and Windows shows one file.
+pub const SIDECAR_STREAM: &str = "AFP_AfpInfo";
+
 /// Everything a request needs: the engine, how to present it, and the handle table.
 pub struct State {
     pub volume: Volume,
@@ -61,6 +67,8 @@ pub struct State {
     /// `sidecar_of`. They are answered here instead of being made into files, so a folder copy
     /// creates one NTFS file per file instead of two, and Windows never sees `._` junk (F-621).
     pub sidecars: std::collections::HashSet<String>,
+    /// Sidecar bytes the client has written but not yet committed, by sidecar path (F-622).
+    pub pending: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl State {
@@ -92,6 +100,7 @@ impl State {
             serial,
             export,
             sidecars: std::collections::HashSet::new(),
+            pending: std::collections::HashMap::new(),
         }
     }
 
@@ -112,22 +121,48 @@ impl State {
         Some((parent, target))
     }
 
-    /// A stand-in for a sidecar the client asked about: the target's identity, but empty.
+    /// `/a/b` + `c` → `/a/b/c`, and `/` + `c` → `/c`.
+    fn joined(parent: &str, target: &str) -> String {
+        if parent.is_empty() || parent == "/" {
+            format!("/{target}")
+        } else {
+            format!("{parent}/{target}")
+        }
+    }
+
+    /// The bytes a sidecar holds right now: what the client wrote in this session, else what the
+    /// target's `AFP_AfpInfo` stream kept from an earlier one (F-622).
+    fn sidecar_data(&self, path: &str) -> Vec<u8> {
+        if let Some(bytes) = self.pending.get(path) {
+            return bytes.clone();
+        }
+        let Some((parent, target)) = Self::sidecar_of(path) else {
+            return Vec::new();
+        };
+        self.volume
+            .get_xattr(&Self::joined(parent, target), SIDECAR_STREAM)
+            .unwrap_or_default()
+    }
+
+    /// Does the client see this sidecar? While it is live in this session, or while its target
+    /// carries stored metadata from an earlier one (F-622), so tags survive a remount.
+    fn sidecar_present(&self, path: &str) -> bool {
+        self.sidecars.contains(path) || !self.sidecar_data(path).is_empty()
+    }
+
+    /// A stand-in for a sidecar the client asked about: the target's identity, sized to the
+    /// metadata it holds.
     ///
     /// The client uses the attributes only to size its cache of the metadata file, so the file id may
     /// be the target's and the size must be zero. Returning the target's own size would make Finder
     /// read `._name` as a copy of the file.
     fn sidecar_entry(&self, path: &str) -> Option<Entry> {
         let (parent, target) = Self::sidecar_of(path)?;
-        let full = if parent.is_empty() || parent == "/" {
-            format!("/{target}")
-        } else {
-            format!("{parent}/{target}")
-        };
+        let full = Self::joined(parent, target);
         let mut e = self.entry(&full).ok()?;
         e.name = path.rsplit('/').next().unwrap_or(&e.name).to_string();
-        e.size = 0;
-        e.alloc_size = 0;
+        e.size = self.sidecar_data(path).len() as u64;
+        e.alloc_size = e.size;
         e.is_dir = false;
         e.is_symlink = false;
         Some(e)
@@ -261,10 +296,10 @@ impl State {
             Err(code) => return fail(code),
         };
         let mut w = Writer::with_capacity(128);
-        // A sidecar exists only while the client is using it (F-621), and it is always empty.
+        // A sidecar is answered from memory, sized to the metadata it holds (F-621, F-622).
         if Self::sidecar_of(&path).is_some() {
             return match self.sidecar_entry(&path) {
-                Some(e) if self.sidecars.contains(&path) => {
+                Some(e) if self.sidecar_present(&path) => {
                     w.u32(NFS3_OK);
                     self.fattr(&mut w, &e);
                     w.bytes
@@ -304,7 +339,7 @@ impl State {
         if Self::sidecar_of(&path).is_some() {
             let post = self.post_attr(&dir);
             return match self.sidecar_entry(&path) {
-                Some(e) if self.sidecars.contains(&path) => {
+                Some(e) if self.sidecar_present(&path) => {
                     let fh = self.handles.intern(&path, e.record);
                     let mut w = Writer::with_capacity(160);
                     w.u32(NFS3_OK);
@@ -371,9 +406,10 @@ impl State {
         };
         let offset = r.u64().unwrap_or(0);
         let count = r.u32().unwrap_or(0).min(MAX_IO);
-        // A sidecar reads as an empty file (F-621): its bytes were accepted and not kept.
+        // A sidecar reads back the metadata it holds — what the client wrote, or what the target's
+        // named stream kept from an earlier session (F-621, F-622).
         if Self::sidecar_of(&path).is_some() {
-            let mut w = Writer::with_capacity(160);
+            let mut w = Writer::with_capacity(224);
             w.u32(NFS3_OK).bool(true);
             match self.sidecar_entry(&path) {
                 Some(e) => self.fattr(&mut w, &e),
@@ -381,9 +417,12 @@ impl State {
                     w.bool(false);
                 }
             }
-            w.u32(0);
+            let data = self.sidecar_data(&path);
+            let start = (offset as usize).min(data.len());
+            let len = (count as usize).min(data.len() - start);
+            w.u32(len as u32);
             w.bool(true);
-            w.opaque(&[]);
+            w.opaque(&data[start..start + len]);
             return w.bytes;
         }
         let entry = match self.entry(&path) {
@@ -394,16 +433,6 @@ impl State {
             return fail(NFS3ERR_ISDIR);
         }
         let size = entry.size;
-        // A sidecar holds nothing we keep, so it reads as empty (F-621).
-        if Self::sidecar_of(&path).is_some() {
-            let mut w = Writer::with_capacity(160);
-            w.u32(NFS3_OK).bool(true);
-            self.fattr(&mut w, &entry);
-            w.u32(0);
-            w.bool(true);
-            w.opaque(&[]);
-            return w.bytes;
-        }
         let want = count.min(size.saturating_sub(offset) as u32);
         let data = if want == 0 {
             Vec::new()
@@ -445,11 +474,19 @@ impl State {
         if before.as_ref().is_some_and(|e| e.is_dir) {
             return fail(NFS3ERR_ISDIR);
         }
-        // A sidecar accepts its bytes and keeps none of them (F-621): the extended attributes it
-        // carries have no home on NTFS, and storing them as files is what made a folder copy create
-        // two files per file. The reply is `FILE_SYNC` because there is nothing to be unsure about.
+        // A sidecar's bytes are kept in memory and committed to the target's `AFP_AfpInfo` stream
+        // (F-621, F-622): storing them as files is what made a folder copy create two files per
+        // file, but dropping them loses Finder tags. The reply is `FILE_SYNC` because the bytes are
+        // ours to keep; `commit` is where they land.
         if Self::sidecar_of(&path).is_some() {
             self.sidecars.insert(path.clone());
+            let at = offset as usize;
+            let held = self.sidecar_data(&path);
+            let buf = self.pending.entry(path.clone()).or_insert(held);
+            if buf.len() < at + data.len() {
+                buf.resize(at + data.len(), 0);
+            }
+            buf[at..at + data.len()].copy_from_slice(&data);
             let mut w = Writer::with_capacity(160);
             w.u32(NFS3_OK);
             let wcc = self.wcc(&path, before.as_ref());
@@ -663,8 +700,17 @@ impl State {
             None => return fail(NFS3ERR_INVAL),
         };
         let path = self.child(&dir, &name);
-        // Removing a sidecar forgets it; there is no file to unlink (F-621).
-        if Self::sidecar_of(&path).is_some() && self.sidecars.remove(&path) {
+        // Removing a sidecar forgets it and drops the metadata it kept — deleting `._name` is how a
+        // client removes tags, so the stream goes too (F-621, F-622).
+        if Self::sidecar_of(&path).is_some() && self.sidecar_present(&path) {
+            self.sidecars.remove(&path);
+            self.pending.remove(&path);
+            if let Some((parent, target)) = Self::sidecar_of(&path) {
+                let full = Self::joined(parent, target);
+                if self.volume.get_xattr(&full, SIDECAR_STREAM).is_ok() {
+                    let _ = self.volume.remove_xattr(&full, SIDECAR_STREAM);
+                }
+            }
             let mut w = Writer::with_capacity(96);
             w.u32(NFS3_OK);
             let wcc = self.wcc(&dir, None);
@@ -969,6 +1015,46 @@ impl State {
         };
         let _offset = r.u64();
         let _count = r.u32();
+        // Committing a sidecar is where its bytes become durable: they go into the target's
+        // `AFP_AfpInfo` named stream, replacing what was there (F-622). Identical bytes are left
+        // alone, so a client that commits repeatedly does not pay for it repeatedly.
+        if Self::sidecar_of(&path).is_some() {
+            if let Some(bytes) = self.pending.remove(&path) {
+                if let Some((parent, target)) = Self::sidecar_of(&path) {
+                    let full = Self::joined(parent, target);
+                    let already = self
+                        .volume
+                        .get_xattr(&full, SIDECAR_STREAM)
+                        .unwrap_or_default();
+                    if !bytes.is_empty() && bytes != already {
+                        let stored = self.volume.set_xattr(&full, SIDECAR_STREAM, &bytes);
+                        if std::env::var_os("FERRITE_NFS_TRACE3").is_some() {
+                            eprintln!(
+                                "sidecar stored: {} bytes={} into {:?} {}",
+                                full,
+                                bytes.len(),
+                                SIDECAR_STREAM,
+                                if stored.is_ok() { "ok" } else { "failed" }
+                            );
+                        }
+                        if let Err(e) = stored {
+                            self.pending.insert(path.clone(), bytes);
+                            return status_reply(&e, |w| {
+                                let wcc = self.wcc(&path, None);
+                                w.bytes.extend_from_slice(&wcc.bytes);
+                            });
+                        }
+                    }
+                }
+            }
+            self.sidecars.insert(path.clone());
+            let mut w = Writer::with_capacity(128);
+            w.u32(NFS3_OK);
+            let wcc = self.wcc(&path, None);
+            w.bytes.extend_from_slice(&wcc.bytes);
+            w.raw_padded(&[0u8; 8]);
+            return w.bytes;
+        }
         match self.volume.sync() {
             Ok(()) => {
                 let mut w = Writer::with_capacity(128);
@@ -994,13 +1080,17 @@ impl State {
             return fail(NFS3ERR_ROFS);
         }
         let before = self.entry(&path).ok();
-        // A sidecar has nothing to truncate and no attributes of its own (F-621).
+        // A sidecar can be truncated, and that is the client discarding metadata it wrote (F-622).
         if Self::sidecar_of(&path).is_some() {
             let sattr = match parse_sattr(r) {
                 Some(s) => s,
                 None => return fail(NFS3ERR_INVAL),
             };
-            let _ = sattr;
+            if let Some(size) = sattr.size {
+                let mut buf = self.sidecar_data(&path);
+                buf.resize(size as usize, 0);
+                self.pending.insert(path.clone(), buf);
+            }
             let mut w = Writer::with_capacity(96);
             w.u32(NFS3_OK);
             let wcc = self.wcc(&path, before.as_ref());

@@ -73,13 +73,22 @@ struct Harness {
     stream: TcpStream,
     stop: Arc<AtomicBool>,
     _wal: std::path::PathBuf,
+    /// The volume's blocks, so a test can shut the server down and open what it wrote (F-622).
+    dev: Arc<MemDevice>,
+    /// The server thread, so a test can wait for it to close the volume before looking at it.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Harness {
     fn start(read_only: bool) -> Self {
-        let bytes = image_bytes();
+        Self::start_with(read_only, image_bytes())
+    }
+
+    /// Start a server on an image a previous run left behind — a remount, from the client's side.
+    fn start_with(read_only: bool, bytes: Vec<u8>) -> Self {
         let dir = wal_dir(if read_only { "ro" } else { "rw" });
         let dev = Arc::new(MemDevice::new(bytes));
+        let blocks = dev.clone();
         let wal = Arc::new(Wal::open(&dir).expect("wal"));
         let volume = Volume::open_rw(dev, wal).expect("open rw");
         let mut state = State::new(
@@ -95,7 +104,7 @@ impl Harness {
         let addr = server.local_addr().expect("addr");
         let stop = server.stop_flag();
         let shared = Arc::new(Mutex::new(state));
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let _ = server.run(shared);
         });
 
@@ -117,7 +126,19 @@ impl Harness {
             stream,
             stop,
             _wal: dir,
+            dev: blocks,
+            thread: Some(thread),
         }
+    }
+
+    /// Stop the server the way a clean unmount does — `end_session` runs, the journal closes, the
+    /// dirty flag clears — and then hand back the blocks it left.
+    fn close(mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.dev.snapshot()
     }
 }
 
@@ -791,14 +812,15 @@ fn t_621_a_sidecar_is_remembered_and_never_written() {
     assert_eq!(st, 0);
     assert_eq!(committed, Some(FILE_SYNC));
 
-    // It reads back as empty, and it is still zero-sized afterwards.
-    assert_eq!(read_file(&mut h, &sidecar_fh), Vec::<u8>::new());
+    // It reads back what was written, and its size says so (F-622 keeps the bytes in the target's
+    // named stream; F-621 is what keeps them out of the directory).
+    assert_eq!(read_file(&mut h, &sidecar_fh), vec![0x41u8; 4096]);
     let mut args = Writer::new();
     args.opaque(&sidecar_fh);
     let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
     assert_eq!(status(&body), 0);
     let attr = fattr(&mut Reader::new(&body[4..]));
-    assert_eq!(attr.size, 0, "the write was not stored anywhere");
+    assert_eq!(attr.size, 4096, "the metadata is 4 KiB");
 
     // The whole point: no `._notes.txt` exists as an entry on the volume.
     let (st, _) = lookup(&mut h, &root, "._notes.txt");
@@ -825,4 +847,111 @@ fn t_621_a_sidecar_is_remembered_and_never_written() {
     let (st, fh) = lookup(&mut h, &root, "notes.txt");
     assert_eq!(st, 0);
     assert_eq!(read_file(&mut h, &fh), b"ferrite over nfs\n");
+}
+
+/// T-622 / F-622: the metadata in a sidecar is stored on the file it describes, in an `AFP_AfpInfo`
+/// named stream, so it comes back after a remount — and the directory still holds one entry per file
+/// with no `._` name anywhere.
+#[test]
+fn t_622_a_sidecar_s_metadata_survives_a_remount() {
+    // Finder's AppleDouble header is 8 bytes of magic, 8 of version, then the entries. The contents
+    // do not matter to us — we keep them opaquely — so a recognisable pattern will do.
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0x00, 0x05, 0x16, 0x07]);
+    header.extend_from_slice(&0x0002_0000u32.to_be_bytes());
+    header.resize(256, 0xAF);
+
+    let first = {
+        let mut h = Harness::start(false);
+        let root = mount_root(&mut h);
+        let (st, _) = lookup(&mut h, &root, "notes.txt");
+        assert_eq!(st, 0, "the fixture file is there");
+
+        let mut args = Writer::new();
+        args.opaque(&root).string("._notes.txt").u32(0);
+        args.bytes.extend_from_slice(&sattr_empty().bytes);
+        args.u32(0).u32(0).u32(0).u32(0);
+        let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+        assert_eq!(status(&body), 0, "CREATE of a sidecar succeeds");
+        let mut r = Reader::new(&body);
+        let _ = r.u32();
+        assert!(r.bool().expect("handle present"));
+        let sidecar = r.opaque().expect("handle").to_vec();
+
+        let (st, said) = write_file_stable(&mut h, &sidecar, 0, &header, FILE_SYNC);
+        assert_eq!(st, 0);
+        assert_eq!(said, Some(FILE_SYNC));
+
+        // COMMIT is where the bytes are supposed to land: on the file the sidecar describes.
+        let mut args = Writer::new();
+        args.opaque(&sidecar).u64(0).u32(header.len() as u32);
+        let body = nfs(&mut h.stream, NFSPROC_COMMIT, &args.bytes);
+        assert_eq!(status(&body), 0, "COMMIT of a sidecar succeeds");
+
+        h.close()
+    };
+
+    // A remount: the same blocks, a server that has never seen this session.
+    let mut h = Harness::start_with(false, first.clone());
+    let root = mount_root(&mut h);
+    let (st, sidecar) = lookup(&mut h, &root, "._notes.txt");
+    assert_eq!(st, 0, "the sidecar is visible again after a remount");
+    assert_eq!(
+        read_file(&mut h, &sidecar),
+        header,
+        "and it holds exactly the metadata that was written"
+    );
+
+    // It is still not a file on the volume: one entry for the real file, and no `._` in a listing.
+    let listing = {
+        let mut args = Writer::new();
+        args.opaque(&root).string("").u32(0);
+        let body = nfs(&mut h.stream, NFSPROC_READDIRPLUS, &args.bytes);
+        assert_eq!(status(&body), 0);
+        String::from_utf8_lossy(&body).to_string()
+    };
+    assert!(
+        !listing.contains("._notes.txt"),
+        "the directory still holds one entry per file"
+    );
+
+    // Removing the sidecar is how a client deletes tags, so the stored metadata goes with it.
+    let mut args = Writer::new();
+    args.opaque(&root).string("._notes.txt");
+    let body = nfs(&mut h.stream, NFSPROC_REMOVE, &args.bytes);
+    assert_eq!(status(&body), 0);
+    let (st, _) = lookup(&mut h, &root, "._notes.txt");
+    assert_eq!(st, 2, "the sidecar is gone");
+
+    let after = h.close();
+
+    // Open the blocks directly: the metadata lived in `notes.txt`'s `AFP_AfpInfo` stream, and the
+    // file's own contents never moved.
+    for (bytes, expect_stream, why) in [
+        (first, true, "the stream is on the target file"),
+        (after, false, "removing the sidecar removed the stream"),
+    ] {
+        let dir = wal_dir("t622");
+        let wal = Arc::new(Wal::open(&dir).expect("wal"));
+        let vol = Volume::open_rw(Arc::new(MemDevice::new(bytes)), wal).expect("open");
+        let xattrs = vol.list_xattrs("/notes.txt").unwrap_or_default();
+        assert_eq!(
+            xattrs.iter().any(|n| n == "AFP_AfpInfo"),
+            expect_stream,
+            "{why}: {xattrs:?}"
+        );
+        if expect_stream {
+            assert_eq!(
+                vol.get_xattr("/notes.txt", "AFP_AfpInfo").expect("read"),
+                header,
+                "the stream holds the sidecar's bytes"
+            );
+        }
+        assert_eq!(
+            vol.read_file("/notes.txt").expect("read"),
+            b"ferrite over nfs\n",
+            "and the file itself is untouched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

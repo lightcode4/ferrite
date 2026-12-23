@@ -38,6 +38,7 @@ fn main() -> std::process::ExitCode {
             let mut commit = String::from("barrier");
             let mut json = false;
             let mut image: Option<String> = None;
+            let mut xattrs = 0usize;
             let rest: Vec<String> = args.collect();
             let mut i = 0;
             while i < rest.len() {
@@ -61,6 +62,16 @@ fn main() -> std::process::ExitCode {
                         commit = rest.get(i + 1).cloned().unwrap_or_else(|| "barrier".into());
                         i += 2;
                     }
+                    // AppleDouble sidecars are what macOS writes beside every file it creates; this
+                    // is what storing one costs, since F-622 keeps them in a named stream instead of
+                    // a second file.
+                    "--xattrs" => {
+                        xattrs = rest
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(xattrs);
+                        i += 2;
+                    }
                     // One line, for a script or a document that quotes these numbers.
                     "--json" => {
                         json = true;
@@ -79,7 +90,7 @@ fn main() -> std::process::ExitCode {
                     }
                 }
             }
-            match bench(files, kib * 1024, &commit, json, image.as_deref()) {
+            match bench(files, kib * 1024, &commit, json, image.as_deref(), xattrs) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("bench: {e}");
@@ -89,7 +100,7 @@ fn main() -> std::process::ExitCode {
         }
         Some(other) => {
             eprintln!(
-                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K] [--commit barrier|full|none] [--json]\n                              create/read/list/unlink timing on an in-memory volume"
+                "xtask: unknown task {other:?}\n  spec-lint [--strict]         every F-xxx has one T-xxx and a real test\n  bench [--files N] [--kb K] [--commit barrier|full|none] [--xattrs N] [--json]\n                              create/read/list/unlink timing on an in-memory volume"
             );
             std::process::ExitCode::from(2)
         }
@@ -122,6 +133,9 @@ struct BenchNumbers {
     walk_s: f64,
     unlink_s: f64,
     bulk_s: f64,
+    xattr_n: usize,
+    xattr_s: f64,
+    xattr_read_s: f64,
 }
 
 impl BenchNumbers {
@@ -142,7 +156,8 @@ impl BenchNumbers {
                 "\"read_files_per_s\":{:.0},\"read_mib_per_s\":{:.1},",
                 "\"enumerate_entries_per_s\":{:.0},",
                 "\"unlink_files_per_s\":{:.0},",
-                "\"bulk_files_per_s\":{:.0},\"bulk_mib_per_s\":{:.1}}}"
+                "\"bulk_files_per_s\":{:.0},\"bulk_mib_per_s\":{:.1},",
+                "\"xattr_n\":{},\"xattr_per_s\":{:.0},\"xattr_us_each\":{:.0}}}"
             ),
             self.files,
             self.file_bytes,
@@ -157,6 +172,9 @@ impl BenchNumbers {
             Self::per_second(self.files, self.unlink_s),
             Self::per_second(self.files, self.bulk_s),
             Self::mib((self.files * self.file_bytes) as f64) / self.bulk_s.max(1e-9),
+            self.xattr_n,
+            Self::per_second(self.xattr_n, self.xattr_s),
+            self.xattr_s * 1e6 / (self.xattr_n.max(1) as f64),
         )
     }
 }
@@ -172,6 +190,7 @@ fn bench(
     commit: &str,
     json: bool,
     image_path: Option<&str>,
+    xattrs: usize,
 ) -> Result<(), String> {
     if files == 0 || size == 0 {
         return Err("--files and --kb must be positive".into());
@@ -288,6 +307,36 @@ fn bench(
         .map_err(|e| format!("bulk create: {e}"))?;
     let bulk_s = t.elapsed().as_secs_f64();
 
+    // What a sidecar costs when the client writes one: create the file, store 4 KiB of metadata in
+    // its `AFP_AfpInfo` stream (F-622), read it back. The 4 KiB is Finder's page size, not ours.
+    let mut xattr_s = 0.0;
+    let mut xattr_read_s = 0.0;
+    if xattrs > 0 {
+        let header = vec![0xAFu8; 4096];
+        let t = Instant::now();
+        for n in 0..xattrs {
+            let name = format!("/m{n:06}.bin");
+            if !vol.lookup(&name).is_ok() {
+                w.create_file("/", &name[1..], b"")
+                    .map_err(|e| format!("create m{n}: {e}"))?;
+            }
+            vol.set_xattr(&name, "AFP_AfpInfo", &header)
+                .map_err(|e| format!("set_xattr m{n}: {e}"))?;
+        }
+        xattr_s = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        for n in 0..xattrs {
+            let name = format!("/m{n:06}.bin");
+            let got = vol
+                .get_xattr(&name, "AFP_AfpInfo")
+                .map_err(|e| format!("get_xattr m{n}: {e}"))?;
+            if got != header {
+                return Err(format!("metadata on m{n} came back changed"));
+            }
+        }
+        xattr_read_s = t.elapsed().as_secs_f64();
+    }
+
     let numbers = BenchNumbers {
         files,
         file_bytes: size,
@@ -301,6 +350,9 @@ fn bench(
         walk_s,
         unlink_s,
         bulk_s,
+        xattr_n: xattrs,
+        xattr_s,
+        xattr_read_s,
     };
 
     if json {
@@ -348,6 +400,22 @@ fn bench(
             BenchNumbers::per_second(files, bulk_s),
             BenchNumbers::mib((files * size) as f64) / bulk_s.max(1e-9)
         );
+        if numbers.xattr_n > 0 {
+            println!(
+                "metadata  {:>7} streams {:>7.1} MiB  {:>8.3}s  {:>8.0} writes/s  {:>7.0} us each",
+                numbers.xattr_n,
+                (numbers.xattr_n * 4096) as f64 / (1 << 20) as f64,
+                numbers.xattr_s,
+                BenchNumbers::per_second(numbers.xattr_n, numbers.xattr_s),
+                numbers.xattr_s * 1e6 / numbers.xattr_n as f64
+            );
+            println!(
+                "          {:>7} reads                   {:>8.3}s  {:>8.0} reads/s",
+                numbers.xattr_n,
+                numbers.xattr_read_s,
+                BenchNumbers::per_second(numbers.xattr_n, numbers.xattr_read_s)
+            );
+        }
         if numbers.commit != "barrier" {
             println!(
                 "note      commit strategy is {:?}, not the product's barrier",
@@ -554,7 +622,8 @@ mod tests {
             std::env::temp_dir().join(format!("ferrite-bench-t620-{}.img", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let text = path.to_str().expect("utf-8 temp path");
-        super::bench(20, 4096, "none", true, Some(text)).expect("file-backed bench");
+        super::bench(20, 4096, "none", true, Some(text), 20).expect("file-backed bench");
+        // `--xattrs 20` adds one file per stored stream, and those files are meant to survive.
         let bytes = std::fs::metadata(&path).expect("the image exists").len();
         assert!(
             bytes >= 64 << 20,
@@ -571,8 +640,8 @@ mod tests {
         // batched file — an image that can be read back, not just a file of the right size.
         assert_eq!(
             entries.len(),
-            21,
-            "seed plus 20 batched names: {}",
+            21 + 20,
+            "seed plus 20 batched names plus 20 metadata files: {}",
             entries.len()
         );
         assert!(entries.iter().any(|e| e.name == "seed.txt"));

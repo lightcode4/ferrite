@@ -227,3 +227,23 @@ table. It is never written to the volume, never appears in a listing, and always
 The trade, stated plainly: Finder tags and other xattrs sent through the mount are **accepted and not
 stored**. Keeping them is the next step — write the sidecar's bytes to an NTFS named stream
 (`name:AFP_AfpInfo`) at COMMIT, where the engine already has a tested `set_stream`.
+
+## F-622: tags come back, without a second file
+
+F-621 made a folder copy one file per file by answering `._name` from memory — and dropping what the
+client put in it. The bytes now go where Apple's own NTFS driver puts them: a named `$DATA` stream
+`AFP_AfpInfo` on the file they describe.
+
+| measured | value |
+|---|---|
+| store one 4 KiB stream (file-backed image, barrier commit) | **2673 us** |
+| read it back | **62 us** |
+| 100 plain files through the mount (`cp -R`) | 1.32 s — 13.2 ms each |
+| the same 100 files, each carrying metadata | 1.74 s — 17.4 ms each |
+
+So a file with Finder tags costs about 2.7 ms more than one without, which is the price of one durable
+commit — the same price every metadata update pays. It is not a second file, and `ls -a` of the mount
+still shows nothing extra: `READDIRPLUS` never lists a sidecar because it was never in the index.
+
+The round trip matters more than the number: write a tag on another Mac, copy the folder in, unmount,
+mount again — the tag is still there, because it lives in the file rather than beside it.
