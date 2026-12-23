@@ -17,6 +17,14 @@ pub const FILE_ATTR_READONLY: u32 = 0x0000_0001;
 pub const FILE_ATTR_HIDDEN: u32 = 0x0000_0002;
 pub const FILE_ATTR_SYSTEM: u32 = 0x0000_0004;
 pub const FILE_ATTR_DIRECTORY: u32 = 0x1000_0000;
+
+/// Record-header `$MFT` flags (`mft_record.flags`, offset 0x16). Note the two vocabularies: the
+/// *header* says "in use" with bit 0 and "directory" with bit 1, while the `$STANDARD_INFORMATION`
+/// and `$FILE_NAME` attributes say "directory" with `FILE_ATTR_DIRECTORY` (0x1000_0000). A record
+/// written with attribute bits but without the header bit is a directory to us and a file to
+/// everyone else (F-633).
+pub const RECORD_FLAG_IN_USE: u16 = 0x0001;
+pub const RECORD_FLAG_DIRECTORY: u16 = 0x0002;
 pub const FILE_ATTR_ARCHIVE: u32 = 0x0000_0020;
 
 #[derive(Debug, Clone)]

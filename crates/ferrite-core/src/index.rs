@@ -22,6 +22,12 @@ pub struct IndexEntry {
 ///
 /// `block` is the whole value (resident `$INDEX_ROOT` value or a fixed-up INDX record) and
 /// `header_off` is where the index header starts (0x10 for root, 0x18 for INDX).
+///
+/// `index_length` is an offset from the header to the end of the entries, not a byte count: it
+/// includes the header itself, which is what Windows and ntfs-3g both write. Reading it as a count
+/// (F-632) made a pointer walk that agreed with itself and with nothing else — every directory this
+/// crate wrote was one entry short when read by an outsider, and every Windows directory read short
+/// here.
 pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
     let get_u16 = |o: usize| -> Result<u16> {
         block
@@ -41,7 +47,8 @@ pub fn parse_block(block: &[u8], header_off: usize) -> Result<Vec<IndexEntry>> {
     let start = header_off
         .checked_add(entries_off)
         .ok_or(Error::Corrupt("index entry offset overflow"))?;
-    let end = (start + index_len).min(block.len());
+    // `index_length` already counts the header, so it is measured from the header's own start.
+    let end = header_off.saturating_add(index_len).min(block.len());
     if start >= end {
         return Ok(Vec::new());
     }
@@ -192,11 +199,31 @@ mod tests {
 
     #[test]
     fn empty_index_root_yields_no_entries() {
-        // $INDEX_ROOT value: header at 0x10, entries_offset=0x10 (right after header), length 0.
+        // $INDEX_ROOT value: header at 0x10, entries_offset=0x10 (right after header), and
+        // `index_length` is that offset plus zero entries of data.
         let mut v = vec![0u8; 0x20];
         v[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
-        v[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        v[0x14..0x18].copy_from_slice(&0x10u32.to_le_bytes());
         let entries = parse_block(&v, ROOT_HEADER_OFF).expect("parse");
         assert!(entries.is_empty());
+    }
+
+    /// The header's own convention, pinned: a length that counts the header, not the data (F-632).
+    #[test]
+    fn index_length_counts_the_header() {
+        let mut v = vec![0u8; 0x30];
+        v[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes()); // entries at 0x20
+        v[0x14..0x18].copy_from_slice(&0x20u32.to_le_bytes()); // 0x10 header + 0x10 entry
+        // one 16-byte end entry at 0x14, no key, no child
+        v[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+        v[0x28..0x2A].copy_from_slice(&0x10u16.to_le_bytes());
+        v[0x2A..0x2C].copy_from_slice(&0u16.to_le_bytes());
+        v[0x2C..0x2E].copy_from_slice(&0x0002u16.to_le_bytes());
+        let entries = parse_block(&v, ROOT_HEADER_OFF).expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_last);
+        // Read the same bytes the old way (a count) and the entry is outside the window.
+        v[0x14..0x18].copy_from_slice(&0x10u32.to_le_bytes());
+        assert!(parse_block(&v, ROOT_HEADER_OFF).expect("parse").is_empty());
     }
 }

@@ -10,6 +10,19 @@ pub const ATTR_OBJECT_ID: u32 = 0x40;
 pub const ATTR_SECURITY_DESCRIPTOR: u32 = 0x50;
 pub const ATTR_VOLUME_NAME: u32 = 0x60;
 pub const ATTR_VOLUME_INFORMATION: u32 = 0x70;
+
+/// `$VOLUME_INFORMATION` is eight reserved bytes, then the version, then the flags (F-631).
+///
+/// The layout is not "version first": anything reading byte 0 as the major version sees a volume
+/// that claims NTFS 0.0, and anything looking for the dirty flag at byte 4 reads padding, so a
+/// volume Windows left dirty looks clean. Both mistakes shipped; these offsets are the fix.
+pub const VOLINFO_MAJOR: usize = 8;
+pub const VOLINFO_MINOR: usize = 9;
+pub const VOLINFO_FLAGS: usize = 10;
+/// What the value must be long enough to hold before any of the above is read.
+pub const VOLINFO_MIN_LEN: usize = 12;
+/// `$VOLUME_INFORMATION.flags` bit 0 — Windows did not close this volume (F-402).
+pub const VOLINFO_FLAG_DIRTY: u16 = 0x0001;
 pub const ATTR_DATA: u32 = 0x80;
 pub const ATTR_INDEX_ROOT: u32 = 0x90;
 pub const ATTR_INDEX_ALLOCATION: u32 = 0xA0;

@@ -469,15 +469,16 @@ impl Volume {
         crate::mft::Record::unfix(&mut raw, self.sector_size)?;
         let value_off = resident_value_offset(&raw, ATTR_VOLUME_INFORMATION)
             .ok_or(Error::Corrupt("$Volume has no $VOLUME_INFORMATION"))?;
-        if value_off + 6 > raw.len() {
+        let flags_at = value_off + attr::VOLINFO_FLAGS;
+        if flags_at + 2 > raw.len() {
             return Err(Error::Corrupt("$VOLUME_INFORMATION value truncated"));
         }
-        let mut flags = u16::from_le_bytes([raw[value_off + 4], raw[value_off + 5]]);
-        if flags & 0x0001 != 0 {
+        let mut flags = u16::from_le_bytes([raw[flags_at], raw[flags_at + 1]]);
+        if flags & attr::VOLINFO_FLAG_DIRTY != 0 {
             return Ok(());
         }
-        flags |= 0x0001;
-        raw[value_off + 4..value_off + 6].copy_from_slice(&flags.to_le_bytes());
+        flags |= attr::VOLINFO_FLAG_DIRTY;
+        raw[flags_at..flags_at + 2].copy_from_slice(&flags.to_le_bytes());
         crate::mft::Record::refix(&mut raw, self.sector_size)?;
         txn.write(dev_off, &raw)?;
         let moff = self.mft_mirror_offset() + 3 * self.record_size as u64;
@@ -496,20 +497,21 @@ impl Volume {
 
         let value_off = resident_value_offset(&raw, ATTR_VOLUME_INFORMATION)
             .ok_or(Error::Corrupt("$Volume has no $VOLUME_INFORMATION"))?;
-        if value_off + 6 > raw.len() {
+        let flags_at = value_off + attr::VOLINFO_FLAGS;
+        if flags_at + 2 > raw.len() {
             return Err(Error::Corrupt("$VOLUME_INFORMATION value truncated"));
         }
-        let mut flags = u16::from_le_bytes([raw[value_off + 4], raw[value_off + 5]]);
+        let mut flags = u16::from_le_bytes([raw[flags_at], raw[flags_at + 1]]);
         let want = if dirty {
-            flags | 0x0001
+            flags | attr::VOLINFO_FLAG_DIRTY
         } else {
-            flags & !0x0001
+            flags & !attr::VOLINFO_FLAG_DIRTY
         };
         if want == flags {
             return Ok(());
         }
         flags = want;
-        raw[value_off + 4..value_off + 6].copy_from_slice(&flags.to_le_bytes());
+        raw[flags_at..flags_at + 2].copy_from_slice(&flags.to_le_bytes());
         crate::mft::Record::refix(&mut raw, self.sector_size)?;
 
         let mut txn = wal.begin(self.dev.as_ref());
@@ -609,7 +611,11 @@ impl Volume {
             Some(Attribute {
                 value: Value::Resident(v),
                 ..
-            }) if v.len() >= 6 => u16::from_le_bytes([v[4], v[5]]) & 0x0001 != 0,
+            }) if v.len() >= attr::VOLINFO_MIN_LEN => {
+                u16::from_le_bytes([v[attr::VOLINFO_FLAGS], v[attr::VOLINFO_FLAGS + 1]])
+                    & attr::VOLINFO_FLAG_DIRTY
+                    != 0
+            }
             _ => false,
         };
         let logfile_size = match self.mft().record(2) {

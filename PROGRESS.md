@@ -1497,3 +1497,55 @@ Verification: `make check` rc=0, **32 suites**, spec-lint 114/114; `make appchec
 Cost, written down rather than hidden: a row is titled by the mount point's last segment (`mnt2`), not by
 the NTFS volume label (`Work Disk`). The label is in `$Volume` and the engine knows it; the app has no
 path to it yet — that needs either a `label` column in `ferrite volume list --json` or an FFI call.
+
+## F-631 … F-633 — the first outside reader, and the three defects it found
+
+Queued work said the next step was "get an external witness: let somebody else's NTFS say the volume is
+clean." The Sleuth Kit (TSK) is that somebody: a separate parser, used by forensic tools, reading the
+same bytes with no convention of ours to agree with.
+
+**TSK refused the volume outright** — `Cannot determine file system type`, with `-v` narrowing it to
+`Error loading file system version (unknown version: 0.0)`. `ntfs_load_ver` reads major and minor out of
+`$VOLUME_INFORMATION` at `+8`/`+9`; we had written them at `+0`. The same mistake put the dirty flag at
+`+4`, which Windows leaves as padding: a volume Windows left dirty would have read as clean here, and
+this tool would have written to it. That is the one failure mode the product promises never to have, and
+our own reader could not see it because it looked where we wrote (F-631).
+
+With that fixed TSK opened the volume, and immediately found two more:
+
+- **`index_length` counts its own header** — it is the offset from the index header to the end of the
+  entries, so `allocated_size` equals it for a resident `$INDEX_ROOT` and `block − 0x18` for an `INDX`
+  block. We reported the entries' length alone, so every directory we wrote was short by one header to
+  another reader: `Allocated length of index entries is larger than buffer length` (F-632).
+- **A record header says "directory" with `0x0002`** — a different vocabulary from the `0x1000_0000` in
+  `$FILE_NAME`. `create_dir` wrote only `0x0001` (in use), so TSK answered `Address 20 is not for a
+  directory` and listed a directory we had just made as a file (F-633).
+
+What TSK now reads on a 32 MiB volume: `ftype=1(NTFS) block=4096 blocks=8192 root=5`, the root listing
+matching `ferrite ls`, the bytes of `notes.txt` (`hello\n`), and the contents of a subdirectory we made.
+Reproduce with `python3 scripts/witness-tsk.py <image>` (added; pytsk3 needed).
+
+Pinned by a new suite, `crates/ferrite-core/tests/witness.rs`, which reads bytes off the device instead
+of asking the engine — asking the engine is what let all three survive:
+
+- `t_631_the_volume_information_is_where_windows_puts_it` — 3.1 at `+8`/`+9`, eight reserved zero bytes,
+  nothing at `+4`, and setting/clearing dirty moves exactly bit 0 at `+10` and nothing else.
+- `t_632_the_index_headers_count_their_own_header` — 120 names spill into more than one block, every
+  `INDX` block satisfies both identities, the entries area is 8-byte aligned, and all 120 names list
+  once each.
+- `t_633_a_created_directory_says_it_is_one_in_the_record_header` — the created record carries `0x0002`.
+
+Verification: `cargo test --workspace` **33 suites, all ok** (witness: 3 passed); `cargo clippy
+--all-targets -D warnings` clean; `cargo fmt --all` applied; spec-lint **117 features, 117 pinned, 0
+problems**. `docs/witness.md` rewritten where it was stale (TSK no longer refuses; the journal item it
+listed as open is F-610 and is done).
+
+Choices written down rather than hidden:
+
+- **Separator entries keep `file_ref = 0`.** A 120-file directory lists 125 entries to TSK: the five
+  separators in `$INDEX_ROOT`, at record 0. Windows copies the leaf entry into the parent, reference and
+  all; writing a real reference would make the duplicate look like a real file to a naive reader. Every
+  B+tree keeps such a separator, so a reader that lists internal entries shows duplicates on a real
+  Windows volume too — settling it needs a Windows volume, so it is recorded and not guessed at.
+- **`chkdsk` is still blocked**: `Mount-DiskImage` needs an elevated session, and this one is not. The
+  VHD builds and downloads; only the last step waits for an administrator window.

@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use crate::attr::{
     ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION, ATTR_INDEX_ROOT,
     ATTR_REPARSE_POINT, ATTR_STANDARD_INFORMATION, ATTR_VOLUME_INFORMATION, ATTR_VOLUME_NAME,
+    VOLINFO_FLAGS, VOLINFO_MAJOR, VOLINFO_MINOR,
 };
 use crate::error::{Error, Result};
 use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_READONLY};
@@ -537,10 +538,14 @@ fn assemble(opts: &ImageOptions, put: &mut dyn FnMut(u64, &[u8]) -> Result<()>) 
     records.push(system_record(2, "$LogFile", logfile_record, geo)?);
 
     let mut vol_info = vec![0u8; 12];
-    vol_info[0] = 3; // major
-    vol_info[1] = 1; // minor
+    // `$VOLUME_INFORMATION` is eight reserved bytes, then the version, then the flags — not a
+    // struct that starts with the version. Writing 3.1 at byte 0 (F-631) made The Sleuth Kit
+    // answer "unknown version: 0.0" and refuse a volume whose bytes were otherwise fine, and it
+    // put the dirty flag where Windows keeps nothing, so a dirty Windows volume read as clean.
+    vol_info[VOLINFO_MAJOR] = 3;
+    vol_info[VOLINFO_MINOR] = 1;
     if opts.dirty {
-        vol_info[4..6].copy_from_slice(&1u16.to_le_bytes());
+        vol_info[VOLINFO_FLAGS..VOLINFO_FLAGS + 2].copy_from_slice(&1u16.to_le_bytes());
     }
     records.push(system_record(
         3,
@@ -1142,9 +1147,12 @@ fn index_root_for(
     v[0x08..0x0C].copy_from_slice(&(geo.block as u32).to_le_bytes());
     v[0x0C] = 1; // clusters per index block
     // Index header at 0x10: entries_offset (relative to 0x10), index_length, alloc_size, flags.
+    // `index_length` counts the header too (F-632), and a resident root's allocated size always
+    // equals it — the attribute is resized as it grows, so there is nothing allocated beyond it.
     v[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
-    v[0x14..0x18].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    v[0x18..0x1C].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    let index_len = 0x10 + entries.len() as u32;
+    v[0x14..0x18].copy_from_slice(&index_len.to_le_bytes());
+    v[0x18..0x1C].copy_from_slice(&index_len.to_le_bytes());
     v[0x1C] = if index_lcn.is_some() { 1 } else { 0 };
     v.extend_from_slice(&entries);
     Ok(attr_resident(ATTR_INDEX_ROOT, 0, &v))
@@ -1176,10 +1184,13 @@ fn build_indx_block(
     // entries and ends at 0x4A — where the fixed 0x40 put them straight through the entries, and our
     // own reader called the block "index entry length invalid".
     let entries_start = crate::index::indx_entries_start(buf.len(), geo.sector);
-    let alloc_size = (buf.len() - entries_start) as u32;
-    buf[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
-    buf[0x1C..0x20].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    buf[0x20..0x24].copy_from_slice(&alloc_size.to_le_bytes());
+    // `index_length` counts the INDEX_HEADER (F-632); a block's allocated size is the whole block
+    // minus that header, which is what Windows writes and what ntfs-3g documents.
+    let entries_off = (entries_start - 0x18) as u32;
+    buf[0x18..0x1C].copy_from_slice(&entries_off.to_le_bytes());
+    buf[0x1C..0x20].copy_from_slice(&(entries_off + entries.len() as u32).to_le_bytes());
+    let block_alloc = (buf.len() - 0x18) as u32;
+    buf[0x20..0x24].copy_from_slice(&block_alloc.to_le_bytes());
     buf[0x24] = 1;
     if entries_start + entries.len() > buf.len() {
         return Err(Error::InvalidArg("index block overflow".into()));

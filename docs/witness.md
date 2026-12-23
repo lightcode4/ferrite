@@ -73,8 +73,61 @@ hdiutil detach /dev/diskN
    oracle: the day "Failed to load NTFS journal" disappears from that output, the journal is right.
 2. **Then** re-run Paragon's mount, and when the Windows machine is online, `Mount-DiskImage` the VHD
    and let `chkdsk /f` speak for itself.
-3. **TSK still refuses** even with the backup boot sector. Unknown whether that is a second defect or
-   TSK being stricter than Windows; the journal is the more likely explanation, so retest after (1).
+3. **TSK refused** even with the backup boot sector — and that turned out to be a second defect, found
+   later. See below.
+
+## The Sleuth Kit opens the volume, and found three defects
+
+TSK answered `Cannot determine file system type` for a volume this crate had just formatted, and its
+`-v` output said why: `ntfs_open: Error loading file system version ((General file system error
+(unknown version: 0.0))`. `ntfs_load_ver` accepts 1.2, 3.0 or 3.1 and nothing else, and it reads the
+version out of `$VOLUME_INFORMATION` — where we had written it in the wrong place. Fixing that one
+thing made TSK open the volume, list its root, read the bytes of a file we wrote, and walk into a
+directory we made. Along the way it forced two more fixes, because each one had been invisible to a
+reader that shared our convention:
+
+| Defect | What the outside reader said | What was wrong |
+|---|---|---|
+| F-631 | `unknown version: 0.0` | `$VOLUME_INFORMATION` is eight reserved bytes, then major at `+8`, minor at `+9`, flags at `+10`. We wrote the version at `+0` and the dirty flag at `+4` — **padding**. So a volume Windows left dirty would have read as clean here, and we would have written to it. |
+| F-632 | `Allocated length of index entries is larger than buffer length` | `index_length` is measured from the index header, so it *includes* the header; `allocated_size` equals it for a resident root and `block − 0x18` for an `INDX` block. We reported the entries' length alone. |
+| F-633 | `Address 20 is not for a directory` | The MFT record header carries `0x0002` for "directory", a different vocabulary from the `0x1000_0000` in `$FILE_NAME`. `create_dir` wrote only `0x0001` (in use), so a directory we made was a file to everyone else. |
+
+All three are now pinned by `crates/ferrite-core/tests/witness.rs` (suite `witness`), which reads the
+bytes off the device rather than asking the engine — the point is what an outsider sees.
+
+What TSK now reads on a 32 MiB volume with a file, a subdirectory and a file inside it:
+
+```
+$ python3 scripts/witness-tsk.py /tmp/w3.img
+opened: ftype=1(NTFS) block=4096 blocks=8192 root=5
+/  big.bin(4096)  notes.txt(6)  sub/
+/sub  deep.txt(11)
+notes.txt: 'hello\n'
+$MFT $MFTMirr $LogFile $Volume $AttrDef $Bitmap $Boot $BadClus $Secure $UpCase $Extend $OrphanFiles
+```
+
+### What TSK still disagrees about
+
+A directory holding 120 files (`ferrite verify --deep` clean, `ferrite ls` 120 names) lists **125**
+entries to TSK: the 120 names plus five names that also appear once each at a block boundary, all
+reported with record number 0. Those are the `$INDEX_ROOT`'s separator entries — the copies of each
+child block's last key that make the B-tree a tree. Our separators carry `file_ref = 0`, which is why
+TSK prints them with record 0, and TSK lists index entries without descending past the ones that point
+at a child block, where ntfs-3g's listing logic skips them. Windows' own writer copies the leaf entry
+into the parent, reference included. Two things follow, and neither is settled:
+
+- writing the real reference into a separator (what Windows does) would make the duplicate listing show
+  a *plausible* record number instead of 0, which is arguably worse for a naive reader;
+- every B+tree keeps such a separator in the root, so a reader that lists internal entries will show
+  duplicates on a real Windows volume too. That needs a Windows volume to settle, which is why the
+  next step is `chkdsk`, not more guessing.
+
+### Windows `chkdsk`: still blocked
+
+`scripts/mbr.py` and `scripts/vhd.py` wrap the image into a fixed VHD, and it downloads to the Windows
+machine fine. `Mount-DiskImage` then answers `A required privilege is not held by the client` in a
+non-elevated session, so `chkdsk` has not run yet. That is a missing administrator window, not a
+finding.
 
 ## A real Windows disk, and what it said about our reader
 

@@ -22,7 +22,9 @@ use crate::attr::{
 use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
 use crate::index::{self, INDX_HEADER_OFF, IndexEntry, ROOT_HEADER_OFF};
-use crate::mft::{FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, Record};
+use crate::mft::{
+    FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, RECORD_FLAG_DIRECTORY, RECORD_FLAG_IN_USE, Record,
+};
 use crate::name;
 use crate::runlist::{self, DataRun};
 use crate::volume::Volume;
@@ -267,7 +269,10 @@ impl<'a> Writer<'a> {
             self.vol.sector_size(),
             number,
             1,
-            1,
+            // 0x0002 is the record header's "this record is a directory" bit. 0x0001 alone says
+            // "in use" and every outsider — TSK, Windows — then reads the new directory as a file
+            // and refuses to open it as one (F-633).
+            RECORD_FLAG_IN_USE | RECORD_FLAG_DIRECTORY,
             &[
                 std_info_attr(times, FILE_ATTR_DIRECTORY),
                 file_name_attr(parent.record, &units, 0, 0, FILE_ATTR_DIRECTORY, times),
@@ -4171,10 +4176,11 @@ fn rebuild_index_root(original: &[u8], entries: &[IndexEntry], spilled: bool) ->
             is_last: true,
         })?);
     }
-    let index_len = encoded.len() as u32;
+    // The header's own arithmetic (F-632): the length counts the 0x10-byte header, and a resident
+    // root's allocated size is that same number.
+    let index_len = 0x10 + encoded.len() as u32;
     value[0x14..0x18].copy_from_slice(&index_len.to_le_bytes());
-    let alloc = (original.len().max(header_len + encoded.len()) - header_len) as u32;
-    value[0x18..0x1C].copy_from_slice(&alloc.to_le_bytes());
+    value[0x18..0x1C].copy_from_slice(&index_len.to_le_bytes());
     value[0x1C] = u8::from(spilled);
     value.extend_from_slice(&encoded);
     Ok(value)
@@ -4270,9 +4276,11 @@ fn build_indx_block(
             buf.len()
         )));
     }
-    buf[0x18..0x1C].copy_from_slice(&((entries_start - 0x18) as u32).to_le_bytes());
-    buf[0x1C..0x20].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    let block_alloc = (buf.len() - entries_start) as u32;
+    // `index_length` counts the INDEX_HEADER (F-632); allocated is the block minus that header.
+    let entries_off = (entries_start - 0x18) as u32;
+    buf[0x18..0x1C].copy_from_slice(&entries_off.to_le_bytes());
+    buf[0x1C..0x20].copy_from_slice(&(entries_off + entries.len() as u32).to_le_bytes());
+    let block_alloc = (buf.len() - 0x18) as u32;
     buf[0x20..0x24].copy_from_slice(&block_alloc.to_le_bytes());
     buf[0x24] = 1;
     buf[entries_start..entries_start + entries.len()].copy_from_slice(&entries);
@@ -4434,8 +4442,8 @@ mod tests {
             .expect("end"),
         );
         let len = (block.len() - 0x20) as u32;
-        block[0x14..0x18].copy_from_slice(&len.to_le_bytes());
-        block[0x18..0x1C].copy_from_slice(&len.to_le_bytes());
+        block[0x14..0x18].copy_from_slice(&(0x10 + len).to_le_bytes());
+        block[0x18..0x1C].copy_from_slice(&(0x10 + len).to_le_bytes());
         let parsed = index::parse_block(&block, 0x10).expect("parse");
         assert_eq!(
             parsed[0].name.name, units,
