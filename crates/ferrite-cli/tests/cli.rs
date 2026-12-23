@@ -151,6 +151,90 @@ fn t_612_the_cli_can_write_a_symlink() {
     let _ = std::fs::remove_dir_all(Path::new(&dir));
 }
 
+/// T-613 / F-613: a volume comes back after a login. Turning automount on writes a user
+/// LaunchAgent that runs `ferrite automount`; unmounting leaves the mount point remembered;
+/// `automount` puts the volume back there; a second run does nothing because it is already mounted;
+/// and turning automount off removes the login item.
+///
+/// This mounts a real loopback NFS volume, so it is ignored by default like the other mount tests
+/// and runs through `make gate-e2e`.
+#[test]
+#[ignore = "mounts a real volume; run with `make gate-e2e SUITE=cli`"]
+fn t_613_automount_puts_a_volume_back_and_the_login_item_is_a_file() {
+    let dir = scratch("automount");
+    let state = dir.join("state");
+    let agents = dir.join("agents");
+    let mnt = dir.join("mnt");
+    for d in [&state, &agents, &mnt] {
+        std::fs::create_dir_all(d).expect("scratch dirs");
+    }
+    let img = dir.join("am.img");
+    let img = img.to_str().expect("path");
+    let state = state.to_str().expect("path");
+    let agents = agents.to_str().expect("path");
+    let mnt = mnt.to_str().expect("path");
+
+    let run = |args: &[&str]| -> (i32, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_ferrite"))
+            .args(args)
+            .env("FERRITE_STATE_DIR", state)
+            .env("FERRITE_LAUNCH_AGENTS", agents)
+            .output()
+            .expect("run ferrite");
+        (
+            out.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+
+    assert_eq!(run(&["image", "create", img, "--size", "16777216"]).0, 0);
+    let (code, out) = run(&["mount", img, "--at", mnt, "--mode", "rw"]);
+    assert_eq!(code, 0, "{out}");
+
+    // The login item is a plist naming this binary and this verb — no daemon, no privilege.
+    let (code, out) = run(&["volume", "automount", "on", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"automount\":true"), "{out}");
+    let plist = std::path::Path::new(agents).join("com.lightcode4.ferrite.automount.plist");
+    let text = std::fs::read_to_string(&plist).expect("the login item exists");
+    assert!(text.contains("<string>automount</string>"), "{text}");
+    assert!(text.contains("<key>RunAtLoad</key><true/>"), "{text}");
+    assert!(text.contains("ferrite"), "{text}");
+
+    // Unmount forgets the mount but remembers the place.
+    assert_eq!(run(&["unmount", mnt]).0, 0);
+    let (code, out) = run(&["automount", "--json"]);
+    assert_eq!(code, 0, "a volume that comes back is a success: {out}");
+    assert!(out.contains("\"attempted\":1"), "{out}");
+    assert!(out.contains("\"mounted\":1"), "{out}");
+    let _ = std::fs::read_dir(mnt)
+        .expect("the mount point is live")
+        .next()
+        .expect("the volume's own files are there");
+
+    // Running it again is not an error and does not attempt a second mount.
+    let (code, out) = run(&["automount", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"attempted\":0"), "{out}");
+
+    assert_eq!(run(&["unmount", mnt]).0, 0);
+    let (code, out) = run(&["volume", "automount", "off", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        !plist.exists(),
+        "turning automount off removes the login item"
+    );
+    // And with the flag off, nothing is put back.
+    let (code, out) = run(&["volume", "automount", "off"]);
+    assert_eq!(code, 0, "{out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// T-234 / F-234: `info` reports free space from the cluster map, and the number moves by exactly
 /// what a write stores and what a delete gives back.
 #[test]

@@ -26,6 +26,9 @@ pub struct VolumeEntry {
     pub listen: Option<String>,
     /// Where to drop the file that asks the server to stop and close the volume cleanly.
     pub stop_file: Option<String>,
+    /// The mount point this volume was last mounted at, kept across unmounts so `automount` has
+    /// somewhere to put it back (F-613). Distinct from `mount_point`, which means "mounted now".
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,17 @@ pub fn read_state(dir: &Path) -> State {
         let f: Vec<&str> = line.split('\t').collect();
         match f.as_slice() {
             ["automount", v] => state.automount = *v == "on",
+            ["volume", image, mode, mount_point, pid, listen, stop, at] => {
+                state.volumes.push(VolumeEntry {
+                    image: (*image).to_string(),
+                    mode: (*mode).to_string(),
+                    mount_point: nonempty(mount_point),
+                    pid: pid.parse().ok(),
+                    listen: nonempty(listen),
+                    stop_file: nonempty(stop),
+                    at: nonempty(at),
+                })
+            }
             ["volume", image, mode, mount_point, pid, listen, stop] => {
                 state.volumes.push(VolumeEntry {
                     image: (*image).to_string(),
@@ -79,6 +93,7 @@ pub fn read_state(dir: &Path) -> State {
                     pid: pid.parse().ok(),
                     listen: nonempty(listen),
                     stop_file: nonempty(stop),
+                    at: nonempty(mount_point),
                 })
             }
             _ => {}
@@ -96,13 +111,14 @@ pub fn write_state(dir: &Path, state: &State) -> std::io::Result<()> {
     ));
     for v in &state.volumes {
         out.push_str(&format!(
-            "volume\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "volume\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             v.image,
             v.mode,
             v.mount_point.clone().unwrap_or_else(|| "-".into()),
             v.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
             v.listen.clone().unwrap_or_else(|| "-".into()),
-            v.stop_file.clone().unwrap_or_else(|| "-".into())
+            v.stop_file.clone().unwrap_or_else(|| "-".into()),
+            v.at.clone().unwrap_or_else(|| "-".into())
         ));
     }
     std::fs::write(volumes_path(dir), out)
@@ -137,6 +153,7 @@ pub fn set_mode(dir: &Path, image: &str, mode: &str) -> std::io::Result<()> {
             pid: None,
             listen: None,
             stop_file: None,
+            at: None,
         }),
     }
     write_state(dir, &state)
@@ -166,6 +183,7 @@ fn record_mounted(
         pid: Some(pid),
         listen: Some(listen.to_string()),
         stop_file: Some(stop_file.display().to_string()),
+        at: Some(mount_point.to_string()),
     };
     match state.volumes.iter_mut().find(|v| v.image == image) {
         Some(v) => *v = entry,
@@ -453,4 +471,115 @@ fn json_field(line: &str, name: &str) -> Option<String> {
     let rest = &line[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
+}
+
+// ---- coming back after a login (F-613) ---------------------------------------------------------
+
+/// Where the login item lives: `~/Library/LaunchAgents`, unless a test points somewhere else.
+///
+/// A user LaunchAgent needs no privilege and no installer, which is the whole reason the product
+/// has no privileged component: the thing that puts volumes back is a file the user could have
+/// written by hand, and `launchd` runs it as the user, with the user's authorization for any device.
+pub fn launch_agents_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("FERRITE_LAUNCH_AGENTS") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    Path::new(&home).join("Library/LaunchAgents")
+}
+
+pub const AGENT_LABEL: &str = "com.lightcode4.ferrite.automount";
+
+pub fn agent_path() -> PathBuf {
+    launch_agents_dir().join(format!("{AGENT_LABEL}.plist"))
+}
+
+/// Write the login item that runs `exe automount`. Returns where it was written.
+///
+/// The plist names the binary that is running now, so an app bundle and a Homebrew binary each
+/// install their own copy rather than pointing at a path that may not exist after an upgrade.
+pub fn install_agent(exe: &Path) -> std::io::Result<PathBuf> {
+    let dir = launch_agents_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = agent_path();
+    let exe = exe.display().to_string();
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>automount</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>LowPriorityIO</key><true/>
+</dict>
+</plist>
+"#
+    );
+    std::fs::write(&path, plist)?;
+    Ok(path)
+}
+
+/// Remove the login item, if it is there. Moving a volume out of automount is not an error when it
+/// was never in it.
+pub fn remove_agent() -> std::io::Result<bool> {
+    match std::fs::remove_file(agent_path()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// One volume `automount` dealt with: what it tried, and what came of it.
+#[derive(Debug, Clone)]
+pub struct AutomountOutcome {
+    pub image: String,
+    pub mount_point: String,
+    pub mounted: bool,
+    pub reason: String,
+}
+
+/// Put back every volume that has a remembered mount point and is not mounted now.
+///
+/// Deliberately quiet about volumes with no memory (never mounted) and about those already mounted:
+/// a login item that remounts what is already there would fail with "mount point busy" and teach the
+/// user to ignore its errors.
+pub fn automount(dir: &Path, exe: &Path) -> Vec<AutomountOutcome> {
+    let state = read_state(dir);
+    let mut out = Vec::new();
+    for v in &state.volumes {
+        let Some(at) = v.at.clone() else { continue };
+        if v.mount_point.is_some() {
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(&at) {
+            out.push(AutomountOutcome {
+                image: v.image.clone(),
+                mount_point: at,
+                mounted: false,
+                reason: format!("cannot create the mount point: {e}"),
+            });
+            continue;
+        }
+        match mount(dir, exe, &v.image, &v.mode, &at) {
+            Ok(_) => out.push(AutomountOutcome {
+                image: v.image.clone(),
+                mount_point: at,
+                mounted: true,
+                reason: reason_for(&v.mode),
+            }),
+            Err(why) => out.push(AutomountOutcome {
+                image: v.image.clone(),
+                mount_point: at,
+                mounted: false,
+                reason: why,
+            }),
+        }
+    }
+    out
 }

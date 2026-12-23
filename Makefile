@@ -167,6 +167,14 @@ dist:
 distcheck:
 	$(CARGO) test -p ferrite-cli --test dist -- --ignored --test-threads=1
 
+# Everything that mounts a real volume through the kernel client: the NFS end-to-end suite and the
+# CLI tests that drive a mount (automount, the app's state). They are `#[ignore]` so `make check`
+# stays hermetic, and they are the only proof of the product's actual loop, so they have a target
+# rather than a line in a document.
+gate-e2e:
+	$(CARGO) test -p ferrite-nfs --test e2e_mount -- --ignored --test-threads=1
+	$(CARGO) test -p ferrite-cli --test cli -- --ignored --test-threads=1
+
 clean:
 	$(CARGO) clean
 	rm -rf target/bridge

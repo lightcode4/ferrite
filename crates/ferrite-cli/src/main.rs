@@ -328,6 +328,57 @@ fn unmount_cmd(positional: &[&String], json: bool) -> Result<u8, Error> {
     Ok(EXIT_OK)
 }
 
+/// `ferrite automount [--json]` — put back every volume that was mounted when the machine last shut
+/// down or the user last logged out (F-613).
+///
+/// This is what the login item runs. It is a normal verb, so it can also be run by hand, which is
+/// how it is tested: there is nothing magic about the agent, it is a plist that calls this.
+fn automount_cmd(json: bool) -> Result<u8, Error> {
+    let dir = mounts::state_dir();
+    let exe = std::env::current_exe()?;
+    let outcomes = mounts::automount(&dir, &exe);
+    if json {
+        let rows: Vec<String> = outcomes
+            .iter()
+            .map(|o| {
+                format!(
+                    "{{\"image\":{},\"mount_point\":{},\"mounted\":{},\"reason\":{}}}",
+                    json_string(&o.image),
+                    json_string(&o.mount_point),
+                    o.mounted,
+                    json_string(&o.reason)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"schema\":{},\"command\":\"automount\",\"attempted\":{},\"mounted\":{},\"volumes\":[{}]}}",
+            JSON_SCHEMA,
+            outcomes.len(),
+            outcomes.iter().filter(|o| o.mounted).count(),
+            rows.join(",")
+        );
+    } else if outcomes.is_empty() {
+        println!("nothing to mount");
+    } else {
+        for o in &outcomes {
+            println!(
+                "{}{} on {}",
+                if o.mounted { "" } else { "not " },
+                o.image,
+                o.mount_point
+            );
+            println!("  {}", o.reason);
+        }
+    }
+    // One volume failing to come back must not stop the others, but it must not be reported as
+    // success either: the login item's exit status is the only thing a person can see.
+    Ok(if outcomes.iter().all(|o| o.mounted) {
+        EXIT_OK
+    } else {
+        EXIT_REFUSED
+    })
+}
+
 /// `ferrite events [--json]` — every mount and unmount this tool performed, oldest first (F-105).
 fn events_cmd(json: bool) -> Result<u8, Error> {
     let dir = mounts::state_dir();
@@ -429,8 +480,29 @@ fn volume_cmd(args: &[String], positional: &[&String], json: bool) -> Result<u8,
                 return Ok(usage());
             };
             mounts::set_automount(&dir, on)?;
-            if !json {
+            // The flag is only half of it: something has to act on it at login (F-613). A user
+            // LaunchAgent is that actor — a file, no privilege, no daemon of our own.
+            let agent = if on {
+                let exe = std::env::current_exe()?;
+                mounts::install_agent(&exe).map_err(Error::Io)?
+            } else {
+                mounts::agent_path()
+            };
+            if !on {
+                mounts::remove_agent().map_err(Error::Io)?;
+            }
+            if json {
+                println!(
+                    "{{\"schema\":{},\"command\":\"volume automount\",\"automount\":{},\"agent\":{}}}",
+                    JSON_SCHEMA,
+                    on,
+                    json_string(&agent.display().to_string())
+                );
+            } else {
                 println!("automount {}", if on { "on" } else { "off" });
+                if on {
+                    println!("  login item: {}", agent.display());
+                }
             }
             Ok(EXIT_OK)
         }
@@ -466,6 +538,7 @@ fn usage() -> u8 {
   ferrite volume list [--json]
   ferrite volume mode <image> rw|ro
   ferrite volume automount on|off
+  ferrite automount [--json]
   ferrite events [--json]
 
 exit codes:
@@ -720,6 +793,7 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         "mount" => mount_cmd(args, &positional, json),
         "unmount" | "umount" => unmount_cmd(&positional, json),
         "volume" => volume_cmd(args, &positional, json),
+        "automount" => automount_cmd(json),
         "events" => events_cmd(json),
         "rollback" => {
             // `ferrite rollback <image> [--wal DIR]` — restore the session checkpoint (F-407).

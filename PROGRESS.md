@@ -992,3 +992,34 @@ Two things that measurement also showed, kept because they are real:
 - **A test that greps a listing can match the wrong name.** The first version looked for
   `shortcut2` and found `._shortcut2`; it now matches `shortcut2 ->`, because the arrow is what
   distinguishes a link line from a sidecar.
+
+## the flag nobody read now has an actor
+
+`ferrite volume automount on` wrote a line into `volumes.txt` and nothing on the machine cared
+(F-613). The missing piece was not a daemon: it was a file. `on` now writes
+`~/Library/LaunchAgents/com.lightcode4.ferrite.automount.plist` whose `ProgramArguments` are the
+binary that ran and the verb `automount`, with `RunAtLoad`; `off` removes it. `ferrite automount`
+is an ordinary verb, so it can be run by hand — which is how it is tested, and which means the login
+item has no behaviour of its own to get wrong.
+
+For it to have anything to do, a volume's mount point now survives an unmount: `volumes.txt` grew a
+`at` column (the seventh-column form older versions wrote is still parsed, with the mount point
+standing in). `automount` mounts every remembered volume that is not mounted, leaves mounted ones
+alone rather than failing on a busy mount point, and reports per volume — one failure does not stop
+the next, and any failure makes the exit status 5 so a login item's status is not a lie.
+
+Measured before it was written into a test: mount at `/tmp/am/mnt`, `automount on` (plist written,
+two mentions of `automount` in it), unmount, `automount --json` → `attempted:1, mounted:1` and the
+volume's own files back in the directory, a second run → `attempted:0`, `automount off` → the plist
+is gone.
+
+Two pieces of housekeeping that this exposed:
+
+- **`make gate-e2e` did not exist** although half a dozen test comments say to run it. It does now:
+  the NFS suite and the CLI's own mount tests, in that order.
+- **The `housekeeping` claim that real disks need root was stale.** `ferrite mount <device> --mode
+  rw` goes through `open_device(path, true)` → `FileDevice::open_device`, and on `EACCES` it asks
+  Apple's `authopen` for a read-write descriptor (ADR-0006). The helper's refusal policy (F-111) is
+  still unused, because nothing needs it: there is no privileged path to keep. What has *not* been
+  verified here is a dialog being accepted, because that needs a person at the machine; the code
+  path is the one `t_604`'s sibling tests exercise with a file the user already owns.
