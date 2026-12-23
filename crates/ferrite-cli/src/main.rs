@@ -639,11 +639,12 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
                     .iter()
                     .map(|(at, e, level)| {
                         format!(
-                            "{{\"path\":{},\"name\":{},\"size\":{},\"dir\":{},\"record\":{},\"level\":{}}}",
+                            "{{\"path\":{},\"name\":{},\"size\":{},\"dir\":{},\"symlink\":{},\"record\":{},\"level\":{}}}",
                             json_string(at),
                             json_string(&e.name),
                             e.size,
                             e.is_dir,
+                            e.is_symlink,
                             e.record,
                             level
                         )
@@ -1340,6 +1341,8 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
         }
         "ln" => {
             // `ferrite ln <image> <existing> <new>` — a second name for the same file (F-233).
+            // `ferrite ln -s <image> <target> <new>` — a symlink, which is a reparse point (F-612).
+            let symlink = args.iter().any(|a| a == "-s" || a == "--symbolic");
             let (Some(path), Some(existing), Some(new)) =
                 (positional.get(1), positional.get(2), positional.get(3))
             else {
@@ -1347,6 +1350,24 @@ fn run(args: &[String]) -> ferrite_core::Result<u8> {
             };
             let wal = wal_dir_for(args, path);
             let vol = open_rw(path, &wal)?;
+            if symlink {
+                let (dir, name) = split_path(new);
+                vol.create_symlink(&dir, &name, existing)?;
+                let shown = vol.read_link(new)?;
+                if json {
+                    println!(
+                        "{{\"schema\":{},\"command\":\"ln\",\"target\":{},\"new\":{},\"symbolic\":true,\"readlink\":{}}}",
+                        JSON_SCHEMA,
+                        json_string(existing),
+                        json_string(new),
+                        json_string(&shown)
+                    );
+                } else {
+                    println!("{path}: {new} -> {existing} (symbolic link)");
+                }
+                vol.close_clean()?;
+                return Ok(EXIT_OK);
+            }
             vol.link(existing, new)?;
             let nlink = vol.nlink(new)?;
             if json {

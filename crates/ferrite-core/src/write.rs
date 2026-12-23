@@ -17,7 +17,7 @@
 
 use crate::attr::{
     ATTR_ATTRIBUTE_LIST, ATTR_BITMAP, ATTR_DATA, ATTR_FILE_NAME, ATTR_INDEX_ALLOCATION,
-    ATTR_INDEX_ROOT, ATTR_STANDARD_INFORMATION,
+    ATTR_INDEX_ROOT, ATTR_REPARSE_POINT, ATTR_STANDARD_INFORMATION,
 };
 use crate::blockdev::{BlockDevice, read_runs};
 use crate::error::{Error, Result};
@@ -517,6 +517,95 @@ impl<'a> Writer<'a> {
                     flags: FILE_ATTR_ARCHIVE,
                     alloc_size,
                     size: data.len() as u64,
+                    created: times,
+                    modified: times,
+                    mft_modified: times,
+                    accessed: times,
+                },
+                child_vcn: None,
+                is_last: false,
+            },
+            true,
+            &mut alloc,
+            &mut plan,
+        )?;
+
+        self.commit(
+            number,
+            &rec,
+            Some((parent.record, &parent_raw)),
+            &alloc,
+            plan,
+        )?;
+        Ok(number)
+    }
+
+    /// Create a symbolic link as the file Windows understands: no data, and a `$REPARSE_POINT`
+    /// holding a symlink buffer (F-612).
+    ///
+    /// This is the write half of F-205's read side. A reparse point is not a stream, so the record
+    /// gets `$STANDARD_INFORMATION`, one `$FILE_NAME` and the reparse attribute, with
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` in both the record and the parent's index key — which is what
+    /// makes `ls -l` through a mount show an `l` and what Windows shows as a link arrow.
+    pub fn create_symlink(&self, dir_path: &str, dir_name: &str, target: &str) -> Result<u64> {
+        let _gate = self.vol.write_gate();
+        self.vol.check_writable()?;
+        let r = self.create_symlink_inner(dir_path, dir_name, target);
+        self.guarded(r)
+    }
+
+    fn create_symlink_inner(&self, dir_path: &str, dir_name: &str, target: &str) -> Result<u64> {
+        if target.is_empty() {
+            return Err(Error::InvalidArg("a symlink needs a target".into()));
+        }
+        if target.contains('\0') {
+            return Err(Error::InvalidArg(
+                "a symlink target cannot hold a NUL".into(),
+            ));
+        }
+        let parent = self.vol.lookup(dir_path)?;
+        if !parent.is_dir {
+            return Err(Error::NotDir);
+        }
+        let child_path = join(dir_path, dir_name);
+        if self.vol.lookup(&child_path).is_ok() {
+            return Err(Error::InvalidArg(format!("{dir_name} already exists")));
+        }
+
+        let units = name::to_storage(dir_name)
+            .map_err(|_| Error::InvalidArg(format!("invalid file name {dir_name:?}")))?;
+        let value = crate::reparse::symlink(target);
+        let flags = FILE_ATTR_ARCHIVE | crate::mkfs::FILE_ATTR_REPARSE_POINT;
+
+        let mut alloc = Allocator::load(self.vol)?;
+        let mut plan = Plan::new();
+        let number = self.free_record(&mut alloc, &mut plan)?;
+        let times = now_filetime();
+        let rec = assemble(
+            self.vol.record_size(),
+            self.vol.sector_size(),
+            number,
+            1,
+            1,
+            &[
+                std_info_attr(times, flags),
+                file_name_attr(parent.record, &units, 0, 0, flags, times),
+                resident_attr(ATTR_REPARSE_POINT, &value),
+            ],
+        )?;
+
+        let parent_raw = self.parent_with_entry(
+            parent.record,
+            IndexEntry {
+                file_ref: number,
+                name: crate::mft::FileName {
+                    parent: parent.record,
+                    name: units,
+                    name_string: String::new(),
+                    namespace: 3,
+                    flags,
+                    alloc_size: 0,
+                    size: 0,
                     created: times,
                     modified: times,
                     mft_modified: times,

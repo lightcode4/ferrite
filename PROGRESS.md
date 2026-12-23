@@ -959,3 +959,36 @@ Gate: `make check` green (fmt, clippy, 129 tests, spec-lint 95/95), `make appche
 10 `e2e_mount` tests pass with no leaked mounts — one had leaked a loopback NFS mount from an earlier
 crash, which was why `t_503` claimed a fresh state directory was not fresh; the mount table, not the
 state file, is what that test reads, and the stale mount was cleared.
+
+## a symlink is a reparse point we can write now
+
+The gap the last audit named was that symlinks exist in the engine but not over a mount: the NFS
+server answered `NOTSUPP` for SYMLINK and read `$REPARSE_POINT` but never wrote one. That is closed
+(F-612), and the direction of the fix matters — it was not a protocol shim. We write the Windows
+object.
+
+`crates/ferrite-core/src/reparse.rs` owns the buffer format for both tags. A symlink record is
+`$STANDARD_INFORMATION`, one `$FILE_NAME` and a resident `$REPARSE_POINT`, with
+`FILE_ATTRIBUTE_REPARSE_POINT` in the record *and* in the parent's index key, and no `$DATA` at all.
+Three details are what make Windows call a volume corrupt when they are wrong, so each is a test:
+the data length excludes the eight-byte tag header; the two UTF-16 names have no terminators and
+their offsets are counted from the end of the fixed body; and `SYMLINK_FLAG_RELATIVE` is set exactly
+when the target is not absolute. The junction tag reuses the builder with an eight-byte body and no
+flags word. The formatter's fixtures now call the same builder, so a fix in one place cannot drift
+from the other.
+
+Above it: `Volume::create_symlink`, `ferrite ln -s IMAGE TARGET LINK`, `"symlink":true` in `ls
+--json`, and SYMLINK in the NFS server with `FSF3_SYMLINK` advertised. Measured end to end before it
+was written into a test: `ln -s plain.txt link3` inside a read-write mount, `ls -l` showing `l` and
+the arrow, `readlink` answering `plain.txt`, `cat` through the link returning `hello`, and after
+unmount a `verify --deep` reporting `clean (deep)` with the link still resolving.
+
+Two things that measurement also showed, kept because they are real:
+
+- **macOS writes `._` sidecars into the volume.** `ls` after the mount held `._link3` as well as
+  `link3`: the client had an extended attribute (`com.apple.provenance`) to store, NFSv3 has no
+  xattr call, so the client fell back to an AppleDouble file. That is the documented structural loss
+  of the protocol, and it now applies to files we create as well as files the user copies.
+- **A test that greps a listing can match the wrong name.** The first version looked for
+  `shortcut2` and found `._shortcut2`; it now matches `shortcut2 ->`, because the arrow is what
+  distinguishes a link line from a sidecar.

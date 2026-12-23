@@ -21,6 +21,7 @@ pub mod lznt1;
 pub mod mft;
 pub mod name;
 pub mod repair;
+pub mod reparse;
 pub mod runlist;
 pub mod txn;
 pub mod upcase;

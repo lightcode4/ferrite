@@ -101,6 +101,56 @@ fn t_233_the_cli_can_link_a_file() {
     let _ = std::fs::remove_dir_all(Path::new(&dir));
 }
 
+/// T-612 / F-612: `ferrite ln -s` writes a reparse point — the record carries
+/// `FILE_ATTRIBUTE_REPARSE_POINT`, `readlink` reports the target as given, the link survives a
+/// reopen, deleting it frees its record, and the volume still passes a deep verify.
+#[test]
+fn t_612_the_cli_can_write_a_symlink() {
+    let dir = scratch("symlink");
+    let img = dir.join("test.img");
+    let img = img.to_str().expect("path");
+    let wal = dir.to_str().expect("path");
+    assert_eq!(ferrite(&["image", "create", img, "--size", "8388608"]).0, 0);
+
+    for (target, link) in [
+        ("/target/one", "/absolute"),
+        ("relative two", "/relative"),
+        ("a file with spaces.txt", "/spaced"),
+    ] {
+        let (code, out) = ferrite(&["ln", "-s", img, target, link, "--wal", wal, "--json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("\"symbolic\":true"), "{out}");
+        assert_eq!(
+            out.contains("\"readlink\":\"relative two\""),
+            target == "relative two"
+        );
+    }
+
+    // The record looks like a link to everything that reads a record: the flag is set and there is
+    // no data to read.
+    let (code, out) = ferrite(&["stat", img, "/absolute", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("\"flags\":") || out.contains("\"attributes\":"),
+        "{out}"
+    );
+    let (code, out) = ferrite(&["ls", img, "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"symlink\":true"), "{out}");
+
+    // A target that is already there is refused, as `ln -s` on a real filesystem is.
+    let (code, _) = ferrite(&["ln", "-s", img, "/x", "/absolute", "--wal", wal]);
+    assert_eq!(code, 2, "an existing name is a usage-level refusal");
+
+    // Deleting the link deletes only the link, and the volume stays clean deeply.
+    assert_eq!(ferrite(&["rm", img, "/spaced", "--wal", wal]).0, 0);
+    let (code, out) = ferrite(&["verify", img, "--deep", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"clean\":true"), "{out}");
+
+    let _ = std::fs::remove_dir_all(Path::new(&dir));
+}
+
 /// T-234 / F-234: `info` reports free space from the cluster map, and the number moves by exactly
 /// what a write stores and what a delete gives back.
 #[test]

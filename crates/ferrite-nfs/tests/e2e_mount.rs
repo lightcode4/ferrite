@@ -683,16 +683,33 @@ fn t_205_links_work_through_a_real_mount() {
         "the link count counts the names"
     );
 
-    // Creating a *symlink* is not implemented, and it must fail loudly rather than make a file
-    // with a path in it.
+    // `ln -s` creates a real reparse point now (F-612): the entry lists as `l`, `readlink`
+    // answers the target, and the file it points at reads through the link.
     let out = Command::new("/bin/ln")
-        .args(["-s", "/target/nowhere"])
-        .arg(mounted.path("dangling"))
+        .args(["-s", "notes.txt"])
+        .arg(mounted.path("shortcut2"))
         .output()
         .expect("ln -s");
     assert!(
-        !out.status.success(),
-        "creating a symlink must be refused until F-205 can write reparse points"
+        out.status.success(),
+        "creating a symlink must work: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing = String::from_utf8_lossy(&mounted.ls().stdout).to_string();
+    let line = listing
+        .lines()
+        .find(|l| l.contains("shortcut2 ->"))
+        .unwrap_or_else(|| panic!("no shortcut2 in:\n{listing}"));
+    assert!(line.starts_with('l'), "a new symlink lists as one: {line}");
+    let target = Command::new("/usr/bin/readlink")
+        .arg(mounted.path("shortcut2"))
+        .output()
+        .expect("readlink");
+    assert_eq!(String::from_utf8_lossy(&target.stdout).trim(), "notes.txt");
+    assert_eq!(
+        std::fs::read(mounted.path("shortcut2")).expect("read through the link"),
+        b"ferrite\n",
+        "the link resolves to the file it names"
     );
 
     mounted.unmount();
@@ -704,6 +721,10 @@ fn t_205_links_work_through_a_real_mount() {
     assert_eq!(
         vol.read_link("/shortcut.lnk").expect("link survived"),
         "C:/Windows/notepad.exe"
+    );
+    assert_eq!(
+        vol.read_link("/shortcut2").expect("the new link survived"),
+        "notes.txt"
     );
     assert!(verify_deep(&vol).is_empty(), "the volume stays clean");
 }

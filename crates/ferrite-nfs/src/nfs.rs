@@ -111,7 +111,7 @@ impl State {
             20 => self.pathconf(&mut r),
             21 => self.commit(&mut r),
             5 => self.readlink(&mut r),
-            10 => fail(NFS3ERR_NOTSUPP), // SYMLINK
+            10 => self.symlink(&mut r),
             11 => fail(NFS3ERR_NOTSUPP), // MKNOD
             15 => self.link(&mut r),
             _ => fail(NFS3ERR_NOTSUPP),
@@ -451,6 +451,47 @@ impl State {
         w.bytes
     }
 
+    /// SYMLINK (F-612): write a reparse point, the way `ln -s` inside the mount asks for one.
+    ///
+    /// The engine stores a symlink as a file with no data and a `$REPARSE_POINT` attribute, which
+    /// is what Windows reads as a link arrow. The client's `sattr3` is parsed and dropped: the
+    /// attributes a reparse point carries are its own, and pretending to honour a mode would be
+    /// worse than ignoring it.
+    fn symlink(&mut self, r: &mut Reader<'_>) -> Vec<u8> {
+        if self.read_only {
+            return fail(NFS3ERR_ROFS);
+        }
+        let (dir, _) = match self.resolve(r) {
+            Ok(v) => v,
+            Err(code) => return fail(code),
+        };
+        let name = match r.string() {
+            Some(n) => n,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        if skip_sattr(r).is_err() {
+            return fail(NFS3ERR_INVAL);
+        }
+        let target = match r.string() {
+            Some(t) => t,
+            None => return fail(NFS3ERR_INVAL),
+        };
+        let path = self.child(&dir, &name);
+        if self.entry(&path).is_ok() {
+            return fail(NFS3ERR_EXIST);
+        }
+        match self.volume.create_symlink(&dir, &name, &target) {
+            Ok(_) => match self.entry(&path) {
+                Ok(e) => self.dir_ok(&dir, &path, &e),
+                Err(err) => status_reply(&err, |_| {}),
+            },
+            Err(e) => status_reply(&e, |w| {
+                let wcc = self.wcc(&dir, None);
+                w.bytes.extend_from_slice(&wcc.bytes);
+            }),
+        }
+    }
+
     fn remove(&mut self, r: &mut Reader<'_>, kind: CreateKind) -> Vec<u8> {
         if self.read_only {
             return fail(NFS3ERR_ROFS);
@@ -731,9 +772,9 @@ impl State {
         w.u32(32 * 1024);
         w.u64(1 << 62);
         w.u32(0).u32(1); // time_delta: one second
-        // FSF3_LINK is on because hard links work; FSF3_SYMLINK is off because creating a reparse
-        // point is not implemented — a client that asks gets NOTSUPP rather than a broken link.
-        w.u32(0x0001 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080);
+        // FSF3_LINK and FSF3_SYMLINK are both on: hard links work, and a symlink is a reparse
+        // point the engine can now write (F-612), so `ln -s` inside the mount works.
+        w.u32(0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0080);
         w.bytes
     }
 

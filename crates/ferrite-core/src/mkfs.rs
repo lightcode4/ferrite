@@ -90,7 +90,7 @@ impl Node {
     /// A junction: same layout, but `IO_REPARSE_TAG_MOUNT_POINT`.
     pub fn junction(name: &str, target: &str) -> Self {
         let mut n = Self::file(name, Vec::new());
-        n.reparse = Some(reparse_point(0xA000_0003, target));
+        n.reparse = Some(crate::reparse::junction(target));
         n
     }
 
@@ -1239,34 +1239,5 @@ fn lznt1_encode_units(data: &[u8], unit_bytes: usize) -> Vec<u8> {
 pub const FILE_ATTR_REPARSE_POINT: u32 = 0x400;
 
 fn symlink_reparse(target: &str) -> Vec<u8> {
-    reparse_point(crate::fs::REPARSE_TAG_SYMLINK, target)
-}
-
-/// The shared symlink/junction payload: substitute name (`\\??\` form, as Windows writes it),
-/// print name (what `readlink` should show), and a flags word.
-fn reparse_point(tag: u32, target: &str) -> Vec<u8> {
-    const HEADER: usize = 12;
-    let subst: Vec<u16> = format!("\\\\??\\{}", target.replace('/', "\\\\"))
-        .encode_utf16()
-        .collect();
-    let print: Vec<u16> = target.encode_utf16().collect();
-    let subst_off = HEADER;
-    let print_off = HEADER + subst.len() * 2;
-
-    let mut data = Vec::with_capacity(HEADER + (subst.len() + print.len()) * 2);
-    data.extend_from_slice(&(subst_off as u16).to_le_bytes());
-    data.extend_from_slice(&((subst.len() * 2) as u16).to_le_bytes());
-    data.extend_from_slice(&(print_off as u16).to_le_bytes());
-    data.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes()); // flags: relative path
-    for u in subst.iter().chain(print.iter()) {
-        data.extend_from_slice(&u.to_le_bytes());
-    }
-
-    let mut value = Vec::with_capacity(8 + data.len());
-    value.extend_from_slice(&tag.to_le_bytes());
-    value.extend_from_slice(&(data.len() as u16).to_le_bytes());
-    value.extend_from_slice(&0u16.to_le_bytes());
-    value.extend_from_slice(&data);
-    value
+    crate::reparse::symlink(target)
 }

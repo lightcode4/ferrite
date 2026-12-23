@@ -356,6 +356,11 @@ impl Volume {
         crate::write::Writer::new(self).link(existing, new_path)
     }
 
+    /// Create a symbolic link: a record with a `$REPARSE_POINT` and no data (F-612).
+    pub fn create_symlink(&self, dir_path: &str, dir_name: &str, target: &str) -> Result<u64> {
+        crate::write::Writer::new(self).create_symlink(dir_path, dir_name, target)
+    }
+
     /// Remove one name for a file (F-205); the data goes only when the last name does.
     pub fn unlink(&self, path: &str) -> Result<()> {
         crate::write::Writer::new(self).unlink(path)
