@@ -1738,3 +1738,36 @@ real once the bytes are, and 12.4 MB/s is what a folder copy actually costs toda
 
 Everything else in this area is unchanged and green: `make check` 33 suites, spec-lint 121/121, and
 `make devicecheck` (the device roundtrip) passes.
+
+## F-638 — the mount asks for the transfer size the server already advertises
+
+The folder copy was slow because the client was never told it could send big writes. The server
+advertises 128 KiB in `FSINFO`; the `-o` string passed to `mount` never asked for `rsize`/`wsize`, so
+macOS settled on 32/64 KiB and every file cost several RPCs. Both numbers now come from
+`ferrite_nfs::nfs::MAX_IO`, so the advertisement and the request cannot drift apart.
+
+Measured on two freshly made 1 GiB volumes, the same tree copied into each, one after the other:
+
+| | default | `rsize`/`wsize` = 128 KiB |
+|---|---|---|
+| 1 000 files × 4 KiB | 64.0 s (16 files/s) | **6.19 s (161 files/s)** |
+| 128 MiB, `cp` | 6.43 s (20 MB/s) | **1.77 s (72 MB/s)** |
+| `shasum` of the copies | matches source | matches source |
+
+Roughly ten times on a folder of small files and 3.6 times on a large one — the thing a person feels
+with their hand on the mouse.
+
+Two corrections to what this file said yesterday, both worth leaving in:
+
+- **The "silent drop" was not a drop.** The 128 KiB write at offset 131 072 was being *read* by a test
+  helper that issued one READ and stopped; the server answers at most `MAX_IO` bytes per call and says
+  so with `eof`. The helper now reads until `eof`, and `t_638_a_full_size_write_is_stored_whole` passes:
+  two full-size `UNSTABLE` writes, a `COMMIT`, and both blocks come back byte for byte.
+- **The disappearing files were `/tmp`.** The first experiment ran there, and `/tmp` was being reaped
+  between commands — the source image, the 128 MiB test file and the extracted files all vanished.
+  Measurements now run under `~/Library/Caches`, where the source is still there afterwards, and the
+  same numbers hold with every byte verified by `shasum`.
+
+Verification: the two `t_638` tests (`cli` unit test on the option string, `nfs` protocol test on the
+write), `make check` 33 suites, spec-lint **122 features / 122 pinned / 0 problems**, and an
+end-to-end copy through the product's own `ferrite mount` → `unmount` → `verify --deep` → `clean (deep)`.

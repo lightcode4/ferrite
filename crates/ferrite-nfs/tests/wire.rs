@@ -38,6 +38,9 @@ const NFSPROC_PATHCONF: u32 = 20;
 
 const FILE_SYNC: u32 = 2;
 const UNSTABLE: u32 = 0;
+/// The largest payload this server advertises in FSINFO, and therefore the largest a client that
+/// honours it will send (T-638).
+const MAX_IO: u32 = 128 * 1024;
 
 fn wal_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -266,18 +269,27 @@ fn lookup(h: &mut Harness, dir: &[u8], name: &str) -> (u32, Vec<u8>) {
 }
 
 fn read_file(h: &mut Harness, fh: &[u8]) -> Vec<u8> {
-    let mut args = Writer::new();
-    args.opaque(fh).u64(0).u32(1 << 20);
-    let body = nfs(&mut h.stream, NFSPROC_READ, &args.bytes);
-    assert_eq!(status(&body), 0, "READ must succeed");
-    let mut r = Reader::new(&body);
-    let _ = r.u32();
-    let _attr = post_attr(&mut r);
-    let count = r.u32().expect("count");
-    let _eof = r.bool();
-    let data = r.opaque().expect("data").to_vec();
-    assert_eq!(count as usize, data.len());
-    data
+    // One READ, one reply: the server answers at most `MAX_IO` bytes per call and says whether the
+    // file ends there, so a reader that wants the whole file keeps asking until `eof` — which is what
+    // the client does, and what this helper has to do to see a file larger than one RPC.
+    let mut out = Vec::new();
+    loop {
+        let mut args = Writer::new();
+        args.opaque(fh).u64(out.len() as u64).u32(1 << 20);
+        let body = nfs(&mut h.stream, NFSPROC_READ, &args.bytes);
+        assert_eq!(status(&body), 0, "READ must succeed");
+        let mut r = Reader::new(&body);
+        let _ = r.u32();
+        let _attr = post_attr(&mut r);
+        let count = r.u32().expect("count");
+        let eof = r.bool().unwrap_or(false);
+        let data = r.opaque().expect("data").to_vec();
+        assert_eq!(count as usize, data.len());
+        out.extend_from_slice(&data);
+        if eof || data.is_empty() {
+            return out;
+        }
+    }
 }
 
 fn write_file(h: &mut Harness, fh: &[u8], offset: u64, data: &[u8]) -> u32 {
@@ -773,6 +785,75 @@ fn t_616_an_unstable_write_is_written_and_says_it_is_unstable() {
     assert_eq!(st, 0);
     assert_eq!(said, Some(FILE_SYNC), "a durable write keeps its answer");
     assert_eq!(read_file(&mut h, &fh), b"hello world!");
+}
+
+/// T-638: a WRITE of the largest size this server advertises (128 KiB) is stored whole.
+///
+/// Written after an experiment that must not be repeated blindly: mounting with
+/// `rsize=131072,wsize=131072` made a 128 MiB `cp` through the mount report success in 0.00 s without
+/// creating the file, and a 1 000-file `ditto` land 86 files. Probing at the protocol layer located
+/// the boundary — 4 K, 16 K, 32 K and 64 K writes appended to a file of the same size all double it
+/// correctly, and a 128 KiB write at offset 131 072 is dropped while the reply says `NFS3_OK`.
+///
+/// The property a folder copy depends on: every byte sent is in the file afterwards, at the offset it
+/// was sent to. The test asks it twice in a row, so an implementation that only handles the first
+/// write into fresh space — or only writes up to 64 KiB — cannot pass.
+#[test]
+fn t_638_a_full_size_write_is_stored_whole() {
+    let mut h = Harness::start(false);
+    let root = mount_root(&mut h);
+
+    let mut args = Writer::new();
+    args.opaque(&root).string("full.bin").u32(0);
+    args.bytes.extend_from_slice(&sattr_empty().bytes);
+    let body = nfs(&mut h.stream, NFSPROC_CREATE, &args.bytes);
+    assert_eq!(status(&body), 0, "CREATE must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    assert_eq!(r.bool(), Some(true), "post_op_fh3 carries a handle");
+    let fh = r.opaque().expect("handle").to_vec();
+
+    let block = |b: u8| -> Vec<u8> { (0..MAX_IO).map(|i| b.wrapping_add(i as u8)).collect() };
+    for b in 0u8..2 {
+        let data = block(b);
+        let (st, said) = write_file_stable(&mut h, &fh, b as u64 * MAX_IO as u64, &data, UNSTABLE);
+        assert_eq!(st, 0, "a {MAX_IO}-byte UNSTABLE write must be accepted");
+        assert_eq!(said, Some(UNSTABLE), "and must not claim durability");
+    }
+
+    let mut args = Writer::new();
+    args.opaque(&fh).u64(0).u32(0);
+    let body = nfs(&mut h.stream, NFSPROC_COMMIT, &args.bytes);
+    assert_eq!(status(&body), 0, "COMMIT must succeed");
+
+    let got = read_file(&mut h, &fh);
+    assert_eq!(
+        got.len(),
+        2 * MAX_IO as usize,
+        "both full-size writes are in the file (got {} bytes)",
+        got.len()
+    );
+    for b in 0u8..2 {
+        let start = b as usize * MAX_IO as usize;
+        assert_eq!(
+            &got[start..start + MAX_IO as usize],
+            &block(b)[..],
+            "block {b} reads back as it was written"
+        );
+    }
+
+    let mut args = Writer::new();
+    args.opaque(&fh);
+    let body = nfs(&mut h.stream, NFSPROC_GETATTR, &args.bytes);
+    assert_eq!(status(&body), 0, "GETATTR must succeed");
+    let mut r = Reader::new(&body);
+    let _ = r.u32();
+    let attr = fattr(&mut r);
+    assert_eq!(
+        attr.size,
+        2 * MAX_IO as u64,
+        "the reported size is the whole file"
+    );
 }
 
 /// T-621 / F-621: the client's AppleDouble sidecar is remembered, never written, and never becomes a

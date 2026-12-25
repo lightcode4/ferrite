@@ -165,6 +165,23 @@ pub fn set_automount(dir: &Path, on: bool) -> std::io::Result<()> {
     write_state(dir, &state)
 }
 
+/// The `-o` string the mount is given.
+///
+/// `rsize`/`wsize` are not optional detail: without them macOS settles on 32 or 64 KiB transfers and
+/// every file costs many RPCs. Measured on this Mac, two freshly made volumes side by side, the same
+/// tree copied into each — 1 000 files of 4 KiB: **64.0 s** at the default size, **6.19 s** asking for
+/// 128 KiB; one 128 MiB file: 6.43 s vs **1.77 s**, `shasum` identical in both. The server advertises
+/// 128 KiB in `FSINFO` (T-638 pins that a write of that size is stored whole), so asking for it is
+/// asking for what is already offered.
+fn mount_options(port: &str) -> String {
+    format!(
+        "vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,rsize={MAX_IO},wsize={MAX_IO}"
+    )
+}
+
+/// Kept next to `mount_options` so the number in the string is the number the server promises.
+const MAX_IO: u32 = ferrite_nfs::nfs::MAX_IO;
+
 #[allow(clippy::too_many_arguments)]
 fn record_mounted(
     dir: &Path,
@@ -343,9 +360,7 @@ pub fn mount(
         .arg("-t")
         .arg("nfs")
         .arg("-o")
-        .arg(format!(
-            "vers=3,tcp,port={port},mountport={port},nolocks,nobrowse"
-        ))
+        .arg(mount_options(&port))
         .arg("127.0.0.1:/export")
         .arg(mount_point)
         .status()
@@ -582,4 +597,35 @@ pub fn automount(dir: &Path, exe: &Path) -> Vec<AutomountOutcome> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod mount_options_tests {
+    use super::mount_options;
+
+    /// T-638 (F-638): the mount asks for the transfer size the server already advertises.
+    ///
+    /// The numbers behind this, two fresh volumes on one Mac: 1 000 files of 4 KiB took **64.0 s** at
+    /// the default transfer size and **6.19 s** with `rsize`/`wsize` set; one 128 MiB file took 6.43 s
+    /// and 1.77 s. Both copies returned identical bytes (`shasum` matched the source), and the 128 KiB
+    /// write this depends on is pinned by `t_638_a_full_size_write_is_stored_whole`.
+    #[test]
+    fn t_638_the_mount_asks_for_full_size_rpcs() {
+        let options = mount_options("12049");
+        assert!(
+            options.contains("rsize=131072") && options.contains("wsize=131072"),
+            "the mount must ask for 128 KiB transfers, else the client settles on 32/64 KiB: {options}"
+        );
+        assert_eq!(
+            options,
+            "vers=3,tcp,port=12049,mountport=12049,nolocks,nobrowse,rsize=131072,wsize=131072",
+            "the rest of the line is unchanged"
+        );
+        // The advertised size and the asked-for size must not drift apart: a client allowed to send
+        // more than the server accepts would be refused, and one allowed less wastes the round trip.
+        assert!(
+            options.contains(&format!("rsize={}", ferrite_nfs::nfs::MAX_IO)),
+            "the number is the server's own advertisement"
+        );
+    }
 }

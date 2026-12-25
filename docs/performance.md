@@ -302,36 +302,46 @@ A mount turns this on; the CLI, the bridge and every test keep a promise per mut
 `verify --deep` → `clean (deep)`. The remaining per-file cost is two promises the client itself asks for
 (the file's `COMMIT` and its sidecar's), plus a journal `fsync` per create.
 
-## Through a mount, measured on the Mac that builds it (2026-12-23)
+## Through a mount, measured on the Mac that builds it (2026-12-24)
 
-Default mount options (`vers=3,tcp,nolocks,nobrowse`), 768 MiB volume on APFS, release build:
+1 GiB volume on APFS under `~/Library/Caches`, release build, the tree copied straight from
+`~/Library/Caches` as well — the earlier attempt in `/tmp` is discarded, because `/tmp` was being
+reaped between commands and produced numbers about a filesystem that had nothing in it.
 
-| what | time | rate |
+Two freshly made 1 GiB volumes, the same tree copied into each, one after the other:
+
+| what | default mount | `rsize`/`wsize` = 128 KiB |
 |---|---|---|
-| 1 000 files × 4 KiB, `ditto` into the mount | 4.30 s | **233 files/s** |
-| the same tree into APFS | 0.14 s | 7 100 files/s |
-| 128 MiB, `cp` into the mount | 10.83 s | **12.4 MB/s** |
-| 128 MiB, `dd bs=1m` into the mount | 4.22 s | **31.8 MB/s** |
-| 128 MiB read back through the mount | 0.15 s | **850 MB/s** |
+| 1 000 files × 4 KiB, `ditto` | 64.0 s (16 files/s) | **6.19 s (161 files/s)** |
+| 128 MiB, `cp` | 6.43 s (20 MB/s) | **1.77 s (72 MB/s)** |
+| `shasum` of each copy | identical to the source | identical to the source |
+| the same tree into APFS, for scale | 0.14 s (7 100 files/s) | — |
 
-Writes are the slow side by two orders of magnitude, and the reason is structural rather than
-mysterious: macOS asks for a durable write (`stable != 0`) on the ordinary `cp` path, and each of
-those is answered with a journalled transaction and a barrier — a per-RPC promise. Reads cost almost
-nothing because they need no promise at all.
+Compare like with like: the first copy into an empty volume is the expensive one, and re-copying into
+a volume whose allocator has already laid the space out is several times cheaper. An earlier run of
+this same test, on already-used volumes, read 8.8 s and 1.6 s — same code, different starting state.
 
-### The 8× that is not real yet
+Writes are the slow side, and the reason is structural rather than mysterious: macOS asks for a
+durable write (`stable != 0`) on the ordinary `cp` path, and each of those is answered with a
+journalled transaction and a barrier — a per-RPC promise. Reads cost almost nothing because they need
+no promise at all.
 
-Mounting with `rsize=131072,wsize=131072` (the largest a client will send, and what this server
-advertises in `FSINFO`) measured 128 MiB in **0.50 s — 268 MB/s**. It is not a speedup: the bytes were
-being thrown away. The same mount, on a fresh volume:
+### Asking for the transfer size the server already advertises
 
-- `cp` of a 128 MiB file reported success in 0.00 s and created no file at all;
-- `ditto` of 1 000 files reported success and landed 86 of them;
-- a protocol-level probe (create a file, then write 4 K / 16 K / 32 K / 64 K / 128 K twice, each time
-  at the end of what was already there) shows the boundary exactly: every size up to 64 KiB doubles
-  the file correctly, and **a 128 KiB write at offset 131 072 is silently dropped** — the file stays
-  at 131 072 bytes and the reply says the write succeeded.
+The mount never set `rsize`/`wsize`, so macOS settled on its default transfer size while the server
+advertised 128 KiB in `FSINFO`. Setting it — `rsize=131072,wsize=131072`, the same number, one place —
+is what turned 64 s into 6.2 s for the same 1 000 files (table above). Both mounts returned identical
+bytes: `shasum` of each copy matched its source, and the file count matched. The 128 KiB write this
+depends on is pinned at the protocol layer by
+`t_638_a_full_size_write_is_stored_whole` — two full-size `UNSTABLE` writes back to back, then
+`COMMIT`, then read back — because a client allowed to send more than the server stores would be the
+one bug this product cannot survive.
 
-So the larger RPC size is not enabled, and the numbers above are the honest ones. The defect is
-recorded in `PROGRESS.md` with that reproduction; the next job is to pin it with a test and fix it,
-because 12.4 MB/s per file is the thing a person feels when copying a folder onto their Windows disk.
+**A false alarm worth writing down**, because it nearly stopped this change from shipping: the first
+attempt measured 268 MB/s and produced *nothing* on the volume — `cp` returned success in 0.00 s
+without creating a file, and a 1 000-file `ditto` landed 86. The cause was the test harness, not the
+filesystem: the experiment ran in `/tmp`, and files under `/tmp` were disappearing between commands
+(the source image, the 128 MiB test file, and finally the extracted files themselves). Re-run under
+`~/Library/Caches` with the source files intact, every byte arrived. The lesson kept in the receipt:
+measure in a directory that is not being reaped underneath you, and check the *source* is still there
+before believing a write was dropped.
